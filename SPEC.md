@@ -14,7 +14,7 @@ DeWEB site whose holder switched the desk on.
 Every delivered note:
 
 - lands in the site's own TapeSend inbox (`hub.send`), with the desk's container as `from`;
-- carries postage paid by the visitor in OKB, split between the site and the desk;
+- carries postage paid by the visitor in OKB (at least the site's floor), split between the site and the desk;
 - leaves a receipt in the desk, keyed by the site and the note's index in the site's inbox.
 
 The desk never reads, stores or checks the content. It cannot open a note: it has no key and can never publish one
@@ -28,7 +28,7 @@ The desk never reads, stores or checks the content. It cannot open a note: it ha
 | `owner` | the desk operator: withdraws the desk share, can retire the desk | not zero. Not transferable |
 | `deskCircuits`, `deskTokenId` | the circuit the desk holds | a genuine processor (code hash equals `hub.circuitCodehash()` and `factory.isCPU`) |
 | `deskShareBps` | the desk's share of each postage, in basis points | 0 to 5,000 (`MAX_DESK_SHARE_BPS`) |
-| `minPostage` | lowest postage a site may ask, in wei | 1 wei to 1 OKB (`MAX_POSTAGE`) |
+| `minPostage` | lowest floor a site may set, in wei | 1 wei to 1 OKB (`MAX_POSTAGE`) |
 | `rateInterval` | seconds a sender must wait between two notes | 0 (off) to 86,400 |
 
 The deployer only pays gas: `owner` is a constructor argument, so the account that deploys need not be the account
@@ -40,7 +40,9 @@ Proposed mainnet values (owner decides at deploy time): `deskShareBps` 2,000 (20
 ## 3. Units and rounding
 
 - All amounts are native OKB in wei (18 decimals). No token is used.
-- Postage is `uint96` (fits any amount up to `MAX_POSTAGE` = 1 OKB = 10^18 wei).
+- Postage is `msg.value`: at least the site's floor, at most `MAX_POSTAGE` = 1 OKB = 10^18 wei (stored as `uint96`).
+  Paying more than the floor is allowed; all of it is split. The floor guards the site against cheap spam; the cap
+  guards the visitor against a mistyped amount.
 - `deskShare = postage * deskShareBps / 10_000`, rounded **down**. `siteShare = postage - deskShare`, so the
   rounding remainder always goes to the **site**.
 - The desk holds exactly what it owes: at every point
@@ -56,9 +58,9 @@ taken from the caller.
 
 | Action | Who | Checks, in order | Effect |
 |---|---|---|---|
-| `switchOn(circuits, tokenId, postage)` | the site circuit's current holder | lock free; not retired; `circuits` is a genuine processor; container opened; caller is `ownerOf(tokenId)`; `minPostage <= postage <= MAX_POSTAGE` | site on, postage set, the caller recorded as the holder who switched on |
+| `switchOn(circuits, tokenId, floor)` | the site circuit's current holder | lock free; not retired; `circuits` is a genuine processor; container opened; caller is `ownerOf(tokenId)`; `minPostage <= floor <= MAX_POSTAGE` | site on, floor set, the caller recorded as the holder who switched on |
 | `switchOff(site)` | the site circuit's current holder | lock free; site known; caller is `ownerOf` now | site off. Allowed after retire |
-| `submit(site, ref, payload)` with `msg.value` | anyone | lock free; not retired; the desk holds its circuit; site on; site's `ownerOf` still equals the holder who switched on; `msg.value == postage`; the sender's rate limit | shares credited, sender's time recorded, then `hub.send(deskCircuits, deskTokenId, site, ref, payload)`, then receipt stored |
+| `submit(site, ref, payload)` with `msg.value` | anyone | lock free; not retired; the desk holds its circuit; site known; site on; site's `ownerOf` still equals the holder who switched on; `floor <= msg.value <= MAX_POSTAGE`; the sender's rate limit | shares credited, sender's time recorded, then `hub.send(deskCircuits, deskTokenId, site, ref, payload)`, then receipt stored |
 | `withdrawSite(site, to)` | the site circuit's **current** holder | lock free; site known; caller is `ownerOf` now; `to` not zero; balance not zero | balance set to zero, then sent to `to` |
 | `withdrawDesk(to)` | `owner` | lock free; `to` not zero; balance not zero | balance set to zero, then sent to `to` |
 | `retire(to)` | `owner` | lock free; not retired; the desk holds its circuit; `to` not zero | retired for good, then the desk's circuit is moved to `to` with `transferFrom` |
@@ -71,7 +73,7 @@ must not change it.
 
 - The switch does not pass to the buyer. `submit` refuses with `SiteHolderChanged` until the new holder calls
   `switchOn` again. Reason: notes are sealed to the key bound to the holder, and the new holder never agreed to the
-  postage or to desk mail.
+  floor or to desk mail.
 - The site's unpaid share follows the NFT: only the current holder can withdraw it. The former holder cannot.
 
 ### 4.2 Retire
@@ -93,12 +95,12 @@ deployed and given the same circuit for the cost of gas.
 | The site's container is not opened | `NotOpened()` |
 | Caller is not the site circuit's current holder | `NotSiteHolder()` |
 | Caller is not `owner` | `NotOwner()` |
-| Requested postage below `minPostage` | `PostageBelowMinimum(postage, minPostage)` |
-| Requested postage above `MAX_POSTAGE` | `PostageTooHigh(postage, max)` |
+| Floor below `minPostage` at switch-on | `PostageBelowMinimum(floor, minPostage)` |
+| Floor above `MAX_POSTAGE` at switch-on, or `msg.value` above `MAX_POSTAGE` at submit | `PostageTooHigh(amount, max)` |
 | Site never switched on (unknown endpoint) | `UnknownSite()` |
 | Site switched off | `SiteOff()` |
 | Site NFT changed hands since switch-on | `SiteHolderChanged()` |
-| `msg.value` differs from the site's postage | `WrongPostage(sent, required)` |
+| `msg.value` below the site's floor | `PostageTooLow(sent, floor)` |
 | Sender wrote less than `rateInterval` seconds ago | `RateLimited(nextAllowedAt)` |
 | The desk does not hold its circuit (before it arrives) | `DeskNotReady()` |
 | Desk retired | `DeskRetired()` |

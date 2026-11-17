@@ -62,3 +62,22 @@ jobs:
             --fork-retries 5 --fork-retry-backoff 2000 -vv
       - name: Step 3 - open it with the pinned TapeKit reference module
         run: node k1/open.mjs
+      - name: Step 4 - deploy script dry run on the fork (no key, no broadcast)
+        env:
+          DESK_OWNER: '0x000000000000000000000000000000000000dEaD'
+          DESK_SHARE_BPS: '2000'
+          MIN_POSTAGE_WEI: '500000000000000'
+          RATE_INTERVAL_SECONDS: '60'
+        run: |
+          set -euo pipefail
+          export DESK_CIRCUITS=$(node -p 'require("./k1/config.json").desk.circuits')
+          export DESK_TOKEN_ID=$(node -p 'require("./k1/config.json").desk.tokenId')
+          want=$(node -p 'require("./k1/config.json").desk.container.toLowerCase()')
+          block_args=()
+          [[ "$FORK_BLOCK" == latest ]] || block_args=(--fork-block-number "$FORK_BLOCK")
+          out=$(forge script contracts/script/DeployDesk.s.sol:DeployDesk --rpc-url "$RPC" "${block_args[@]}" -vv 2>&1) \
+            || { echo "$out"; exit 1; }
+          echo "$out"
+          got=$(echo "$out" | grep -oiE 'desk container 0x[0-9a-f]{40}' | awk '{print tolower($3)}')
+          [[ -n "$got" && "$got" == "$want" ]] || { echo "deploy script dry run: desk container '$got' != '$want'"; exit 1; }
+          echo "deploy script dry run: desk container $got as expected" | tee -a "$GITHUB_STEP_SUMMARY"

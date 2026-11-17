@@ -26,16 +26,20 @@ contract DeskHandler is Test {
         for (uint256 i = 0; i < 4; i++) senders[i] = makeAddr(string(abi.encodePacked("sender", i)));
     }
 
-    function submit(uint256 senderSeed, uint256 siteSeed, uint256 wait) external {
+    uint256 public delivered;
+
+    function submit(uint256 senderSeed, uint256 siteSeed, uint256 wait, uint256 extra) external {
         vm.warp(block.timestamp + bound(wait, 0, 120));
         address s = senders[senderSeed % 4];
         bytes32 site = sites[siteSeed % 3];
-        (bool ok, uint256 postage) = desk.accepting(site);
+        (bool ok, uint256 floor) = desk.accepting(site);
         if (!ok) return;
+        uint256 postage = floor + bound(extra, 0, 1e15);
         vm.deal(s, postage);
         vm.prank(s);
         try desk.submit{value: postage}(site, bytes32(0), hex"545302") {
             received += postage;
+            delivered += 1;
         } catch {}
     }
 
@@ -102,6 +106,8 @@ contract FrontDeskInvariantTest is Test {
             sites[i] = desk.switchOn(address(siteCpu), i + 1, 1e14 + i * 7);
         }
         handler = new DeskHandler(desk, siteCpu, owner, sites, holders);
+        handler.submit(0, 0, 0, 0); // at least one delivery in every run
+        require(handler.delivered() == 1, "setup delivery");
         targetContract(address(handler));
     }
 
@@ -110,6 +116,12 @@ contract FrontDeskInvariantTest is Test {
         uint256 owed = desk.deskBalance();
         for (uint256 i = 0; i < 3; i++) owed += desk.siteBalance(sites[i]);
         assertEq(address(desk).balance, owed);
+    }
+
+    /// Every successful submit is one delivery, and the suite really delivers.
+    function invariant_deliveriesCounted() public view {
+        assertGt(handler.received(), 0);
+        assertEq(desk.deliveries(), handler.delivered());
     }
 
     /// Everything received is either still owed or paid out once.

@@ -125,7 +125,7 @@ contract FrontDeskSiteTest is DeskBase {
         assertEq(s.circuits, address(siteCpu));
         assertEq(s.tokenId, SITE_ID);
         assertEq(s.holder, siteHolder);
-        assertEq(s.postage, MIN);
+        assertEq(s.floor, MIN);
         assertTrue(s.on);
     }
 
@@ -212,17 +212,33 @@ contract FrontDeskSubmitTest is DeskBase {
         assertEq(postage, MIN);
     }
 
-    function test_submit_refusesWrongPostage() public {
-        _submit(bob); // sibling success
+    function test_submit_refusesPostageOutsideFloorAndCap() public {
+        _submit(bob); // sibling success at exactly the floor
+        vm.deal(alice, 2 ether);
         vm.startPrank(alice);
-        vm.expectRevert(abi.encodeWithSelector(FrontDesk.WrongPostage.selector, MIN - 1, MIN));
+        vm.expectRevert(abi.encodeWithSelector(FrontDesk.PostageTooLow.selector, MIN - 1, MIN));
         desk.submit{value: MIN - 1}(site, bytes32(0), NOTE);
-        vm.expectRevert(abi.encodeWithSelector(FrontDesk.WrongPostage.selector, MIN + 1, MIN));
-        desk.submit{value: MIN + 1}(site, bytes32(0), NOTE);
-        vm.expectRevert(abi.encodeWithSelector(FrontDesk.WrongPostage.selector, 0, MIN));
+        vm.expectRevert(abi.encodeWithSelector(FrontDesk.PostageTooLow.selector, 0, MIN));
         desk.submit(site, bytes32(0), NOTE);
+        vm.expectRevert(abi.encodeWithSelector(FrontDesk.PostageTooHigh.selector, 1 ether + 1, 1 ether));
+        desk.submit{value: 1 ether + 1}(site, bytes32(0), NOTE);
         vm.stopPrank();
         assertEq(desk.lastSentAt(alice), 0);
+    }
+
+    function test_submit_paysMoreThanFloorAllSplit() public {
+        uint256 paid = MIN + 12_345;
+        vm.prank(alice);
+        uint256 idx = desk.submit{value: paid}(site, bytes32(0), NOTE);
+        uint256 deskShare = paid * BPS / 10_000;
+        assertEq(desk.deskBalance(), deskShare);
+        assertEq(desk.siteBalance(site), paid - deskShare);
+        assertEq(desk.receiptOf(site, idx).postage, paid);
+        // the cap itself is accepted
+        vm.warp(block.timestamp + INTERVAL);
+        vm.deal(alice, 1 ether);
+        vm.prank(alice);
+        desk.submit{value: 1 ether}(site, bytes32(0), NOTE);
     }
 
     function test_submit_refusesSwitchedOffSite() public {
@@ -551,12 +567,20 @@ contract FrontDeskFuzzTest is DeskBase {
         }
     }
 
-    function testFuzz_wrongPostageAlwaysRefused(uint256 value) public {
+    function testFuzz_postageFloorAndCap(uint256 value) public {
         value = bound(value, 0, 2 ether);
-        vm.assume(value != MIN);
         vm.deal(alice, value);
         vm.prank(alice);
-        vm.expectRevert(abi.encodeWithSelector(FrontDesk.WrongPostage.selector, value, MIN));
-        desk.submit{value: value}(site, bytes32(0), NOTE);
+        if (value < MIN) {
+            vm.expectRevert(abi.encodeWithSelector(FrontDesk.PostageTooLow.selector, value, MIN));
+            desk.submit{value: value}(site, bytes32(0), NOTE);
+        } else if (value > 1 ether) {
+            vm.expectRevert(abi.encodeWithSelector(FrontDesk.PostageTooHigh.selector, value, 1 ether));
+            desk.submit{value: value}(site, bytes32(0), NOTE);
+        } else {
+            desk.submit{value: value}(site, bytes32(0), NOTE);
+            assertEq(desk.deskBalance() + desk.siteBalance(site), value);
+            assertEq(address(desk).balance, value);
+        }
     }
 }

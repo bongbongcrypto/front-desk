@@ -49,7 +49,7 @@ contract FrontDesk {
 
     struct Site {
         address circuits;
-        uint96 postage;
+        uint96 floor; // lowest postage this site accepts, in wei
         uint256 tokenId;
         address holder; // the holder who switched the desk on
         bool on;
@@ -81,7 +81,7 @@ contract FrontDesk {
     uint256 private _lock = 1;
 
     event SiteSwitchedOn(
-        bytes32 indexed site, address indexed circuits, uint256 indexed tokenId, address holder, uint256 postage
+        bytes32 indexed site, address indexed circuits, uint256 indexed tokenId, address holder, uint256 floor
     );
     event SiteSwitchedOff(bytes32 indexed site, address indexed by);
     event Delivered(
@@ -111,7 +111,7 @@ contract FrontDesk {
     error UnknownSite();
     error SiteOff();
     error SiteHolderChanged();
-    error WrongPostage(uint256 sent, uint256 required);
+    error PostageTooLow(uint256 sent, uint256 floor);
     error RateLimited(uint256 nextAllowedAt);
     error DeskNotReady();
     error DeskRetired();
@@ -158,20 +158,21 @@ contract FrontDesk {
 
     // ------------------------------------------------------------------ sites
 
-    /// @notice Switch the desk on for a site (or change its postage). Only the site circuit's current holder.
+    /// @notice Switch the desk on for a site (or change its postage floor). Only the site circuit's current holder.
+    /// @param floor lowest postage the site accepts, in wei
     /// @return site the site's TapeSend endpoint, derived on chain
-    function switchOn(address circuits, uint256 tokenId, uint256 postage) external locked returns (bytes32 site) {
+    function switchOn(address circuits, uint256 tokenId, uint256 floor) external locked returns (bytes32 site) {
         if (retired) revert DeskRetired();
         if (!_genuine(circuits)) revert NotCPU();
         ITapeSendHub.KeyView memory v = hub.keyFor(circuits, tokenId);
         if (!v.opened) revert NotOpened();
         if (v.current != msg.sender || _holderOf(circuits, tokenId) != msg.sender) revert NotSiteHolder();
-        if (postage < minPostage) revert PostageBelowMinimum(postage, minPostage);
-        if (postage > MAX_POSTAGE) revert PostageTooHigh(postage, MAX_POSTAGE);
+        if (floor < minPostage) revert PostageBelowMinimum(floor, minPostage);
+        if (floor > MAX_POSTAGE) revert PostageTooHigh(floor, MAX_POSTAGE);
         site = hub.endpointOf(hub.accountOf(circuits, tokenId));
         _sites[site] =
-            Site({circuits: circuits, postage: uint96(postage), tokenId: tokenId, holder: msg.sender, on: true});
-        emit SiteSwitchedOn(site, circuits, tokenId, msg.sender, postage);
+            Site({circuits: circuits, floor: uint96(floor), tokenId: tokenId, holder: msg.sender, on: true});
+        emit SiteSwitchedOn(site, circuits, tokenId, msg.sender, floor);
     }
 
     /// @notice Switch the desk off for a site. Only the site circuit's current holder. Allowed after retire.
@@ -184,7 +185,8 @@ contract FrontDesk {
 
     // ------------------------------------------------------------------ notes
 
-    /// @notice Deliver a sealed note to a site's TapeSend inbox. `msg.value` must equal the site's postage.
+    /// @notice Deliver a sealed note to a site's TapeSend inbox. `msg.value` is the postage: at least the site's
+    ///         floor and at most MAX_POSTAGE. All of it is split between the site and the desk.
     /// @param site the site's endpoint (as returned by switchOn / read from SiteSwitchedOn)
     /// @param ref passed to the hub unchanged (bound into the sealed context)
     /// @param payload the TAP-10 payload, passed to the hub unchanged
@@ -201,8 +203,9 @@ contract FrontDesk {
         if (s.circuits == address(0)) revert UnknownSite();
         if (!s.on) revert SiteOff();
         if (_holderOf(s.circuits, s.tokenId) != s.holder) revert SiteHolderChanged();
-        uint256 postage = s.postage;
-        if (msg.value != postage) revert WrongPostage(msg.value, postage);
+        uint256 postage = msg.value;
+        if (postage < s.floor) revert PostageTooLow(postage, s.floor);
+        if (postage > MAX_POSTAGE) revert PostageTooHigh(postage, MAX_POSTAGE);
         uint256 last = lastSentAt[msg.sender];
         if (last != 0 && block.timestamp < last + rateInterval) revert RateLimited(last + rateInterval);
 
@@ -282,11 +285,11 @@ contract FrontDesk {
     }
 
     /// @notice Whether `submit` to this site would pass the desk's own checks now (rate limit not included).
-    function accepting(bytes32 site) external view returns (bool ok, uint256 postage) {
+    function accepting(bytes32 site) external view returns (bool ok, uint256 floor) {
         Site storage s = _sites[site];
         ok = !retired && s.on && _holderOf(deskCircuits, deskTokenId) == address(this)
             && _holderOf(s.circuits, s.tokenId) == s.holder;
-        postage = s.postage;
+        floor = s.floor;
     }
 
     // ------------------------------------------------------------------ internal
