@@ -527,8 +527,8 @@ contract FrontDeskAttackTest is DeskBase {
         assertEq(desk.siteBalance(site), 0);
     }
 
-    function test_attack_strangerCannotRedirectPostage() public {
-        // a second, switched-off site: paying the first site's postage cannot route a note there
+    function test_attack_switchedOffSiteGetsNoNote() public {
+        // a second site, switched off: a note addressed to it is refused and nothing reaches its inbox
         address other = makeAddr("other");
         siteCpu.mint(other, 9);
         hub.setOpened(hub.accountOf(address(siteCpu), 9), true);
@@ -754,5 +754,81 @@ contract FrontDeskSealedKeyTest is DeskBase {
         (ok, floor, key) = desk.accepting(bytes32(uint256(5)));
         assertFalse(ok);
         assertEq(key, bytes32(0));
+    }
+}
+
+/// Review findings L5 (Opus) and 3 (Codex): each guard has a test that fails when the guard alone is removed.
+contract FrontDeskGuardTest is DeskBase {
+    /// The hub says the stranger is the current holder, but the NFT says otherwise: refused.
+    function test_switchOn_refusesWhenOnlyTheHubSaysHolder() public {
+        hub.setCurrentOverride(address(siteCpu), SITE_ID, alice);
+        vm.prank(alice);
+        vm.expectRevert(FrontDesk.NotSiteHolder.selector);
+        desk.switchOn(address(siteCpu), SITE_ID, MIN);
+    }
+
+    /// The NFT says the caller holds the site, but the hub disagrees: refused.
+    function test_switchOn_refusesWhenOnlyTheNFTSaysHolder() public {
+        vm.prank(siteHolder);
+        desk.switchOn(address(siteCpu), SITE_ID, 2 * MIN); // sibling success
+        hub.setCurrentOverride(address(siteCpu), SITE_ID, alice);
+        vm.prank(siteHolder);
+        vm.expectRevert(FrontDesk.NotSiteHolder.selector);
+        desk.switchOn(address(siteCpu), SITE_ID, MIN);
+    }
+
+    /// A processor registered with the factory but with other code is not genuine.
+    function test_switchOn_refusesRegisteredProcessorWithOtherCode() public {
+        MockFactory otherCode = new MockFactory(); // any contract whose code hash differs from the processors'
+        factory.register(address(otherCode));
+        vm.prank(siteHolder);
+        vm.expectRevert(FrontDesk.NotCPU.selector);
+        desk.switchOn(address(otherCode), SITE_ID, MIN);
+    }
+
+    /// The site NFT now sits with a contract (escrow, pool) that re-enters withdrawSite when paid: paid once.
+    function test_reentry_contractHolderPaidOnce() public {
+        _submit(alice);
+        _submit(bob);
+        uint256 share = desk.siteBalance(site);
+        Reenterer r = new Reenterer();
+        vm.prank(siteHolder);
+        siteCpu.transferFrom(siteHolder, address(r), SITE_ID);
+        r.arm(address(desk), abi.encodeCall(FrontDesk.withdrawSite, (site, payable(address(r)))));
+        r.exec(address(desk), abi.encodeCall(FrontDesk.withdrawSite, (site, payable(address(r)))));
+        assertEq(r.received(), share, "paid once");
+        assertEq(bytes4(r.lastError()), FrontDesk.Reentrancy.selector);
+        assertEq(desk.siteBalance(site), 0);
+        assertEq(address(desk).balance, desk.deskBalance());
+    }
+
+    /// switchOn re-entered from inside the hub call of submit hits the lock.
+    function test_reentry_throughHub_intoSwitchOn() public {
+        _submit(bob);
+        hub.setReenter(address(desk), abi.encodeCall(FrontDesk.switchOn, (address(siteCpu), SITE_ID, MIN)));
+        vm.prank(alice);
+        vm.expectRevert(FrontDesk.Reentrancy.selector);
+        desk.submit{value: MIN}(site, bytes32(0), _note(), SITE_KEY);
+    }
+
+    /// An owner that is a contract and re-enters withdrawDesk when paid: paid once, stopped by the lock.
+    function test_reentry_contractOwnerPaidOnce() public {
+        Reenterer r = new Reenterer();
+        FrontDesk d = new FrontDesk(address(hub), address(r), address(deskCpu), 4, BPS, MIN, INTERVAL);
+        deskCpu.mint(owner, 4);
+        hub.setOpened(hub.accountOf(address(deskCpu), 4), true);
+        vm.prank(owner);
+        deskCpu.safeTransferFrom(owner, address(d), 4);
+        vm.prank(siteHolder);
+        bytes32 s = d.switchOn(address(siteCpu), SITE_ID, MIN);
+        vm.prank(alice);
+        d.submit{value: MIN}(s, bytes32(0), _note(), SITE_KEY);
+        uint256 share = d.deskBalance();
+        assertGt(share, 0);
+        r.arm(address(d), abi.encodeCall(FrontDesk.withdrawDesk, (payable(address(r)))));
+        r.exec(address(d), abi.encodeCall(FrontDesk.withdrawDesk, (payable(address(r)))));
+        assertEq(r.received(), share, "paid once");
+        assertEq(bytes4(r.lastError()), FrontDesk.Reentrancy.selector);
+        assertEq(d.deskBalance(), 0);
     }
 }
