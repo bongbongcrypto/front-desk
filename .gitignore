@@ -1,54 +1,32 @@
-# Secrets
+# Secrets: never committed
 .env*
 !.env.example
-.alert.env
 wallet.json
 *.key
 *.pem
 id_rsa*
 *.mnemonic
-*-session-cookie*
-.dev.vars
-.wrangler/
-
-# Binaries
 *.exe
-*.bin
-*.dll
-*.so
 
-# Dependencies and build output
+# Fetched or built in CI, never committed
 node_modules/
-venv/
-__pycache__/
-*.pyc
+contracts/lib/
+lib/
 out/
 cache/
 broadcast/
-dist/
-
-# Logs / Cache
+__pycache__/
 *.log
-logs/
-.cache/
 
-# Editors / OS
+# Editors and OS
 .vscode/
 .idea/
-*.swp
-.codex/
-.gemini/
-.cursor/
-.aider*
 .DS_Store
 Thumbs.db
 
-# Local notes
+# Local notes, kept out of the public repo
 CLAUDE.md
 PROGRESS.md
 AGENTS.md
 .agents/
 .claude/
-
-# Fetched in CI, never committed
-lib/

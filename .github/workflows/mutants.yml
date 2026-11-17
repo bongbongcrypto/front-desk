@@ -1,0 +1,49 @@
+name: mutants
+
+# Removal test: every guard of the desk is taken out one at a time and the tests must fail each time (ci/mutants.py).
+# Heavy (one build and test run per mutant), so it runs only when the desk contract or the list changes, and on demand.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'contracts/src/**'
+      - 'ci/mutants.py'
+      - '.github/workflows/mutants.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mutants:
+    name: removal test (every guard caught)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      # fewer fuzz and invariant runs and no optimizer per mutant; the full settings run in ci.yml
+      FOUNDRY_FUZZ_RUNS: '64'
+      FOUNDRY_INVARIANT_RUNS: '16'
+      FOUNDRY_INVARIANT_DEPTH: '32'
+      FOUNDRY_OPTIMIZER: 'false'
+    steps:
+      - name: Check out (plain git)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init -q .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 1 origin "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%H %s'
+      - name: Install pinned toolchain
+        run: bash ci/setup.sh foundry
+      - name: Remove each guard; the tests must fail every time
+        run: python3 ci/mutants.py
