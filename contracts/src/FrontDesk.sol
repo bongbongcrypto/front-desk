@@ -77,6 +77,8 @@ contract FrontDesk {
     mapping(bytes32 site => uint256) public siteBalance;
     mapping(address sender => uint256) public lastSentAt;
     mapping(bytes32 site => mapping(uint256 inboxIndex => Receipt)) private _receipts;
+    /// @notice Whether a note with this hub digest (keccak256(ref ‖ keccak256(payload))) was delivered to the site.
+    mapping(bytes32 site => mapping(bytes32 digest => bool)) public delivered;
 
     uint256 private _lock = 1;
 
@@ -119,6 +121,9 @@ contract FrontDesk {
     error TransferFailed();
     error Reentrancy();
     error WrongNFT();
+    error SiteBound();
+    error DuplicateNote();
+    error NoUsableKey();
 
     modifier locked() {
         if (_lock != 1) revert Reentrancy();
@@ -158,7 +163,8 @@ contract FrontDesk {
 
     // ------------------------------------------------------------------ sites
 
-    /// @notice Switch the desk on for a site (or change its postage floor). Only the site circuit's current holder.
+    /// @notice Switch the desk on for a site (or change its postage floor). Only the site circuit's current holder,
+    ///         with a usable TapeSend key. A site is bound to its (circuits, tokenId) the first time and never rebound.
     /// @param floor lowest postage the site accepts, in wei
     /// @return site the site's TapeSend endpoint, derived on chain
     function switchOn(address circuits, uint256 tokenId, uint256 floor) external locked returns (bytes32 site) {
@@ -167,9 +173,14 @@ contract FrontDesk {
         ITapeSendHub.KeyView memory v = hub.keyFor(circuits, tokenId);
         if (!v.opened) revert NotOpened();
         if (v.current != msg.sender || _holderOf(circuits, tokenId) != msg.sender) revert NotSiteHolder();
+        if (!v.usable) revert NoUsableKey();
         if (floor < minPostage) revert PostageBelowMinimum(floor, minPostage);
         if (floor > MAX_POSTAGE) revert PostageTooHigh(floor, MAX_POSTAGE);
         site = hub.endpointOf(hub.accountOf(circuits, tokenId));
+        Site storage bound = _sites[site];
+        if (bound.circuits != address(0) && (bound.circuits != circuits || bound.tokenId != tokenId)) {
+            revert SiteBound();
+        }
         _sites[site] =
             Site({circuits: circuits, floor: uint96(floor), tokenId: tokenId, holder: msg.sender, on: true});
         emit SiteSwitchedOn(site, circuits, tokenId, msg.sender, floor);
@@ -206,10 +217,15 @@ contract FrontDesk {
         uint256 postage = msg.value;
         if (postage < s.floor) revert PostageTooLow(postage, s.floor);
         if (postage > MAX_POSTAGE) revert PostageTooHigh(postage, MAX_POSTAGE);
-        uint256 last = lastSentAt[msg.sender];
-        if (last != 0 && block.timestamp < last + rateInterval) revert RateLimited(last + rateInterval);
+        {
+            uint256 last = lastSentAt[msg.sender];
+            if (last != 0 && block.timestamp < last + rateInterval) revert RateLimited(last + rateInterval);
+        }
+        bytes32 digest = keccak256(abi.encodePacked(ref, keccak256(payload))); // the hub's digest of this note
+        if (delivered[site][digest]) revert DuplicateNote();
 
         // effects before the hub call
+        delivered[site][digest] = true;
         lastSentAt[msg.sender] = block.timestamp;
         uint256 deskShare = postage * deskShareBps / BPS; // rounded down; the remainder goes to the site
         uint256 siteShare = postage - deskShare;
