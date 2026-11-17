@@ -83,12 +83,12 @@ contract K1ForkTest is Test {
         assertEq(hub.accountOf(deskCpu, deskId), vm.parseJsonAddress(cfg, ".desk.container"));
         assertEq(hub.accountOf(siteCpu, siteId), vm.parseJsonAddress(cfg, ".site.container"));
 
-        string memory sealed = vm.readFile("k1/out/sealed.json");
-        payload = vm.parseJsonBytes(sealed, ".payload");
-        recipientKey = vm.parseJsonBytes32(sealed, ".recipientPublicKey");
-        assertEq(vm.parseJsonAddress(sealed, ".hub"), address(hub), "sealed for this hub");
-        assertEq(vm.parseJsonBytes32(sealed, ".ref"), ref, "sealed with this ref");
-        assertEq(vm.parseJsonUint(sealed, ".chainId"), 196, "sealed for chain 196");
+        string memory sj = vm.readFile("k1/out/sealed.json");
+        payload = vm.parseJsonBytes(sj, ".payload");
+        recipientKey = vm.parseJsonBytes32(sj, ".recipientPublicKey");
+        assertEq(vm.parseJsonAddress(sj, ".hub"), address(hub), "sealed for this hub");
+        assertEq(vm.parseJsonBytes32(sj, ".ref"), ref, "sealed with this ref");
+        assertEq(vm.parseJsonUint(sj, ".chainId"), 196, "sealed for chain 196");
     }
 
     function test_K1_deskDeliversSealedNoteFromWalletWithoutCircuit() public {
