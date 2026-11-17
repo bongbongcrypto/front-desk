@@ -44,7 +44,9 @@ Proposed mainnet values (owner decides at deploy time): `deskShareBps` 2,000 (20
 - `deskShare = postage * deskShareBps / 10_000`, rounded **down**. `siteShare = postage - deskShare`, so the
   rounding remainder always goes to the **site**.
 - The desk holds exactly what it owes: at every point
-  `address(desk).balance == deskBalance + sum(siteBalance[site])`.
+  `address(desk).balance == deskBalance + sum(siteBalance[site])`. The desk has no `receive` function, so plain
+  transfers are refused; only coin forced in without a call (a `selfdestruct` beneficiary) could make the balance
+  larger, and that excess is not withdrawable by anyone.
 
 ## 4. Who can do what
 

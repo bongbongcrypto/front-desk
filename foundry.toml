@@ -1,0 +1,26 @@
+[profile.default]
+src = "contracts/src"
+test = "contracts/test"
+script = "contracts/script"
+libs = ["contracts/lib"]
+out = "out"
+cache_path = "cache"
+solc_version = "0.8.28"
+evm_version = "shanghai"
+optimizer = true
+optimizer_runs = 10000
+bytecode_hash = "none"
+cbor_metadata = false
+# K1 exchanges files with the Node steps (seal before, open after).
+fs_permissions = [{ access = "read", path = "k1/config.json" }, { access = "read-write", path = "k1/out" }]
+
+[profile.default.fuzz]
+runs = 1000
+
+[profile.default.invariant]
+runs = 64
+depth = 64
+fail_on_revert = false
+
+[rpc_endpoints]
+xlayer = "https://rpc.xlayer.tech"

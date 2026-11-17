@@ -1,0 +1,18 @@
+{
+  "note": "K1 on a fork of X Layer mainnet. Two real opened circuits whose holders are plain accounts, found by read-only calls at the fork block. Nothing here is sent to the chain.",
+  "chainId": 196,
+  "forkBlock": 76145333,
+  "hub": "0xe61a9c7213a6aa616c246a2b569e555b417b25ee",
+  "hubImplementation": "0xdcc57797089ebd9f26e686379a4323f353a3f9c6",
+  "desk": {
+    "circuits": "0x68f65046fdeab90d8db376c27b5e6ae159d240cc",
+    "tokenId": 10,
+    "container": "0xc0b4900262d0bc13f2c67c0fc4cf92c04e0ab814"
+  },
+  "site": {
+    "circuits": "0x10af08dc3a03076d6e58054392c357ba22873c24",
+    "tokenId": 4,
+    "container": "0xc96d31100fb12ff4a24630ea157053ae537eb79a"
+  },
+  "ref": "0x0000000000000000000000000000000000000000000000000000000000000000"
+}

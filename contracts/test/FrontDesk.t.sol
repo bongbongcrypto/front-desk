@@ -1,0 +1,562 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import {Test} from "forge-std/Test.sol";
+import {FrontDesk} from "../src/FrontDesk.sol";
+import {MockCircuits, MockFactory, MockHub, Reenterer, Refuser} from "./Mocks.sol";
+
+contract DeskBase is Test {
+    uint256 constant MIN = 0.0005 ether;
+    uint256 constant BPS = 2_000;
+    uint256 constant INTERVAL = 60;
+    uint256 constant DESK_ID = 1;
+    uint256 constant SITE_ID = 7;
+
+    MockFactory factory;
+    MockCircuits deskCpu;
+    MockCircuits siteCpu;
+    MockHub hub;
+    FrontDesk desk;
+
+    address owner = makeAddr("owner");
+    address siteHolder = makeAddr("siteHolder");
+    address alice = makeAddr("alice");
+    address bob = makeAddr("bob");
+    bytes32 site;
+
+    bytes constant NOTE = hex"5453020100112233";
+
+    function setUp() public virtual {
+        vm.warp(1_800_000_000);
+        factory = new MockFactory();
+        deskCpu = new MockCircuits();
+        siteCpu = new MockCircuits();
+        factory.register(address(deskCpu));
+        factory.register(address(siteCpu));
+        hub = new MockHub(address(factory), address(deskCpu).codehash);
+
+        desk = new FrontDesk(address(hub), owner, address(deskCpu), DESK_ID, BPS, MIN, INTERVAL);
+
+        deskCpu.mint(owner, DESK_ID);
+        hub.setOpened(hub.accountOf(address(deskCpu), DESK_ID), true);
+        vm.prank(owner);
+        deskCpu.safeTransferFrom(owner, address(desk), DESK_ID);
+
+        siteCpu.mint(siteHolder, SITE_ID);
+        hub.setOpened(hub.accountOf(address(siteCpu), SITE_ID), true);
+        vm.prank(siteHolder);
+        site = desk.switchOn(address(siteCpu), SITE_ID, MIN);
+
+        vm.deal(alice, 10 ether);
+        vm.deal(bob, 10 ether);
+    }
+
+    function _submit(address from) internal returns (uint256) {
+        vm.prank(from);
+        return desk.submit{value: MIN}(site, bytes32(0), NOTE);
+    }
+}
+
+contract FrontDeskConstructorTest is DeskBase {
+    function _deploy(address h, address o, address c, uint256 bps, uint256 min, uint256 interval)
+        internal
+        returns (FrontDesk)
+    {
+        return new FrontDesk(h, o, c, DESK_ID, bps, min, interval);
+    }
+
+    function test_constructor_acceptsLimits() public {
+        FrontDesk d = _deploy(address(hub), owner, address(deskCpu), 5_000, 1 ether, 1 days);
+        assertEq(d.deskShareBps(), 5_000);
+        assertEq(d.minPostage(), 1 ether);
+        assertEq(d.rateInterval(), 1 days);
+        assertEq(d.owner(), owner);
+        assertEq(address(d.hub()), address(hub));
+        FrontDesk d2 = _deploy(address(hub), owner, address(deskCpu), 0, 1, 0);
+        assertEq(d2.deskShareBps(), 0);
+    }
+
+    function test_constructor_refusesZeroAddresses() public {
+        vm.expectRevert(FrontDesk.ZeroAddress.selector);
+        _deploy(address(0), owner, address(deskCpu), BPS, MIN, INTERVAL);
+        vm.expectRevert(FrontDesk.ZeroAddress.selector);
+        _deploy(address(hub), address(0), address(deskCpu), BPS, MIN, INTERVAL);
+        vm.expectRevert(FrontDesk.ZeroAddress.selector);
+        _deploy(address(hub), owner, address(0), BPS, MIN, INTERVAL);
+    }
+
+    function test_constructor_refusesHubWithoutCode() public {
+        vm.expectRevert(FrontDesk.NotAContract.selector);
+        _deploy(makeAddr("eoa"), owner, address(deskCpu), BPS, MIN, INTERVAL);
+    }
+
+    function test_constructor_refusesShareAboveCap() public {
+        vm.expectRevert(abi.encodeWithSelector(FrontDesk.ShareTooHigh.selector, 5_001, 5_000));
+        _deploy(address(hub), owner, address(deskCpu), 5_001, MIN, INTERVAL);
+    }
+
+    function test_constructor_refusesBadMinimum() public {
+        vm.expectRevert(abi.encodeWithSelector(FrontDesk.BadMinPostage.selector, 0));
+        _deploy(address(hub), owner, address(deskCpu), BPS, 0, INTERVAL);
+        vm.expectRevert(abi.encodeWithSelector(FrontDesk.BadMinPostage.selector, 1 ether + 1));
+        _deploy(address(hub), owner, address(deskCpu), BPS, 1 ether + 1, INTERVAL);
+    }
+
+    function test_constructor_refusesLongInterval() public {
+        vm.expectRevert(abi.encodeWithSelector(FrontDesk.IntervalTooLong.selector, 1 days + 1, 1 days));
+        _deploy(address(hub), owner, address(deskCpu), BPS, MIN, 1 days + 1);
+    }
+
+    function test_constructor_refusesFakeCircuits() public {
+        MockCircuits unregistered = new MockCircuits(); // same code hash, not registered with the factory
+        vm.expectRevert(FrontDesk.NotCPU.selector);
+        _deploy(address(hub), owner, address(unregistered), BPS, MIN, INTERVAL);
+        // registered but different code
+        factory.register(address(factory));
+        vm.expectRevert(FrontDesk.NotCPU.selector);
+        _deploy(address(hub), owner, address(factory), BPS, MIN, INTERVAL);
+    }
+}
+
+contract FrontDeskSiteTest is DeskBase {
+    function test_switchOn_derivesEndpointOnChain() public view {
+        assertEq(site, hub.endpointOf(hub.accountOf(address(siteCpu), SITE_ID)));
+        FrontDesk.Site memory s = desk.siteOf(site);
+        assertEq(s.circuits, address(siteCpu));
+        assertEq(s.tokenId, SITE_ID);
+        assertEq(s.holder, siteHolder);
+        assertEq(s.postage, MIN);
+        assertTrue(s.on);
+    }
+
+    function test_switchOn_emits() public {
+        vm.expectEmit(address(desk));
+        emit FrontDesk.SiteSwitchedOn(site, address(siteCpu), SITE_ID, siteHolder, 1 ether);
+        vm.prank(siteHolder);
+        desk.switchOn(address(siteCpu), SITE_ID, 1 ether);
+    }
+
+    function test_switchOn_refusesStranger() public {
+        vm.prank(alice);
+        vm.expectRevert(FrontDesk.NotSiteHolder.selector);
+        desk.switchOn(address(siteCpu), SITE_ID, MIN);
+    }
+
+    function test_switchOn_refusesUnopenedContainer() public {
+        siteCpu.mint(siteHolder, 8);
+        vm.prank(siteHolder);
+        vm.expectRevert(FrontDesk.NotOpened.selector);
+        desk.switchOn(address(siteCpu), 8, MIN);
+    }
+
+    function test_switchOn_refusesFakeCircuits() public {
+        MockCircuits fake = new MockCircuits();
+        fake.mint(siteHolder, SITE_ID);
+        hub.setOpened(hub.accountOf(address(fake), SITE_ID), true);
+        vm.prank(siteHolder);
+        vm.expectRevert(FrontDesk.NotCPU.selector);
+        desk.switchOn(address(fake), SITE_ID, MIN);
+    }
+
+    function test_switchOn_refusesPostageOutOfRange() public {
+        vm.startPrank(siteHolder);
+        vm.expectRevert(abi.encodeWithSelector(FrontDesk.PostageBelowMinimum.selector, MIN - 1, MIN));
+        desk.switchOn(address(siteCpu), SITE_ID, MIN - 1);
+        vm.expectRevert(abi.encodeWithSelector(FrontDesk.PostageTooHigh.selector, 1 ether + 1, 1 ether));
+        desk.switchOn(address(siteCpu), SITE_ID, 1 ether + 1);
+        vm.stopPrank();
+    }
+
+    function test_switchOff_byHolderOnly() public {
+        vm.prank(alice);
+        vm.expectRevert(FrontDesk.NotSiteHolder.selector);
+        desk.switchOff(site);
+        vm.prank(siteHolder);
+        desk.switchOff(site);
+        assertFalse(desk.siteOf(site).on);
+    }
+
+    function test_switchOff_refusesUnknownSite() public {
+        vm.prank(siteHolder);
+        vm.expectRevert(FrontDesk.UnknownSite.selector);
+        desk.switchOff(bytes32(uint256(123)));
+    }
+}
+
+contract FrontDeskSubmitTest is DeskBase {
+    function test_submit_deliversAndSplits() public {
+        vm.expectEmit(address(desk));
+        emit FrontDesk.Delivered(site, 0, alice, bytes32(uint256(9)), MIN, MIN - MIN * BPS / 10_000, MIN * BPS / 10_000);
+        vm.prank(alice);
+        uint256 idx = desk.submit{value: MIN}(site, bytes32(uint256(9)), NOTE);
+        assertEq(idx, 0);
+        assertEq(hub.inboxCount(site), 1);
+        MockHub.Entry memory e = hub.inboxAt(site, 0);
+        assertEq(e.from, desk.deskContainer());
+        assertEq(e.digest, keccak256(abi.encodePacked(bytes32(uint256(9)), keccak256(NOTE))));
+
+        uint256 deskShare = MIN * BPS / 10_000;
+        assertEq(desk.deskBalance(), deskShare);
+        assertEq(desk.siteBalance(site), MIN - deskShare);
+        assertEq(address(desk).balance, MIN);
+        assertEq(desk.deliveries(), 1);
+        assertEq(desk.lastSentAt(alice), block.timestamp);
+
+        FrontDesk.Receipt memory r = desk.receiptOf(site, 0);
+        assertEq(r.sender, alice);
+        assertEq(r.at, block.timestamp);
+        assertEq(r.postage, MIN);
+        assertEq(r.siteShare, MIN - deskShare);
+        (bool ok, uint256 postage) = desk.accepting(site);
+        assertTrue(ok);
+        assertEq(postage, MIN);
+    }
+
+    function test_submit_refusesWrongPostage() public {
+        _submit(bob); // sibling success
+        vm.startPrank(alice);
+        vm.expectRevert(abi.encodeWithSelector(FrontDesk.WrongPostage.selector, MIN - 1, MIN));
+        desk.submit{value: MIN - 1}(site, bytes32(0), NOTE);
+        vm.expectRevert(abi.encodeWithSelector(FrontDesk.WrongPostage.selector, MIN + 1, MIN));
+        desk.submit{value: MIN + 1}(site, bytes32(0), NOTE);
+        vm.expectRevert(abi.encodeWithSelector(FrontDesk.WrongPostage.selector, 0, MIN));
+        desk.submit(site, bytes32(0), NOTE);
+        vm.stopPrank();
+        assertEq(desk.lastSentAt(alice), 0);
+    }
+
+    function test_submit_refusesSwitchedOffSite() public {
+        _submit(bob);
+        vm.prank(siteHolder);
+        desk.switchOff(site);
+        vm.prank(alice);
+        vm.expectRevert(FrontDesk.SiteOff.selector);
+        desk.submit{value: MIN}(site, bytes32(0), NOTE);
+        (bool ok,) = desk.accepting(site);
+        assertFalse(ok);
+        // and on again
+        vm.prank(siteHolder);
+        desk.switchOn(address(siteCpu), SITE_ID, MIN);
+        _submit(alice);
+    }
+
+    function test_submit_refusesUnknownSite() public {
+        vm.prank(alice);
+        vm.expectRevert(FrontDesk.UnknownSite.selector);
+        desk.submit{value: MIN}(bytes32(uint256(5)), bytes32(0), NOTE);
+    }
+
+    function test_submit_rateLimitPerSender() public {
+        uint256 t0 = block.timestamp;
+        _submit(alice);
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(FrontDesk.RateLimited.selector, t0 + INTERVAL));
+        desk.submit{value: MIN}(site, bytes32(0), NOTE);
+        vm.warp(t0 + INTERVAL - 1);
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(FrontDesk.RateLimited.selector, t0 + INTERVAL));
+        desk.submit{value: MIN}(site, bytes32(0), NOTE);
+        _submit(bob); // another sender is not limited
+        vm.warp(t0 + INTERVAL);
+        assertEq(_submit(alice), 2);
+    }
+
+    function test_submit_refusesBeforeDeskHoldsCircuit() public {
+        FrontDesk fresh = new FrontDesk(address(hub), owner, address(deskCpu), 2, BPS, MIN, INTERVAL);
+        vm.prank(siteHolder);
+        bytes32 s = fresh.switchOn(address(siteCpu), SITE_ID, MIN);
+        vm.prank(alice);
+        vm.expectRevert(FrontDesk.DeskNotReady.selector);
+        fresh.submit{value: MIN}(s, bytes32(0), NOTE);
+    }
+
+    function test_submit_hubRefusalKeepsNothing() public {
+        _submit(bob);
+        uint256 deskBefore = desk.deskBalance();
+        uint256 siteBefore = desk.siteBalance(site);
+        uint256 aliceBefore = alice.balance;
+        vm.prank(alice);
+        vm.expectRevert(MockHub.EmptyPayload.selector);
+        desk.submit{value: MIN}(site, bytes32(0), "");
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(MockHub.PayloadTooLarge.selector, 16_001, 16_000));
+        desk.submit{value: MIN}(site, bytes32(0), new bytes(16_001));
+        assertEq(desk.deskBalance(), deskBefore);
+        assertEq(desk.siteBalance(site), siteBefore);
+        assertEq(desk.deliveries(), 1);
+        assertEq(desk.lastSentAt(alice), 0);
+        assertEq(alice.balance, aliceBefore);
+        assertEq(address(desk).balance, MIN);
+        // the largest payload the hub takes still goes through
+        vm.prank(alice);
+        desk.submit{value: MIN}(site, bytes32(0), new bytes(16_000));
+    }
+
+    function test_submit_refusesAfterSiteSold() public {
+        _submit(alice);
+        address buyer = makeAddr("buyer");
+        vm.prank(siteHolder);
+        siteCpu.transferFrom(siteHolder, buyer, SITE_ID);
+        vm.prank(bob);
+        vm.expectRevert(FrontDesk.SiteHolderChanged.selector);
+        desk.submit{value: MIN}(site, bytes32(0), NOTE);
+        (bool ok,) = desk.accepting(site);
+        assertFalse(ok);
+        // the buyer switches on again and mail flows
+        vm.prank(buyer);
+        desk.switchOn(address(siteCpu), SITE_ID, 2 * MIN);
+        vm.prank(bob);
+        desk.submit{value: 2 * MIN}(site, bytes32(0), NOTE);
+    }
+
+    function test_submit_refusesBurnedSite() public {
+        siteCpu.burn(SITE_ID);
+        vm.prank(alice);
+        vm.expectRevert(FrontDesk.SiteHolderChanged.selector);
+        desk.submit{value: MIN}(site, bytes32(0), NOTE);
+    }
+}
+
+contract FrontDeskMoneyTest is DeskBase {
+    function test_withdrawSite_paysCurrentHolder() public {
+        _submit(alice);
+        _submit(bob);
+        uint256 share = 2 * (MIN - MIN * BPS / 10_000);
+        address payable to = payable(makeAddr("siteWallet"));
+        vm.expectEmit(address(desk));
+        emit FrontDesk.SiteWithdrawn(site, siteHolder, to, share);
+        vm.prank(siteHolder);
+        desk.withdrawSite(site, to);
+        assertEq(to.balance, share);
+        assertEq(desk.siteBalance(site), 0);
+        assertEq(address(desk).balance, desk.deskBalance());
+        vm.prank(siteHolder);
+        vm.expectRevert(FrontDesk.NothingToWithdraw.selector);
+        desk.withdrawSite(site, to);
+    }
+
+    function test_withdrawSite_refusals() public {
+        _submit(alice);
+        vm.prank(alice);
+        vm.expectRevert(FrontDesk.NotSiteHolder.selector);
+        desk.withdrawSite(site, payable(alice));
+        vm.prank(siteHolder);
+        vm.expectRevert(FrontDesk.ZeroAddress.selector);
+        desk.withdrawSite(site, payable(address(0)));
+        vm.prank(siteHolder);
+        vm.expectRevert(FrontDesk.UnknownSite.selector);
+        desk.withdrawSite(bytes32(uint256(1)), payable(siteHolder));
+        Refuser refuser = new Refuser();
+        vm.prank(siteHolder);
+        vm.expectRevert(FrontDesk.TransferFailed.selector);
+        desk.withdrawSite(site, payable(address(refuser)));
+        assertGt(desk.siteBalance(site), 0);
+    }
+
+    function test_withdrawSite_formerHolderRefusedAfterSale() public {
+        _submit(alice);
+        uint256 share = desk.siteBalance(site);
+        address buyer = makeAddr("buyer");
+        vm.prank(siteHolder);
+        siteCpu.transferFrom(siteHolder, buyer, SITE_ID);
+        vm.prank(siteHolder);
+        vm.expectRevert(FrontDesk.NotSiteHolder.selector);
+        desk.withdrawSite(site, payable(siteHolder));
+        vm.prank(buyer);
+        desk.withdrawSite(site, payable(buyer));
+        assertEq(buyer.balance, share);
+    }
+
+    function test_withdrawDesk_ownerOnly() public {
+        _submit(alice);
+        uint256 share = MIN * BPS / 10_000;
+        vm.prank(alice);
+        vm.expectRevert(FrontDesk.NotOwner.selector);
+        desk.withdrawDesk(payable(alice));
+        vm.prank(owner);
+        vm.expectRevert(FrontDesk.ZeroAddress.selector);
+        desk.withdrawDesk(payable(address(0)));
+        vm.prank(owner);
+        desk.withdrawDesk(payable(owner));
+        assertEq(owner.balance, share);
+        vm.prank(owner);
+        vm.expectRevert(FrontDesk.NothingToWithdraw.selector);
+        desk.withdrawDesk(payable(owner));
+    }
+
+    function test_retire_returnsCircuitAndKeepsBalances() public {
+        _submit(alice);
+        address back = makeAddr("back");
+        vm.prank(alice);
+        vm.expectRevert(FrontDesk.NotOwner.selector);
+        desk.retire(back);
+        vm.prank(owner);
+        desk.retire(back);
+        assertTrue(desk.retired());
+        assertEq(deskCpu.ownerOf(DESK_ID), back);
+
+        vm.warp(block.timestamp + 1 days);
+        vm.prank(bob);
+        vm.expectRevert(FrontDesk.DeskRetired.selector);
+        desk.submit{value: MIN}(site, bytes32(0), NOTE);
+        vm.prank(siteHolder);
+        vm.expectRevert(FrontDesk.DeskRetired.selector);
+        desk.switchOn(address(siteCpu), SITE_ID, MIN);
+        vm.prank(owner);
+        vm.expectRevert(FrontDesk.DeskRetired.selector);
+        desk.retire(back);
+
+        // money stays withdrawable
+        vm.prank(siteHolder);
+        desk.withdrawSite(site, payable(siteHolder));
+        vm.prank(owner);
+        desk.withdrawDesk(payable(owner));
+        assertEq(address(desk).balance, 0);
+        // switching off still works
+        vm.prank(siteHolder);
+        desk.switchOff(site);
+        // the circuit cannot be sent back to a retired desk
+        vm.prank(back);
+        vm.expectRevert(FrontDesk.WrongNFT.selector);
+        deskCpu.safeTransferFrom(back, address(desk), DESK_ID);
+    }
+
+    function test_retire_refusesWithoutCircuitOrRecipient() public {
+        vm.prank(owner);
+        vm.expectRevert(FrontDesk.ZeroAddress.selector);
+        desk.retire(address(0));
+        FrontDesk fresh = new FrontDesk(address(hub), owner, address(deskCpu), 2, BPS, MIN, INTERVAL);
+        vm.prank(owner);
+        vm.expectRevert(FrontDesk.DeskNotReady.selector);
+        fresh.retire(owner);
+    }
+
+    function test_onERC721Received_onlyDeskCircuit() public {
+        deskCpu.mint(alice, 99);
+        vm.prank(alice);
+        vm.expectRevert(FrontDesk.WrongNFT.selector);
+        deskCpu.safeTransferFrom(alice, address(desk), 99);
+        siteCpu.mint(alice, DESK_ID);
+        vm.prank(alice);
+        vm.expectRevert(FrontDesk.WrongNFT.selector);
+        siteCpu.safeTransferFrom(alice, address(desk), DESK_ID);
+    }
+
+    function test_plainTransferRefused() public {
+        vm.prank(alice);
+        (bool ok,) = address(desk).call{value: 1}("");
+        assertFalse(ok);
+    }
+}
+
+contract FrontDeskAttackTest is DeskBase {
+    function test_reentry_throughHub_intoSubmit() public {
+        _submit(bob); // sibling success
+        hub.setReenter(address(desk), abi.encodeCall(FrontDesk.submit, (site, bytes32(0), NOTE)));
+        vm.prank(alice);
+        vm.expectRevert(FrontDesk.Reentrancy.selector);
+        desk.submit{value: MIN}(site, bytes32(0), NOTE);
+    }
+
+    function test_reentry_throughHub_intoWithdrawSite() public {
+        _submit(bob);
+        hub.setReenter(address(desk), abi.encodeCall(FrontDesk.withdrawSite, (site, payable(address(hub)))));
+        vm.prank(alice);
+        vm.expectRevert(FrontDesk.Reentrancy.selector);
+        desk.submit{value: MIN}(site, bytes32(0), NOTE);
+        assertEq(desk.siteBalance(site), MIN - MIN * BPS / 10_000);
+    }
+
+    function test_reentry_throughHub_intoSwitchOff() public {
+        _submit(bob);
+        hub.setReenter(address(desk), abi.encodeCall(FrontDesk.switchOff, (site)));
+        vm.prank(alice);
+        vm.expectRevert(FrontDesk.Reentrancy.selector);
+        desk.submit{value: MIN}(site, bytes32(0), NOTE);
+    }
+
+    function test_reentry_throughNFT_duringRetire() public {
+        _submit(alice);
+        // the circuit contract tries to pull the site's money while the desk hands back its NFT
+        deskCpu.setHook(address(desk), abi.encodeCall(FrontDesk.withdrawSite, (site, payable(address(deskCpu)))));
+        vm.prank(owner);
+        desk.retire(owner);
+        assertFalse(deskCpu.hookOk());
+        assertEq(bytes4(deskCpu.hookResult()), FrontDesk.Reentrancy.selector);
+        assertEq(desk.siteBalance(site), MIN - MIN * BPS / 10_000);
+    }
+
+    function test_reentry_throughWithdrawalRecipient() public {
+        _submit(alice);
+        _submit(bob);
+        uint256 share = desk.siteBalance(site);
+        Reenterer r = new Reenterer();
+        r.arm(address(desk), abi.encodeCall(FrontDesk.withdrawSite, (site, payable(address(r)))));
+        vm.prank(siteHolder);
+        desk.withdrawSite(site, payable(address(r)));
+        assertEq(r.received(), share, "paid once");
+        assertEq(bytes4(r.lastError()), FrontDesk.Reentrancy.selector);
+        assertEq(desk.siteBalance(site), 0);
+    }
+
+    function test_attack_strangerCannotRedirectPostage() public {
+        // a second, switched-off site: paying the first site's postage cannot route a note there
+        address other = makeAddr("other");
+        siteCpu.mint(other, 9);
+        hub.setOpened(hub.accountOf(address(siteCpu), 9), true);
+        vm.prank(other);
+        bytes32 site2 = desk.switchOn(address(siteCpu), 9, MIN);
+        vm.prank(other);
+        desk.switchOff(site2);
+        vm.prank(alice);
+        vm.expectRevert(FrontDesk.SiteOff.selector);
+        desk.submit{value: MIN}(site2, bytes32(0), NOTE);
+        assertEq(hub.inboxCount(site2), 0);
+    }
+}
+
+contract FrontDeskFuzzTest is DeskBase {
+    function testFuzz_splitAddsUpAndRoundsForSite(uint256 postage, uint256 bps) public {
+        postage = bound(postage, 1, 1 ether);
+        bps = bound(bps, 0, 5_000);
+        FrontDesk d = new FrontDesk(address(hub), owner, address(deskCpu), 3, bps, 1, 0);
+        deskCpu.mint(owner, 3);
+        hub.setOpened(hub.accountOf(address(deskCpu), 3), true);
+        vm.prank(owner);
+        deskCpu.safeTransferFrom(owner, address(d), 3);
+        vm.prank(siteHolder);
+        bytes32 s = d.switchOn(address(siteCpu), SITE_ID, postage);
+        vm.deal(alice, postage);
+        vm.prank(alice);
+        d.submit{value: postage}(s, bytes32(0), NOTE);
+        uint256 deskShare = d.deskBalance();
+        assertEq(deskShare + d.siteBalance(s), postage);
+        assertEq(deskShare, postage * bps / 10_000);
+        assertLe(deskShare * 10_000, postage * bps);
+        assertEq(address(d).balance, postage);
+    }
+
+    function testFuzz_rateLimitBoundary(uint256 wait) public {
+        wait = bound(wait, 0, 3 * INTERVAL);
+        uint256 t0 = block.timestamp;
+        _submit(alice);
+        vm.warp(t0 + wait);
+        vm.prank(alice);
+        if (wait < INTERVAL) {
+            vm.expectRevert(abi.encodeWithSelector(FrontDesk.RateLimited.selector, t0 + INTERVAL));
+            desk.submit{value: MIN}(site, bytes32(0), NOTE);
+        } else {
+            desk.submit{value: MIN}(site, bytes32(0), NOTE);
+            assertEq(desk.lastSentAt(alice), t0 + wait);
+        }
+    }
+
+    function testFuzz_wrongPostageAlwaysRefused(uint256 value) public {
+        value = bound(value, 0, 2 ether);
+        vm.assume(value != MIN);
+        vm.deal(alice, value);
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(FrontDesk.WrongPostage.selector, value, MIN));
+        desk.submit{value: value}(site, bytes32(0), NOTE);
+    }
+}

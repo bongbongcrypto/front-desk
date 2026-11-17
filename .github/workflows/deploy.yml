@@ -1,0 +1,94 @@
+name: deploy-desk
+
+# Deploys FrontDesk to X Layer mainnet. Costs real OKB (gas only, well under 0.001 OKB at 0.02 gwei).
+# Manual only, from main, under the "mainnet" Environment that holds DEPLOYER_KEY. The deployer pays gas;
+# the desk operator is the DESK_OWNER input. Not run until the owner decides to.
+
+on:
+  workflow_dispatch:
+    inputs:
+      desk_owner:
+        description: 'Desk operator address (withdraws the desk share, can retire)'
+        required: true
+      desk_circuits:
+        description: 'Processor contract of the desk circuit'
+        required: true
+      desk_token_id:
+        description: 'Token id of the desk circuit (its container must be opened)'
+        required: true
+      desk_share_bps:
+        description: 'Desk share of postage in basis points (0 to 5000)'
+        required: true
+        default: '2000'
+      min_postage_wei:
+        description: 'Lowest postage a site may ask, in wei (0.0005 OKB = 500000000000000)'
+        required: true
+        default: '500000000000000'
+      rate_interval_seconds:
+        description: 'Seconds between two notes from one sender (0 to 86400)'
+        required: true
+        default: '60'
+      confirm:
+        description: 'Type: deploy to X Layer mainnet'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-desk
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: deploy FrontDesk (mainnet, costs gas)
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: mainnet
+    env:
+      RPC: https://rpc.xlayer.tech
+      DESK_OWNER: ${{ inputs.desk_owner }}
+      DESK_CIRCUITS: ${{ inputs.desk_circuits }}
+      DESK_TOKEN_ID: ${{ inputs.desk_token_id }}
+      DESK_SHARE_BPS: ${{ inputs.desk_share_bps }}
+      MIN_POSTAGE_WEI: ${{ inputs.min_postage_wei }}
+      RATE_INTERVAL_SECONDS: ${{ inputs.rate_interval_seconds }}
+      CONFIRM: ${{ inputs.confirm }}
+    steps:
+      - name: Check inputs
+        run: |
+          set -euo pipefail
+          [[ "$CONFIRM" == "deploy to X Layer mainnet" ]] || { echo "confirmation text does not match"; exit 1; }
+          [[ "$DESK_OWNER" =~ ^0x[0-9a-fA-F]{40}$ ]] || { echo "bad desk_owner"; exit 1; }
+          [[ "$DESK_CIRCUITS" =~ ^0x[0-9a-fA-F]{40}$ ]] || { echo "bad desk_circuits"; exit 1; }
+          [[ "$DESK_TOKEN_ID" =~ ^[0-9]{1,30}$ ]] || { echo "bad desk_token_id"; exit 1; }
+          [[ "$DESK_SHARE_BPS" =~ ^[0-9]{1,4}$ ]] && (( DESK_SHARE_BPS <= 5000 )) || { echo "bad desk_share_bps"; exit 1; }
+          [[ "$MIN_POSTAGE_WEI" =~ ^[1-9][0-9]{0,18}$ ]] || { echo "bad min_postage_wei"; exit 1; }
+          [[ "$RATE_INTERVAL_SECONDS" =~ ^[0-9]{1,5}$ ]] && (( RATE_INTERVAL_SECONDS <= 86400 )) || { echo "bad rate_interval_seconds"; exit 1; }
+      - name: Check out (plain git)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init -q .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 1 origin "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%H %s'
+      - name: Install pinned toolchain
+        run: bash ci/setup.sh foundry
+      - name: Tests must pass first
+        run: forge test --no-match-path 'contracts/test/fork/*'
+      - name: Simulate against mainnet (no broadcast)
+        run: forge script contracts/script/DeployDesk.s.sol:DeployDesk --rpc-url "$RPC" --sender "$DESK_OWNER" -vv
+      - name: Broadcast
+        env:
+          DEPLOYER_KEY: ${{ secrets.DEPLOYER_KEY }}
+        run: |
+          set -euo pipefail
+          [[ -n "$DEPLOYER_KEY" ]] || { echo "DEPLOYER_KEY is not set in the mainnet Environment"; exit 1; }
+          forge script contracts/script/DeployDesk.s.sol:DeployDesk --rpc-url "$RPC" --broadcast --slow \
+            --private-key "$DEPLOYER_KEY" -vv

@@ -1,5 +1,8 @@
 name: ci
 
+# Every push: contract unit, attack, fuzz and invariant tests; sealing module against the pinned reference module.
+# Heavy fork runs live in k1.yml.
+
 on:
   push:
     branches: [main]
@@ -13,10 +16,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  smoke:
-    name: toolchain and fork read
+  test:
+    name: contracts and sealing
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - name: Check out (plain git)
         env:
@@ -31,13 +34,10 @@ jobs:
           git checkout -q FETCH_HEAD
           git log -1 --format='%H %s'
       - name: Install pinned toolchain
-        run: bash ci/setup.sh node,foundry,tapekit
-      - name: Read X Layer at the pinned fork block
-        run: |
-          set -euo pipefail
-          RPC=https://rpc.xlayer.tech
-          B=76145333
-          test "$(cast chain-id --rpc-url $RPC)" = 196
-          cast storage 0xe61a9c7213a6aa616c246a2b569e555b417b25ee 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc --block $B --rpc-url $RPC
-          cast call 0x68f65046fdeab90d8db376c27b5e6ae159d240cc 'ownerOf(uint256)(address)' 10 --block $B --rpc-url $RPC
-          cast call 0x10af08dc3a03076d6e58054392c357ba22873c24 'ownerOf(uint256)(address)' 4 --block $B --rpc-url $RPC
+        run: bash ci/setup.sh all
+      - name: Build
+        run: forge build --sizes
+      - name: Contract tests (unit, attack, fuzz, invariant)
+        run: forge test --no-match-path 'contracts/test/fork/*' -vv
+      - name: Sealing module against the TapeKit reference module
+        run: node --test web/test/

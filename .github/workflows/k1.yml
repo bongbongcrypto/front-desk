@@ -1,0 +1,64 @@
+name: k1
+
+# Kill check K1 on a fork of X Layer mainnet, $0, throwaway keys only. Nothing is sent to the chain: the fork lives in
+# the job. Runs when the contract, the sealing module or K1 itself changes, and on demand.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'contracts/**'
+      - 'web/**'
+      - 'k1/**'
+      - 'ci/**'
+      - 'foundry.toml'
+      - '.github/workflows/k1.yml'
+  workflow_dispatch:
+    inputs:
+      fork_block:
+        description: 'Fork block number, or "latest" to run against current mainnet state'
+        required: false
+        default: '76145333'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: k1-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  k1:
+    name: K1 desk delivery on an X Layer fork
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RPC: https://rpc.xlayer.tech
+      FORK_BLOCK: ${{ inputs.fork_block || '76145333' }}
+    steps:
+      - name: Check out (plain git)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init -q .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 1 origin "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%H %s'
+      - name: Install pinned toolchain
+        run: bash ci/setup.sh all
+      - name: Step 1 - seal a note with our browser module
+        run: node k1/seal.mjs
+      - name: Step 2 - deliver it through the desk on the fork (real hub)
+        run: |
+          set -euo pipefail
+          [[ "$FORK_BLOCK" =~ ^([0-9]+|latest)$ ]] || { echo "bad fork_block"; exit 1; }
+          block_args=()
+          [[ "$FORK_BLOCK" == latest ]] || block_args=(--fork-block-number "$FORK_BLOCK")
+          forge test --match-path 'contracts/test/fork/K1.fork.t.sol' --fork-url "$RPC" "${block_args[@]}" \
+            --fork-retries 5 --fork-retry-backoff 2000 -vv
+      - name: Step 3 - open it with the pinned TapeKit reference module
+        run: node k1/open.mjs
