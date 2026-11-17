@@ -25,6 +25,13 @@ contract DeskBase is Test {
     bytes32 site;
 
     bytes constant NOTE = hex"5453020100112233";
+    bytes32 constant SITE_KEY = bytes32(uint256(0x5173));
+    uint256 private _nonce;
+
+    /// A fresh payload on every call, so that no two test notes have the same digest.
+    function _note() internal returns (bytes memory) {
+        return abi.encodePacked(NOTE, ++_nonce);
+    }
 
     function setUp() public virtual {
         vm.warp(1_800_000_000);
@@ -45,6 +52,8 @@ contract DeskBase is Test {
         siteCpu.mint(siteHolder, SITE_ID);
         hub.setOpened(hub.accountOf(address(siteCpu), SITE_ID), true);
         vm.prank(siteHolder);
+        hub.publishKey(address(siteCpu), SITE_ID, SITE_KEY);
+        vm.prank(siteHolder);
         site = desk.switchOn(address(siteCpu), SITE_ID, MIN);
 
         vm.deal(alice, 10 ether);
@@ -53,7 +62,7 @@ contract DeskBase is Test {
 
     function _submit(address from) internal returns (uint256) {
         vm.prank(from);
-        return desk.submit{value: MIN}(site, bytes32(0), NOTE);
+        return desk.submit{value: MIN}(site, bytes32(0), _note());
     }
 }
 
@@ -238,7 +247,7 @@ contract FrontDeskSubmitTest is DeskBase {
         vm.warp(block.timestamp + INTERVAL);
         vm.deal(alice, 1 ether);
         vm.prank(alice);
-        desk.submit{value: 1 ether}(site, bytes32(0), NOTE);
+        desk.submit{value: 1 ether}(site, bytes32(0), _note());
     }
 
     function test_submit_refusesSwitchedOffSite() public {
@@ -318,11 +327,13 @@ contract FrontDeskSubmitTest is DeskBase {
         desk.submit{value: MIN}(site, bytes32(0), NOTE);
         (bool ok,) = desk.accepting(site);
         assertFalse(ok);
-        // the buyer switches on again and mail flows
+        // the buyer publishes a key, switches on again and mail flows
+        vm.prank(buyer);
+        hub.publishKey(address(siteCpu), SITE_ID, bytes32(uint256(0xb0b)));
         vm.prank(buyer);
         desk.switchOn(address(siteCpu), SITE_ID, 2 * MIN);
         vm.prank(bob);
-        desk.submit{value: 2 * MIN}(site, bytes32(0), NOTE);
+        desk.submit{value: 2 * MIN}(site, bytes32(0), _note());
     }
 
     function test_submit_refusesBurnedSite() public {
@@ -521,6 +532,8 @@ contract FrontDeskAttackTest is DeskBase {
         siteCpu.mint(other, 9);
         hub.setOpened(hub.accountOf(address(siteCpu), 9), true);
         vm.prank(other);
+        hub.publishKey(address(siteCpu), 9, bytes32(uint256(0x9)));
+        vm.prank(other);
         bytes32 site2 = desk.switchOn(address(siteCpu), 9, MIN);
         vm.prank(other);
         desk.switchOff(site2);
@@ -562,7 +575,7 @@ contract FrontDeskFuzzTest is DeskBase {
             vm.expectRevert(abi.encodeWithSelector(FrontDesk.RateLimited.selector, t0 + INTERVAL));
             desk.submit{value: MIN}(site, bytes32(0), NOTE);
         } else {
-            desk.submit{value: MIN}(site, bytes32(0), NOTE);
+            desk.submit{value: MIN}(site, bytes32(0), _note());
             assertEq(desk.lastSentAt(alice), t0 + wait);
         }
     }
@@ -578,9 +591,94 @@ contract FrontDeskFuzzTest is DeskBase {
             vm.expectRevert(abi.encodeWithSelector(FrontDesk.PostageTooHigh.selector, value, 1 ether));
             desk.submit{value: value}(site, bytes32(0), NOTE);
         } else {
-            desk.submit{value: value}(site, bytes32(0), NOTE);
+            desk.submit{value: value}(site, bytes32(0), _note());
             assertEq(desk.deskBalance() + desk.siteBalance(site), value);
             assertEq(address(desk).balance, value);
         }
+    }
+}
+
+/// Review findings M1, M2, L2 (2026-11-17). New errors are named by selector so that these tests compile against the
+/// desk before the fix and fail for the right reason.
+contract FrontDeskReviewTest is DeskBase {
+    bytes4 constant SITE_BOUND = bytes4(keccak256("SiteBound()"));
+    bytes4 constant DUPLICATE_NOTE = bytes4(keccak256("DuplicateNote()"));
+    bytes4 constant NO_USABLE_KEY = bytes4(keccak256("NoUsableKey()"));
+
+    /// M1: a hub upgraded to map another genuine circuit onto a bound site's container cannot rebind that site, and
+    /// the site's balance stays with the holder of the circuit it was bound to.
+    function test_switchOn_refusesRebindOfBoundSite() public {
+        _submit(alice);
+        _submit(bob);
+        uint256 owed = desk.siteBalance(site);
+        assertGt(owed, 0);
+
+        address attacker = makeAddr("attacker");
+        siteCpu.mint(attacker, 66);
+        address victimContainer = hub.accountOf(address(siteCpu), SITE_ID);
+        hub.setAccountOverride(address(siteCpu), 66, victimContainer); // the lying hub
+        vm.prank(attacker);
+        hub.publishKey(address(siteCpu), 66, bytes32(uint256(0xbad)));
+        assertEq(hub.endpointOf(hub.accountOf(address(siteCpu), 66)), site);
+
+        vm.prank(attacker);
+        vm.expectRevert(SITE_BOUND);
+        desk.switchOn(address(siteCpu), 66, MIN);
+
+        FrontDesk.Site memory s = desk.siteOf(site);
+        assertEq(s.circuits, address(siteCpu));
+        assertEq(s.tokenId, SITE_ID);
+        assertEq(s.holder, siteHolder);
+        vm.prank(attacker);
+        vm.expectRevert(FrontDesk.NotSiteHolder.selector);
+        desk.withdrawSite(site, payable(attacker));
+        vm.prank(siteHolder);
+        desk.withdrawSite(site, payable(siteHolder));
+        assertEq(siteHolder.balance, owed);
+    }
+
+    /// M2: the same sealed note (same site, ref and payload) is delivered once. A copy is refused whoever pays.
+    function test_submit_refusesDuplicateNote() public {
+        bytes memory p = _note();
+        vm.prank(bob);
+        desk.submit{value: MIN}(site, bytes32(0), p); // sibling success
+        uint256 inbox = hub.inboxCount(site);
+
+        vm.prank(alice); // another payer, not rate limited
+        vm.expectRevert(DUPLICATE_NOTE);
+        desk.submit{value: MIN}(site, bytes32(0), p);
+
+        vm.warp(block.timestamp + INTERVAL); // the same payer, past the rate limit
+        vm.prank(bob);
+        vm.expectRevert(DUPLICATE_NOTE);
+        desk.submit{value: MIN}(site, bytes32(0), p);
+
+        assertEq(hub.inboxCount(site), inbox);
+        assertEq(desk.receiptOf(site, 0).sender, bob);
+        // a different payload from the same payer goes through
+        vm.prank(bob);
+        desk.submit{value: MIN}(site, bytes32(0), _note());
+    }
+
+    /// L2: a site whose holder has no usable TapeSend key cannot be switched on; visitors could not seal to it.
+    function test_switchOn_refusesSiteWithoutUsableKey() public {
+        siteCpu.mint(bob, 8);
+        hub.setOpened(hub.accountOf(address(siteCpu), 8), true);
+        vm.prank(bob);
+        vm.expectRevert(NO_USABLE_KEY);
+        desk.switchOn(address(siteCpu), 8, MIN);
+        // the key published by a former holder is not usable for the next one
+        vm.prank(bob);
+        hub.publishKey(address(siteCpu), 8, bytes32(uint256(0x8)));
+        vm.prank(bob);
+        siteCpu.transferFrom(bob, alice, 8);
+        vm.prank(alice);
+        vm.expectRevert(NO_USABLE_KEY);
+        desk.switchOn(address(siteCpu), 8, MIN);
+        // sibling success: the new holder publishes a key and switches on
+        vm.prank(alice);
+        hub.publishKey(address(siteCpu), 8, bytes32(uint256(0xa11ce)));
+        vm.prank(alice);
+        desk.switchOn(address(siteCpu), 8, MIN);
     }
 }

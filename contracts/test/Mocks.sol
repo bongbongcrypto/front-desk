@@ -91,12 +91,26 @@ contract MockHub {
 
     event Sent(bytes32 indexed to, address indexed from, bytes32 indexed ref, uint256 inboxIndex, bytes payload);
 
+    error ContractHolder();
+    error EmptyKey();
+
+    struct KeyRecord {
+        bytes32 key;
+        address holder;
+        uint32 version;
+    }
+
     uint256 public constant MAX_PAYLOAD = 16_000;
     address public immutable factory;
     bytes32 public immutable circuitCodehash;
     mapping(address => bool) public opened;
     mapping(bytes32 => uint256) public inboxCount;
     mapping(bytes32 => mapping(uint256 => Entry)) private _inbox;
+    mapping(address container => KeyRecord) public keys;
+
+    // a hub upgraded to lie: container and current holder per (circuits, tokenId)
+    mapping(bytes32 => address) public accountOverride;
+    mapping(bytes32 => address) public currentOverride;
 
     // optional re-entry during send
     address public reenterTarget;
@@ -116,7 +130,17 @@ contract MockHub {
         reenterData = data;
     }
 
-    function accountOf(address circuits, uint256 tokenId) public pure returns (address) {
+    function setAccountOverride(address circuits, uint256 tokenId, address container) external {
+        accountOverride[keccak256(abi.encode(circuits, tokenId))] = container;
+    }
+
+    function setCurrentOverride(address circuits, uint256 tokenId, address current) external {
+        currentOverride[keccak256(abi.encode(circuits, tokenId))] = current;
+    }
+
+    function accountOf(address circuits, uint256 tokenId) public view returns (address) {
+        address o = accountOverride[keccak256(abi.encode(circuits, tokenId))];
+        if (o != address(0)) return o;
         return address(uint160(uint256(keccak256(abi.encode("container", circuits, tokenId)))));
     }
 
@@ -124,13 +148,47 @@ contract MockHub {
         return bytes32((block.chainid << 160) | uint256(uint160(container)));
     }
 
+    function _current(address circuits, uint256 tokenId) internal view returns (address c) {
+        c = currentOverride[keccak256(abi.encode(circuits, tokenId))];
+        if (c != address(0)) return c;
+        try MockCircuits(circuits).ownerOf(tokenId) returns (address o) {
+            c = o;
+        } catch {}
+    }
+
+    function _genuine(address circuits) internal view returns (bool) {
+        return circuits.codehash == circuitCodehash && MockFactory(factory).isCPU(circuits);
+    }
+
+    /// Same rule as the real hub: the caller is the current holder and a plain account; a new publish replaces the
+    /// record and bumps the version.
+    function publishKey(address circuits, uint256 tokenId, bytes32 key) external {
+        if (key == bytes32(0)) revert EmptyKey();
+        if (!_genuine(circuits)) revert NotCPU();
+        if (_current(circuits, tokenId) != msg.sender) revert NotHolder();
+        if (msg.sender.code.length != 0) revert ContractHolder();
+        KeyRecord storage r = keys[accountOf(circuits, tokenId)];
+        r.key = key;
+        r.holder = msg.sender;
+        r.version += 1;
+    }
+
+    /// Same `usable` rule as the real hub: a key exists, its publisher is still the current holder, the holder is a
+    /// plain account, the circuits are genuine. Key fields are zero unless usable.
     function keyFor(address circuits, uint256 tokenId) external view returns (KeyView memory v) {
         v.container = accountOf(circuits, tokenId);
         v.endpoint = endpointOf(v.container);
         v.opened = opened[v.container];
-        try MockCircuits(circuits).ownerOf(tokenId) returns (address o) {
-            v.current = o;
-        } catch {}
+        v.current = _current(circuits, tokenId);
+        KeyRecord storage r = keys[v.container];
+        v.version = r.version;
+        v.usable = r.key != bytes32(0) && v.current != address(0) && r.holder == v.current
+            && v.current.code.length == 0 && _genuine(circuits);
+        if (v.usable) {
+            v.suite = 1;
+            v.key = r.key;
+            v.chains = 4;
+        }
     }
 
     function inboxAt(bytes32 to, uint256 i) external view returns (Entry memory) {
@@ -169,7 +227,8 @@ contract MockHub {
     }
 }
 
-/// @dev Withdrawal recipient that tries to withdraw again from inside receive().
+/// @dev Withdrawal recipient that tries to withdraw again from inside receive(). It can also act as a caller
+///      (site holder or desk owner) through `exec`.
 contract Reenterer {
     address public target;
     bytes public data;
@@ -179,6 +238,15 @@ contract Reenterer {
     function arm(address target_, bytes calldata data_) external {
         target = target_;
         data = data_;
+    }
+
+    function exec(address to, bytes calldata call) external {
+        (bool ok, bytes memory ret) = to.call(call);
+        if (!ok) {
+            assembly {
+                revert(add(ret, 0x20), mload(ret))
+            }
+        }
     }
 
     receive() external payable {

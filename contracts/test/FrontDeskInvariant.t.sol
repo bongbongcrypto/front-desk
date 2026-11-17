@@ -8,6 +8,7 @@ import {MockCircuits, MockFactory, MockHub} from "./Mocks.sol";
 /// @dev Drives random sequences of switch, submit, sale and withdrawal against one desk with three sites.
 contract DeskHandler is Test {
     FrontDesk public desk;
+    MockHub public hub;
     MockCircuits public siteCpu;
     address public owner;
     bytes32[3] public sites;
@@ -17,8 +18,16 @@ contract DeskHandler is Test {
     uint256 public received;
     uint256 public paidOut;
 
-    constructor(FrontDesk desk_, MockCircuits siteCpu_, address owner_, bytes32[3] memory sites_, address[3] memory holders_) {
+    constructor(
+        FrontDesk desk_,
+        MockHub hub_,
+        MockCircuits siteCpu_,
+        address owner_,
+        bytes32[3] memory sites_,
+        address[3] memory holders_
+    ) {
         desk = desk_;
+        hub = hub_;
         siteCpu = siteCpu_;
         owner = owner_;
         sites = sites_;
@@ -27,6 +36,7 @@ contract DeskHandler is Test {
     }
 
     uint256 public delivered;
+    uint256 public nonce;
 
     function submit(uint256 senderSeed, uint256 siteSeed, uint256 wait, uint256 extra) external {
         vm.warp(block.timestamp + bound(wait, 0, 120));
@@ -37,7 +47,7 @@ contract DeskHandler is Test {
         uint256 postage = floor + bound(extra, 0, 1e15);
         vm.deal(s, postage);
         vm.prank(s);
-        try desk.submit{value: postage}(site, bytes32(0), hex"545302") {
+        try desk.submit{value: postage}(site, bytes32(0), abi.encodePacked(hex"545302", ++nonce)) {
             received += postage;
             delivered += 1;
         } catch {}
@@ -46,7 +56,10 @@ contract DeskHandler is Test {
     function repost(uint256 siteSeed, uint256 postage) external {
         uint256 i = siteSeed % 3;
         postage = bound(postage, desk.minPostage(), 1 ether);
-        vm.prank(siteCpu.ownerOf(i + 1));
+        address h = siteCpu.ownerOf(i + 1);
+        vm.prank(h);
+        hub.publishKey(address(siteCpu), i + 1, keccak256(abi.encode("key", h)));
+        vm.prank(h);
         desk.switchOn(address(siteCpu), i + 1, postage);
         holders[i] = siteCpu.ownerOf(i + 1);
     }
@@ -103,9 +116,11 @@ contract FrontDeskInvariantTest is Test {
             siteCpu.mint(holders[i], i + 1);
             hub.setOpened(hub.accountOf(address(siteCpu), i + 1), true);
             vm.prank(holders[i]);
+            hub.publishKey(address(siteCpu), i + 1, keccak256(abi.encode("key", holders[i])));
+            vm.prank(holders[i]);
             sites[i] = desk.switchOn(address(siteCpu), i + 1, 1e14 + i * 7);
         }
-        handler = new DeskHandler(desk, siteCpu, owner, sites, holders);
+        handler = new DeskHandler(desk, hub, siteCpu, owner, sites, holders);
         handler.submit(0, 0, 0, 0); // at least one delivery in every run
         require(handler.delivered() == 1, "setup delivery");
         targetContract(address(handler));
