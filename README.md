@@ -20,15 +20,24 @@ withdrawn by pull. Full rules and every refusal: [SPEC.md](SPEC.md).
 | `web/seal.js` | browser sealing (X25519, HKDF-SHA256, XChaCha20-Poly1305), TAP-10 v2 payloads |
 | `k1/` | the fork check: seal with `web/seal.js`, deliver through the desk on a fork, open with the TapeKit reference module |
 | `ci/setup.sh` | pinned toolchain, every download checked against its publisher's sha256 |
+| `ci/check-deploy-inputs.sh`, `ci/mutants.py` | deploy input checks (checksummed addresses); the removal test |
 
 ## Checks
 
-- `ci` (every push): contract tests and the sealing module against the TapeKit reference module and its TAP-10
-  vectors, byte for byte.
+- `ci` (every push to `main`): contract tests against mock contracts (unit, attack, fuzz, and invariant tests checked
+  against an independent model of the rules) and the sealing module against the TapeKit reference module and its
+  TAP-10 vectors, byte for byte.
 - `k1` (when contracts, sealing or K1 change, or on demand): on a fork of X Layer mainnet, a desk holding a real opened
   circuit delivers a note from a wallet that holds no circuit into a real site inbox through the real hub; the
   reference module then opens the payload the hub logged.
+  The receipt's payer must equal the visitor named in the sealed text, and a copy and a note sealed to a stale key are
+  refused on the real hub. Also once a day against the latest block.
+- `mutants` (when the contract changes, or on demand): every guard of the desk is taken out one at a time and the
+  tests must fail each time.
 - `deploy-desk`: manual mainnet deployment, never run automatically.
+
+A site holder who sells, lends or deposits the site NFT should withdraw the site's share first: the unpaid share goes
+to whoever holds the NFT when it is withdrawn.
 
 ## Prior art and what it builds on
 

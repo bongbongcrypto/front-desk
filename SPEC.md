@@ -1,7 +1,8 @@
 # Front Desk: contract specification
 
-Status: draft for the first build (2026-11-17). Nothing is deployed. Chain: X Layer mainnet (chain id 196) only;
-TapeOut has no testnet, so every test runs on a fork of mainnet inside GitHub Actions with throwaway keys.
+Status: draft, revised after the security reviews of 2026-11-17. Nothing is deployed. Chain: X Layer mainnet (chain id
+196) only. TapeOut has no testnet: the unit, attack, fuzz and invariant tests run against mock contracts on every push
+to `main`, and K1 runs against the real hub on a fork of mainnet inside GitHub Actions, with throwaway keys.
 
 ## 1. What the desk is
 
@@ -25,7 +26,7 @@ The desk never reads, stores or checks the content. It cannot open a note: it ha
 | Name | Meaning | Allowed values |
 |---|---|---|
 | `hub` | TapeSend / DeWEB hub proxy | a contract |
-| `owner` | the desk operator: withdraws the desk share, can retire the desk | not zero. Not transferable |
+| `owner` | the desk operator: withdraws the desk share, can retire the desk | not zero. Not transferable (see below) |
 | `deskCircuits`, `deskTokenId` | the circuit the desk holds | a genuine processor (code hash equals `hub.circuitCodehash()` and `factory.isCPU`) |
 | `deskShareBps` | the desk's share of each postage, in basis points | 0 to 5,000 (`MAX_DESK_SHARE_BPS`) |
 | `minPostage` | lowest floor a site may set, in wei | 1 wei to 1 OKB (`MAX_POSTAGE`) |
@@ -33,6 +34,12 @@ The desk never reads, stores or checks the content. It cannot open a note: it ha
 
 The deployer only pays gas: `owner` is a constructor argument, so the account that deploys need not be the account
 that operates the desk.
+
+`owner` cannot be changed. If its key is lost, the desk keeps serving sites and every site balance stays withdrawable,
+but the desk's own circuit (about 0.08 OKB to open) and the unwithdrawn desk share are locked for good. A transfer
+function would not help in that case, since it needs the lost key. A mistyped owner is stopped before deployment: the
+deploy workflow requires the owner address in its EIP-55 checksummed form, and the deployed desk's `owner()` is checked
+against it; the circuit's holder reads `owner()` on the explorer before sending the circuit to the desk.
 
 Proposed mainnet values (owner decides at deploy time): `deskShareBps` 2,000 (20%), `minPostage` 0.0005 OKB
 (500,000,000,000,000 wei), `rateInterval` 60 seconds.
@@ -58,23 +65,33 @@ taken from the caller.
 
 | Action | Who | Checks, in order | Effect |
 |---|---|---|---|
-| `switchOn(circuits, tokenId, floor)` | the site circuit's current holder | lock free; not retired; `circuits` is a genuine processor; container opened; caller is `ownerOf(tokenId)`; `minPostage <= floor <= MAX_POSTAGE` | site on, floor set, the caller recorded as the holder who switched on |
+| `switchOn(circuits, tokenId, floor)` | the site circuit's current holder | lock free; not retired; `circuits` is a genuine processor; container opened; caller is both `ownerOf(tokenId)` and the hub's `keyFor(...).current`; the hub reports a usable key for the site (`keyFor(...).usable`); `minPostage <= floor <= MAX_POSTAGE`; the site is not already bound to another `(circuits, tokenId)` | site on, floor set, the caller recorded as the holder who switched on. The first switch-on binds the site to its `(circuits, tokenId)` for good |
 | `switchOff(site)` | the site circuit's current holder | lock free; site known; caller is `ownerOf` now | site off. Allowed after retire |
-| `submit(site, ref, payload)` with `msg.value` | anyone | lock free; not retired; the desk holds its circuit; site known; site on; site's `ownerOf` still equals the holder who switched on; `floor <= msg.value <= MAX_POSTAGE`; the sender's rate limit | shares credited, sender's time recorded, then `hub.send(deskCircuits, deskTokenId, site, ref, payload)`, then receipt stored |
+| `submit(site, ref, payload, siteKey)` with `msg.value` | anyone | lock free; not retired; the desk holds its circuit; site known; site on; site's `ownerOf` still equals the holder who switched on; `siteKey` is the site's usable key now (`keyFor(...).usable` and `.key == siteKey`); `floor <= msg.value <= MAX_POSTAGE`; the sender's rate limit; the same note (same site and hub digest) was not delivered before | note marked delivered, shares credited, sender's time recorded, then `hub.send(deskCircuits, deskTokenId, site, ref, payload)`, then receipt stored |
 | `withdrawSite(site, to)` | the site circuit's **current** holder | lock free; site known; caller is `ownerOf` now; `to` not zero; balance not zero | balance set to zero, then sent to `to` |
 | `withdrawDesk(to)` | `owner` | lock free; `to` not zero; balance not zero | balance set to zero, then sent to `to` |
 | `retire(to)` | `owner` | lock free; not retired; the desk holds its circuit; `to` not zero | retired for good, then the desk's circuit is moved to `to` with `transferFrom` |
 | receive the desk circuit | the circuit contract, through `safeTransferFrom` | the NFT is exactly `(deskCircuits, deskTokenId)`; not retired | accepted |
 
 `ref` and `payload` are passed to the hub unchanged. The browser binds `ref` into the sealed context, so the desk
-must not change it.
+must not change it. In the hub, `ref` is the id of the message a note replies to, 0 if none; the browser sends 0, or
+the id of a real message when the visitor replies, and never any other value.
+
+`siteKey` is the key the browser sealed to, read from `accepting(site)` (or the hub's `keyFor`) just before sealing.
+If the site changed hands and was switched on again, or its holder published another key, between sealing and
+inclusion, `submit` refuses with `SiteKeyChanged` and charges nothing; the visitor seals again to the new key.
 
 ### 4.1 When the site's NFT is sold
 
-- The switch does not pass to the buyer. `submit` refuses with `SiteHolderChanged` until the new holder calls
-  `switchOn` again. Reason: notes are sealed to the key bound to the holder, and the new holder never agreed to the
-  floor or to desk mail.
-- The site's unpaid share follows the NFT: only the current holder can withdraw it. The former holder cannot.
+- The switch does not pass to the buyer. `submit` refuses with `SiteHolderChanged` while the current holder differs
+  from the holder who switched on, until the new holder publishes a key and calls `switchOn` again. Reason: notes are
+  sealed to the key bound to the holder, and the new holder never agreed to the floor or to desk mail. The desk
+  compares addresses only: if the NFT comes back to the holder who switched on (A to B to A), the earlier switch-on
+  of A applies again, and notes go through only while the key of A is still the site's usable key.
+- The site's unpaid share follows the NFT: only the current holder can withdraw it. The former holder cannot. Anyone
+  who holds the NFT even for one transaction (a buyer, an escrow, a lending pool, a flash loan) can withdraw it, so a
+  holder withdraws before selling, lending or depositing the NFT. (Plan section 4 item 1; crediting each holder
+  instead is an open owner decision.)
 
 ### 4.2 Retire
 
@@ -93,13 +110,17 @@ deployed and given the same circuit for the cost of gas.
 | `rateInterval > 86_400` | `IntervalTooLong(interval, max)` |
 | The circuit contract is not a genuine processor | `NotCPU()` |
 | The site's container is not opened | `NotOpened()` |
-| Caller is not the site circuit's current holder | `NotSiteHolder()` |
+| Caller is not the site circuit's current holder (by the NFT or by the hub) | `NotSiteHolder()` |
+| The site has no usable TapeSend key at switch-on | `NoUsableKey()` |
+| The site is already bound to another `(circuits, tokenId)` | `SiteBound()` |
 | Caller is not `owner` | `NotOwner()` |
 | Floor below `minPostage` at switch-on | `PostageBelowMinimum(floor, minPostage)` |
 | Floor above `MAX_POSTAGE` at switch-on, or `msg.value` above `MAX_POSTAGE` at submit | `PostageTooHigh(amount, max)` |
 | Site never switched on (unknown endpoint) | `UnknownSite()` |
 | Site switched off | `SiteOff()` |
-| Site NFT changed hands since switch-on | `SiteHolderChanged()` |
+| Site NFT is held by someone other than the holder who switched on | `SiteHolderChanged()` |
+| `siteKey` is not the site's usable key now | `SiteKeyChanged()` |
+| The same note (site and hub digest) was already delivered | `DuplicateNote()` |
 | `msg.value` below the site's floor | `PostageTooLow(sent, floor)` |
 | Sender wrote less than `rateInterval` seconds ago | `RateLimited(nextAllowedAt)` |
 | The desk does not hold its circuit (before it arrives) | `DeskNotReady()` |
@@ -127,15 +148,30 @@ single address from flooding one inbox within a block.
 - `deliveries` counts notes delivered. The hub's `outboxPage(deskContainer, …)` lists every delivery's site and
   index, so all receipts can be read with view calls, without scanning event logs.
 - The sender recorded in the receipt is the address that paid. Any address written inside the sealed text is only a
-  claim by the visitor.
+  claim by the visitor. The reader shows "from 0x..." only when the receipt's sender equals the address claimed in
+  the opened text, and otherwise labels the note "payer differs from the claimed sender". (Checked in K1; the
+  reader page is not built yet.)
+- Copies: every payload is public in the hub's `Sent` log. The desk delivers a note (same site, `ref` and payload)
+  once: `delivered(site, digest)` is set on delivery and a copy is refused with `DuplicateNote`, whoever pays. A copy
+  sent ahead of the visitor's own transaction makes the visitor's transaction revert (postage returned); the visitor
+  seals again. A desk deployed later with the same circuit has the same `from`, so it would accept a copy of an old
+  note; the payer check above shows such a copy as "payer differs".
 
 ## 8. Trust and safety
 
-- The hub is upgradeable by one plain account. The desk treats it as untrusted: all state is written before the hub
-  call, every state-changing function holds one lock, and the receipt write after the call happens under the lock.
+- The hub is upgradeable by one plain account. All state is written before the hub call, every state-changing
+  function holds one lock, and the receipt write after the call happens under the lock. The desk still relies on the
+  hub for three answers: a site's endpoint (`accountOf`, `endpointOf`), whether a processor is genuine
+  (`circuitCodehash`, `factory`), and a site's key and opened state (`keyFor`). A hub upgraded to lie can therefore:
+  refuse or censor notes; give visitors a wrong key to seal to; and bind a site that was never switched on to a wrong
+  circuit, so that visitors who pay that site pay the wrong holder. It cannot move money that is already credited:
+  a site is bound to its `(circuits, tokenId)` once (`SiteBound`), and withdrawals read the holder from the circuit
+  NFT itself, whose beacon has no owner. Every K1 run and every deploy checks that the hub runs the implementation the
+  build was checked against.
 - Payments out are pull only, with the balance set to zero before the transfer.
-- The desk's own circuit is accepted only through `safeTransferFrom` of the exact NFT. Other NFTs sent with
-  `safeTransferFrom` are refused. An NFT forced in with plain `transferFrom` is not recoverable (no sweep function).
+- `safeTransferFrom` into the desk is accepted only for the exact desk NFT, and only before retire. The desk circuit
+  sent with a plain `transferFrom` also makes the desk ready (the desk checks `ownerOf`, not how the NFT arrived).
+  Any other NFT forced in with plain `transferFrom` is not recoverable (no sweep function).
 - No admin can change the split, the minimum, the rate, the hub or the owner, and no admin can touch site balances.
 - Not upgradeable, no `selfdestruct`, no `delegatecall`.
 
@@ -156,6 +192,7 @@ in both directions.
 ## 10. Limits
 
 - Payload at most 16,000 bytes (the hub's limit).
+- Gas: `submit` of a 410-byte note used about 452,600 execution gas on the fork (K1), about 0.000009 OKB at 0.02 gwei.
 - One desk serves any number of sites. Every desk note in a site's inbox has the same `from`; the official client
   marks such notes "indirect", and muting the desk mutes all of them.
 - The desk cannot prove who wrote a note, only who paid for it.
