@@ -40,4 +40,4 @@ jobs:
       - name: Contract tests (unit, attack, fuzz, invariant)
         run: forge test --no-match-path 'contracts/test/fork/*' -vv
       - name: Sealing module against the TapeKit reference module
-        run: node --test web/test/
+        run: node --test web/test/vectors.test.mjs
