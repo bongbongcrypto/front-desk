@@ -14,7 +14,8 @@ import sys
 
 SRC = pathlib.Path("contracts/src/FrontDesk.sol")
 
-# name, [(exact text, replacement), ...]; every exact text must occur exactly once in the source
+# name, [(exact text, replacement), ...] and optionally the one test that must catch it; every exact text must occur
+# exactly once in the source
 MUTANTS = [
     ("switchOn: retired check", [(
         "        if (retired) revert DeskRetired();\n        if (!_genuine(circuits)) revert NotCPU();\n",
@@ -78,7 +79,8 @@ MUTANTS = [
         ("function withdrawSite(bytes32 site, address payable to) external locked {",
          "function withdrawSite(bytes32 site, address payable to) external {"),
         ("        siteBalance[site] = 0;\n        emit SiteWithdrawn(site, msg.sender, to, amount);\n        _pay(to, amount);",
-         "        emit SiteWithdrawn(site, msg.sender, to, amount);\n        _pay(to, amount);\n        siteBalance[site] = 0;")]),
+         "        emit SiteWithdrawn(site, msg.sender, to, amount);\n        _pay(to, amount);\n        siteBalance[site] = 0;")],
+     "test_reentry_contractHolderPaidOnce"),
     ("withdrawDesk: owner only", [(
         "function withdrawDesk(address payable to) external onlyOwner locked {",
         "function withdrawDesk(address payable to) external locked {")]),
@@ -89,7 +91,8 @@ MUTANTS = [
         ("function withdrawDesk(address payable to) external onlyOwner locked {",
          "function withdrawDesk(address payable to) external onlyOwner {"),
         ("        deskBalance = 0;\n        emit DeskWithdrawn(to, amount);\n        _pay(to, amount);",
-         "        emit DeskWithdrawn(to, amount);\n        _pay(to, amount);\n        deskBalance = 0;")]),
+         "        emit DeskWithdrawn(to, amount);\n        _pay(to, amount);\n        deskBalance = 0;")],
+     "test_reentry_contractOwnerPaidOnce"),
     ("retire: owner only", [("function retire(address to) external onlyOwner locked {", "function retire(address to) external locked {")]),
     ("retire: lock", [("function retire(address to) external onlyOwner locked {", "function retire(address to) external onlyOwner {")]),
     ("retire: once", [(
@@ -119,7 +122,7 @@ def main():
         print(base.stdout[-4000:], base.stderr[-2000:])
         sys.exit("the unmutated desk does not pass its tests; mutants would prove nothing")
     caught, survived, broken = [], [], []
-    for name, edits in MUTANTS:
+    for name, edits, *only in MUTANTS:
         src = original
         for old, new in edits:
             n = src.count(old)
@@ -132,11 +135,11 @@ def main():
                 broken.append(name)
                 print(f"BROKEN   {name} (does not compile)")
                 continue
-            r = run(TEST)
+            r = run(TEST + (["--match-test", only[0]] if only else []))
             if r.returncode != 0:
                 failed = [l.strip() for l in r.stdout.splitlines() if l.strip().startswith("[FAIL")]
                 caught.append(name)
-                print(f"CAUGHT   {name}: {failed[0] if failed else 'tests failed'}")
+                print(f"CAUGHT   {name}: {failed[0] if failed else 'tests failed'}" + (f" (only {only[0]} run)" if only else ""))
             else:
                 survived.append(name)
                 print(f"SURVIVED {name}")

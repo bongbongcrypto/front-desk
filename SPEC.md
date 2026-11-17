@@ -90,8 +90,8 @@ inclusion, `submit` refuses with `SiteKeyChanged` and charges nothing; the visit
   of A applies again, and notes go through only while the key of A is still the site's usable key.
 - The site's unpaid share follows the NFT: only the current holder can withdraw it. The former holder cannot. Anyone
   who holds the NFT even for one transaction (a buyer, an escrow, a lending pool, a flash loan) can withdraw it, so a
-  holder withdraws before selling, lending or depositing the NFT. (Plan section 4 item 1; crediting each holder
-  instead is an open owner decision.)
+  holder withdraws before selling, lending or depositing the NFT. (Crediting each holder who earned it instead is
+  still under consideration before the deployment.)
 
 ### 4.2 Retire
 

@@ -599,7 +599,7 @@ contract FrontDeskFuzzTest is DeskBase {
     }
 }
 
-/// Review findings M1, M2, L2 (2026-11-17). New errors are named by selector so that these tests compile against the
+/// Security review findings M1, M2, L2 (2026-11-17). New errors are named by selector so that these tests compile against the
 /// desk before the fix and fail for the right reason.
 contract FrontDeskReviewTest is DeskBase {
     bytes4 constant SITE_BOUND = bytes4(keccak256("SiteBound()"));
@@ -684,7 +684,7 @@ contract FrontDeskReviewTest is DeskBase {
     }
 }
 
-/// Codex review finding 2 (2026-11-17): a note sealed to a key that is no longer the site's usable key is refused
+/// Security review (2026-11-17): a note sealed to a key that is no longer the site's usable key is refused
 /// before any charge, so a sale plus a new switch-on, or a key change, cannot turn it into a paid, unreadable note.
 contract FrontDeskSealedKeyTest is DeskBase {
     bytes32 constant BUYER_KEY = bytes32(uint256(0xb0b));
@@ -757,7 +757,7 @@ contract FrontDeskSealedKeyTest is DeskBase {
     }
 }
 
-/// Review findings L5 (Opus) and 3 (Codex): each guard has a test that fails when the guard alone is removed.
+/// Security review (2026-11-17): each guard has a test that fails when the guard alone is removed.
 contract FrontDeskGuardTest is DeskBase {
     /// The hub says the stranger is the current holder, but the NFT says otherwise: refused.
     function test_switchOn_refusesWhenOnlyTheHubSaysHolder() public {
@@ -787,10 +787,23 @@ contract FrontDeskGuardTest is DeskBase {
     }
 
     /// The site NFT now sits with a contract (escrow, pool) that re-enters withdrawSite when paid: paid once.
+    /// A second site holds enough that a second payout would be possible if the desk allowed it.
     function test_reentry_contractHolderPaidOnce() public {
         _submit(alice);
         _submit(bob);
         uint256 share = desk.siteBalance(site);
+        address other = makeAddr("other");
+        siteCpu.mint(other, 9);
+        hub.setOpened(hub.accountOf(address(siteCpu), 9), true);
+        vm.prank(other);
+        hub.publishKey(address(siteCpu), 9, bytes32(uint256(0x9)));
+        vm.prank(other);
+        bytes32 site2 = desk.switchOn(address(siteCpu), 9, MIN);
+        address carol = makeAddr("carol");
+        vm.deal(carol, 1 ether);
+        vm.prank(carol);
+        desk.submit{value: 1 ether}(site2, bytes32(0), _note(), bytes32(uint256(0x9)));
+        assertGe(address(desk).balance, 3 * share, "room for a second payout");
         Reenterer r = new Reenterer();
         vm.prank(siteHolder);
         siteCpu.transferFrom(siteHolder, address(r), SITE_ID);
@@ -799,7 +812,7 @@ contract FrontDeskGuardTest is DeskBase {
         assertEq(r.received(), share, "paid once");
         assertEq(bytes4(r.lastError()), FrontDesk.Reentrancy.selector);
         assertEq(desk.siteBalance(site), 0);
-        assertEq(address(desk).balance, desk.deskBalance());
+        assertEq(address(desk).balance, desk.deskBalance() + desk.siteBalance(site2), "the other site is still backed");
     }
 
     /// switchOn re-entered from inside the hub call of submit hits the lock.
