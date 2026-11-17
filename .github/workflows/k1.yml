@@ -1,7 +1,8 @@
 name: k1
 
 # Kill check K1 on a fork of X Layer mainnet, $0, throwaway keys only. Nothing is sent to the chain: the fork lives in
-# the job. Runs when the contract, the sealing module or K1 itself changes, and on demand.
+# the job. Runs when the contract, the sealing module or K1 itself changes, on demand, and once a day against the
+# current mainnet state (latest block), so a hub upgrade or a change to the two circuits shows up as a red run.
 
 on:
   push:
@@ -13,6 +14,8 @@ on:
       - 'ci/**'
       - 'foundry.toml'
       - '.github/workflows/k1.yml'
+  schedule:
+    - cron: '17 21 * * *' # 06:17 KST, once a day, latest block
   workflow_dispatch:
     inputs:
       fork_block:
@@ -34,7 +37,7 @@ jobs:
     timeout-minutes: 15
     env:
       RPC: https://rpc.xlayer.tech
-      FORK_BLOCK: ${{ inputs.fork_block || '76145333' }}
+      FORK_BLOCK: ${{ github.event_name == 'schedule' && 'latest' || inputs.fork_block || '76145333' }}
     steps:
       - name: Check out (plain git)
         env:
@@ -62,9 +65,10 @@ jobs:
             --fork-retries 5 --fork-retry-backoff 2000 -vv
       - name: Step 3 - open it with the pinned TapeKit reference module
         run: node k1/open.mjs
-      - name: Step 4 - deploy script dry run on the fork (no key, no broadcast)
+      - name: Step 4 - deploy gates on the fork (input checks, DeployDesk.check, run(); no key, no broadcast)
         env:
           DESK_OWNER: '0x000000000000000000000000000000000000dEaD'
+          DEPLOYER: '0x000000000000000000000000000000000000dEaD'
           DESK_SHARE_BPS: '2000'
           MIN_POSTAGE_WEI: '500000000000000'
           RATE_INTERVAL_SECONDS: '60'
@@ -72,12 +76,27 @@ jobs:
           set -euo pipefail
           export DESK_CIRCUITS=$(node -p 'require("./k1/config.json").desk.circuits')
           export DESK_TOKEN_ID=$(node -p 'require("./k1/config.json").desk.tokenId')
+          bash ci/check-deploy-inputs.sh
+          refused() { # expected message, then the bad input as NAME=value
+            local want="$1" out
+            shift
+            if out=$(env "$@" bash ci/check-deploy-inputs.sh 2>&1); then echo "accepted a bad input: $*"; exit 1; fi
+            [[ "$out" == *"$want"* ]] || { echo "wrong refusal for $*: $out"; exit 1; }
+            echo "refused as expected ($*): $want"
+          }
+          refused 'DESK_OWNER must be written in its checksummed form 0x000000000000000000000000000000000000dEaD' \
+            DESK_OWNER=0x000000000000000000000000000000000000dead
+          refused 'DEPLOYER is the zero address' DEPLOYER=0x0000000000000000000000000000000000000000
+          refused 'DESK_SHARE_BPS (0 to 5000)' DESK_SHARE_BPS=5001
           want=$(node -p 'require("./k1/config.json").desk.container.toLowerCase()')
           block_args=()
           [[ "$FORK_BLOCK" == latest ]] || block_args=(--fork-block-number "$FORK_BLOCK")
-          out=$(forge script contracts/script/DeployDesk.s.sol:DeployDesk --rpc-url "$RPC" "${block_args[@]}" -vv 2>&1) \
-            || { echo "$out"; exit 1; }
+          out=$(forge script contracts/script/DeployDesk.s.sol:DeployDesk --rpc-url "$RPC" "${block_args[@]}" \
+            --sender "$DEPLOYER" -vv 2>&1) || { echo "$out"; exit 1; }
           echo "$out"
           got=$(echo "$out" | grep -oiE 'desk container 0x[0-9a-f]{40}' | awk '{print tolower($3)}')
-          [[ -n "$got" && "$got" == "$want" ]] || { echo "deploy script dry run: desk container '$got' != '$want'"; exit 1; }
-          echo "deploy script dry run: desk container $got as expected" | tee -a "$GITHUB_STEP_SUMMARY"
+          owner=$(echo "$out" | grep -oiE 'desk owner 0x[0-9a-f]{40}' | awk '{print $3}')
+          [[ -n "$got" && "$got" == "$want" ]] || { echo "dry run: desk container '$got' != '$want'"; exit 1; }
+          [[ "$owner" == "$DESK_OWNER" ]] || { echo "dry run: desk owner '$owner' != '$DESK_OWNER'"; exit 1; }
+          echo "deploy gates on the fork: inputs checked (good and 3 bad), hub implementation pinned, desk circuit" \
+            "exists and is opened, run() deployed with owner $owner and container $got" | tee -a "$GITHUB_STEP_SUMMARY"

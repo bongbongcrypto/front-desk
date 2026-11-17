@@ -3,12 +3,18 @@ name: deploy-desk
 # Deploys FrontDesk to X Layer mainnet. Costs real OKB (gas only, well under 0.001 OKB at 0.02 gwei).
 # Manual only, from main, under the "mainnet" Environment that holds DEPLOYER_KEY. The deployer pays gas;
 # the desk operator is the DESK_OWNER input. Not run until the owner decides to.
+# Gates before any gas: typed confirmation; checksummed owner and deployer addresses (ci/check-deploy-inputs.sh, also
+# exercised in every k1 run); unit tests; DeployDesk.check (hub implementation, desk circuit exists and is opened);
+# the key must belong to the typed deployer address; after deploy, the desk's owner must equal DESK_OWNER.
 
 on:
   workflow_dispatch:
     inputs:
       desk_owner:
-        description: 'Desk operator address (withdraws the desk share, can retire)'
+        description: 'Desk operator address, EIP-55 checksummed (withdraws the desk share, can retire; immutable)'
+        required: true
+      deployer:
+        description: 'Address of DEPLOYER_KEY, EIP-55 checksummed (pays gas only)'
         required: true
       desk_circuits:
         description: 'Processor contract of the desk circuit'
@@ -49,6 +55,7 @@ jobs:
     env:
       RPC: https://rpc.xlayer.tech
       DESK_OWNER: ${{ inputs.desk_owner }}
+      DEPLOYER: ${{ inputs.deployer }}
       DESK_CIRCUITS: ${{ inputs.desk_circuits }}
       DESK_TOKEN_ID: ${{ inputs.desk_token_id }}
       DESK_SHARE_BPS: ${{ inputs.desk_share_bps }}
@@ -56,16 +63,10 @@ jobs:
       RATE_INTERVAL_SECONDS: ${{ inputs.rate_interval_seconds }}
       CONFIRM: ${{ inputs.confirm }}
     steps:
-      - name: Check inputs
+      - name: Check the typed confirmation
         run: |
           set -euo pipefail
           [[ "$CONFIRM" == "deploy to X Layer mainnet" ]] || { echo "confirmation text does not match"; exit 1; }
-          [[ "$DESK_OWNER" =~ ^0x[0-9a-fA-F]{40}$ ]] || { echo "bad desk_owner"; exit 1; }
-          [[ "$DESK_CIRCUITS" =~ ^0x[0-9a-fA-F]{40}$ ]] || { echo "bad desk_circuits"; exit 1; }
-          [[ "$DESK_TOKEN_ID" =~ ^[0-9]{1,30}$ ]] || { echo "bad desk_token_id"; exit 1; }
-          [[ "$DESK_SHARE_BPS" =~ ^[0-9]{1,4}$ ]] && (( DESK_SHARE_BPS <= 5000 )) || { echo "bad desk_share_bps"; exit 1; }
-          [[ "$MIN_POSTAGE_WEI" =~ ^[1-9][0-9]{0,18}$ ]] || { echo "bad min_postage_wei"; exit 1; }
-          [[ "$RATE_INTERVAL_SECONDS" =~ ^[0-9]{1,5}$ ]] && (( RATE_INTERVAL_SECONDS <= 86400 )) || { echo "bad rate_interval_seconds"; exit 1; }
       - name: Check out (plain git)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -80,15 +81,19 @@ jobs:
           git log -1 --format='%H %s'
       - name: Install pinned toolchain
         run: bash ci/setup.sh foundry
+      - name: Check inputs
+        run: bash ci/check-deploy-inputs.sh
       - name: Tests must pass first
         run: forge test --no-match-path 'contracts/test/fork/*'
-      - name: Simulate against mainnet (no broadcast)
-        run: forge script contracts/script/DeployDesk.s.sol:DeployDesk --rpc-url "$RPC" --sender "$DESK_OWNER" -vv
+      - name: Simulate against mainnet as the deployer (no key, no broadcast)
+        run: forge script contracts/script/DeployDesk.s.sol:DeployDesk --rpc-url "$RPC" --sender "$DEPLOYER" -vv
       - name: Broadcast
         env:
           DEPLOYER_KEY: ${{ secrets.DEPLOYER_KEY }}
         run: |
           set -euo pipefail
           [[ -n "$DEPLOYER_KEY" ]] || { echo "DEPLOYER_KEY is not set in the mainnet Environment"; exit 1; }
+          signer=$(cast wallet address --private-key "$DEPLOYER_KEY")
+          [[ "$signer" == "$DEPLOYER" ]] || { echo "DEPLOYER_KEY belongs to $signer, not to the typed deployer"; exit 1; }
           forge script contracts/script/DeployDesk.s.sol:DeployDesk --rpc-url "$RPC" --broadcast --slow \
             --private-key "$DEPLOYER_KEY" -vv

@@ -65,6 +65,8 @@ contract K1ForkTest is Test {
     bytes32 ref;
     bytes payload;
     bytes32 recipientKey;
+    address claimedVisitor;
+    DeployDesk deployer;
 
     function setUp() public {
         require(block.chainid == 196, "K1 must run on a fork of X Layer mainnet (chain 196)");
@@ -89,6 +91,10 @@ contract K1ForkTest is Test {
         assertEq(vm.parseJsonAddress(sj, ".hub"), address(hub), "sealed for this hub");
         assertEq(vm.parseJsonBytes32(sj, ".ref"), ref, "sealed with this ref");
         assertEq(vm.parseJsonUint(sj, ".chainId"), 196, "sealed for chain 196");
+        claimedVisitor = vm.parseJsonAddress(sj, ".visitor");
+        assertEq(claimedVisitor, vm.parseJsonAddress(cfg, ".visitor"));
+        deployer = new DeployDesk();
+        assertEq(deployer.HUB_IMPLEMENTATION(), vm.parseJsonAddress(cfg, ".hubImplementation"), "deploy pin = K1 pin");
     }
 
     // state shared by the steps below (kept in storage to stay within the stack limit)
@@ -110,6 +116,7 @@ contract K1ForkTest is Test {
         _walletWithoutCircuitIsRefusedByHub();
         _deliverThroughDesk();
         _checkSentLog();
+        _copyAndStaleKeyAreRefused();
         _checkReceiptAndMoney();
         _writeDelivery();
     }
@@ -125,8 +132,10 @@ contract K1ForkTest is Test {
     }
 
     function _deployDeskAndHandOverCircuit() internal {
-        // the desk, deployed with the same script the deploy workflow uses
-        desk = new DeployDesk().deploy(makeAddr("k1-owner"), deskCpu, deskId, 2_000, POSTAGE, 60);
+        // the deploy script's checks against the real hub, then the desk deployed with the same script
+        assertEq(deployer.check(makeAddr("k1-owner"), deskCpu, deskId), deskHolder, "check returns the holder");
+        _deployChecksRefuse();
+        desk = deployer.deploy(makeAddr("k1-owner"), deskCpu, deskId, 2_000, POSTAGE, 60);
         vm.prank(deskHolder);
         IERC721Full(deskCpu).safeTransferFrom(deskHolder, address(desk), deskId);
         assertEq(IERC721Full(deskCpu).ownerOf(deskId), address(desk));
@@ -149,8 +158,23 @@ contract K1ForkTest is Test {
         assertEq(desk.deskEndpoint(), vm.parseJsonBytes32(sj, ".from"), "sealed from the desk container");
     }
 
+    /// DeployDesk.check refuses each missing prerequisite with its reason (the success case is the line before).
+    function _deployChecksRefuse() internal {
+        vm.expectRevert(bytes("desk owner is zero"));
+        deployer.check(address(0), deskCpu, deskId);
+        vm.expectRevert(bytes("desk circuit token does not exist"));
+        deployer.check(makeAddr("k1-owner"), deskCpu, type(uint64).max);
+        bytes32 impl = vm.load(address(hub), IMPL_SLOT);
+        vm.store(address(hub), IMPL_SLOT, bytes32(uint256(uint160(makeAddr("other-implementation")))));
+        vm.expectRevert(bytes("hub implementation is not the one this build was checked against"));
+        deployer.check(makeAddr("k1-owner"), deskCpu, deskId);
+        vm.store(address(hub), IMPL_SLOT, impl);
+    }
+
     function _walletWithoutCircuitIsRefusedByHub() internal {
-        visitor = makeAddr("k1-visitor");
+        // the paying wallet is the visitor claimed inside the sealed text; it has no code and holds no circuit
+        visitor = claimedVisitor;
+        assertEq(visitor.code.length, 0, "visitor is a plain account");
         vm.deal(visitor, 1 ether);
         vm.prank(visitor);
         vm.expectRevert(bytes4(keccak256("NotHolder()")));
@@ -193,9 +217,33 @@ contract K1ForkTest is Test {
         assertEq(keccak256(logged), keccak256(payload));
     }
 
+    /// On the real hub: a copy of the delivered note is refused whoever pays, and so is a note sealed to a key the
+    /// site no longer uses. Neither reaches the inbox or charges anything.
+    function _copyAndStaleKeyAreRefused() internal {
+        uint256 inbox = hub.inboxCount(site);
+        address replayer = makeAddr("k1-replayer");
+        vm.deal(replayer, 1 ether);
+        vm.prank(replayer);
+        vm.expectRevert(FrontDesk.DuplicateNote.selector);
+        desk.submit{value: POSTAGE}(site, ref, payload, recipientKey);
+
+        bytes32 newKey = keccak256("front-desk/k1/rotated-site-key");
+        vm.prank(siteHolder, siteHolder);
+        hub.publishKey(siteCpu, siteId, 1, 1, newKey, XLAYER_CHAIN_BIT);
+        vm.prank(replayer);
+        vm.expectRevert(FrontDesk.SiteKeyChanged.selector);
+        desk.submit{value: POSTAGE}(site, ref, bytes.concat(payload, hex"00"), recipientKey);
+        (bool ok,, bytes32 key) = desk.accepting(site);
+        assertTrue(ok);
+        assertEq(key, newKey, "the page would now seal to the new key");
+        assertEq(hub.inboxCount(site), inbox, "nothing delivered");
+        assertEq(replayer.balance, 1 ether, "nothing charged");
+    }
+
     function _checkReceiptAndMoney() internal {
         FrontDesk.Receipt memory r = desk.receiptOf(site, idx);
         assertEq(r.sender, visitor);
+        assertEq(r.sender, claimedVisitor, "receipt payer = visitor claimed in the sealed text");
         assertEq(uint256(r.postage), POSTAGE);
         assertEq(uint256(r.siteShare), POSTAGE - POSTAGE * 2_000 / 10_000);
         assertEq(desk.siteBalance(site), r.siteShare);
@@ -222,6 +270,7 @@ contract K1ForkTest is Test {
         vm.serializeBytes32(o, "ref", ref);
         vm.serializeBytes32(o, "digest", digest);
         vm.serializeUint(o, "inboxIndex", idx);
+        vm.serializeAddress(o, "payer", desk.receiptOf(site, idx).sender);
         vm.serializeUint(o, "forkBlock", block.number);
         vm.serializeAddress(o, "desk", address(desk));
         string memory json = vm.serializeUint(o, "submitGas", gasUsed);

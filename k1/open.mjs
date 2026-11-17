@@ -41,6 +41,11 @@ if (lower(ref.bytesToHex(opened.content)) !== lower(s.content)) fail('opened tex
 const note = ref.decodeContent(opened.content);
 if (note.kind !== 'message') fail('content is not a TAP-10 message');
 
+// the reader's payer check (SPEC 7): the visitor claimed inside the sealed text must be the payer in the receipt
+const claimed = /^Front Desk note from (0x[0-9a-f]{40})$/m.exec(note.body)?.[1];
+if (!claimed) fail('the sealed text names no visitor');
+if (lower(claimed) !== lower(d.payer)) fail(`claimed visitor ${claimed} differs from the receipt payer ${d.payer}`);
+
 // negative controls: the same payload must not open with a wrong sender endpoint or a stranger's key
 const expectCode = (fn, code, label) => {
   try {
@@ -66,7 +71,8 @@ const lines = [
   `- TAP-10 message id: ${id}`,
   `- submit gas (execution): ${d.submitGas}`,
   `- opened by TapeKit send/module at the pinned commit: subject "${note.subject}", ${note.body.length} characters`,
-  '- negative controls: wrong from -> damaged, stranger key -> not-for-key',
+  `- claimed visitor in the sealed text = receipt payer: ${d.payer}`,
+  '- negative controls: wrong from -> damaged, stranger key -> not-for-key; on the fork: copy -> DuplicateNote, stale key -> SiteKeyChanged',
 ];
 console.log(lines.join('\n'));
 if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n');

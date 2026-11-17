@@ -12,7 +12,8 @@ export const throwawaySecret = () => sha256(new TextEncoder().encode('front-desk
 
 const content = encodeNote({
   subject: 'K1 fork note',
-  body: deskNoteBody({ visitor: '0x' + '00'.repeat(19) + '01', reply: 'none', text: 'Sealed in the browser module, delivered by the desk, opened by the reference module.' }),
+  // the visitor claimed in the sealed text is the wallet that pays in K1; the reader compares it with the receipt
+  body: deskNoteBody({ visitor: cfg.visitor, reply: 'none', text: 'Sealed in the browser module, delivered by the desk, opened by the reference module.' }),
   ts: 1800000000000,
 });
 const recipientPublicKey = publicKeyOf(throwawaySecret());
@@ -26,6 +27,7 @@ const out = {
   to: toHex(to),
   from: toHex(from),
   ref: cfg.ref,
+  visitor: cfg.visitor,
   recipientPublicKey: toHex(recipientPublicKey),
   content: toHex(content),
   payload: toHex(payload),

@@ -2,14 +2,17 @@
 pragma solidity 0.8.28;
 
 import {Script, console} from "forge-std/Script.sol";
-import {FrontDesk} from "../src/FrontDesk.sol";
+import {FrontDesk, ITapeSendHub} from "../src/FrontDesk.sol";
 
 /// @notice Deploys one FrontDesk on X Layer mainnet. The deployer only pays gas: the operator is DESK_OWNER.
-///         After deployment the holder of the desk circuit sends it to the desk with safeTransferFrom
-///         (a separate signature in the holder's wallet).
+///         After deployment the holder of the desk circuit reads `owner()` on the explorer, then sends the circuit
+///         to the desk with safeTransferFrom (a separate signature in the holder's wallet).
 contract DeployDesk is Script {
     /// TapeSend / DeWEB hub proxy on X Layer (chain 196).
     address public constant HUB = 0xe61A9C7213a6Aa616C246a2B569e555B417b25ee;
+    /// The hub implementation this build and K1 were checked against (ERC-1967 slot of the proxy).
+    address public constant HUB_IMPLEMENTATION = 0xdCC57797089eBD9f26e686379A4323f353a3F9C6;
+    bytes32 public constant IMPL_SLOT = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
 
     function deploy(
         address owner,
@@ -22,6 +25,20 @@ contract DeployDesk is Script {
         return new FrontDesk(HUB, owner, circuits, tokenId, deskShareBps, minPostage, rateInterval);
     }
 
+    /// @notice What must hold before any gas is spent: the hub runs the checked implementation, and the desk circuit
+    ///         exists and has an opened container. Returns the circuit's current holder (who must hand it over).
+    function check(address owner, address circuits, uint256 tokenId) public view returns (address holder) {
+        require(owner != address(0), "desk owner is zero");
+        require(
+            address(uint160(uint256(vm.load(HUB, IMPL_SLOT)))) == HUB_IMPLEMENTATION,
+            "hub implementation is not the one this build was checked against"
+        );
+        ITapeSendHub.KeyView memory v = ITapeSendHub(HUB).keyFor(circuits, tokenId);
+        require(v.current != address(0), "desk circuit token does not exist");
+        require(v.opened, "desk circuit container is not opened");
+        holder = v.current;
+    }
+
     function run() external returns (FrontDesk desk) {
         require(block.chainid == 196, "X Layer mainnet only");
         address owner = vm.envAddress("DESK_OWNER");
@@ -30,10 +47,15 @@ contract DeployDesk is Script {
         uint256 bps = vm.envUint("DESK_SHARE_BPS");
         uint256 minPostage = vm.envUint("MIN_POSTAGE_WEI");
         uint256 interval = vm.envUint("RATE_INTERVAL_SECONDS");
+        address holder = check(owner, circuits, tokenId);
         vm.startBroadcast();
         desk = deploy(owner, circuits, tokenId, bps, minPostage, interval);
         vm.stopBroadcast();
+        require(desk.owner() == owner, "deployed desk has another owner");
+        require(desk.deskContainer() == ITapeSendHub(HUB).accountOf(circuits, tokenId), "desk container differs");
         console.log("desk", address(desk));
+        console.log("desk owner", desk.owner());
         console.log("desk container", desk.deskContainer());
+        console.log("desk circuit holder, who sends it to the desk", holder);
     }
 }
