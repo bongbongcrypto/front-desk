@@ -163,7 +163,7 @@ contract K1ForkTest is Test {
         vm.recordLogs();
         vm.prank(visitor);
         uint256 g = gasleft();
-        idx = desk.submit{value: POSTAGE}(site, ref, payload);
+        idx = desk.submit{value: POSTAGE}(site, ref, payload, recipientKey);
         gasUsed = g - gasleft();
         assertEq(idx, inBefore);
         assertEq(hub.inboxCount(site), inBefore + 1, "one new inbox entry");

@@ -42,12 +42,12 @@ contract DeskHandler is Test {
         vm.warp(block.timestamp + bound(wait, 0, 120));
         address s = senders[senderSeed % 4];
         bytes32 site = sites[siteSeed % 3];
-        (bool ok, uint256 floor) = desk.accepting(site);
+        (bool ok, uint256 floor, bytes32 key) = desk.accepting(site);
         if (!ok) return;
         uint256 postage = floor + bound(extra, 0, 1e15);
         vm.deal(s, postage);
         vm.prank(s);
-        try desk.submit{value: postage}(site, bytes32(0), abi.encodePacked(hex"545302", ++nonce)) {
+        try desk.submit{value: postage}(site, bytes32(0), abi.encodePacked(hex"545302", ++nonce), key) {
             received += postage;
             delivered += 1;
         } catch {}

@@ -62,7 +62,7 @@ contract DeskBase is Test {
 
     function _submit(address from) internal returns (uint256) {
         vm.prank(from);
-        return desk.submit{value: MIN}(site, bytes32(0), _note());
+        return desk.submit{value: MIN}(site, bytes32(0), _note(), SITE_KEY);
     }
 }
 
@@ -197,7 +197,7 @@ contract FrontDeskSubmitTest is DeskBase {
         vm.expectEmit(address(desk));
         emit FrontDesk.Delivered(site, 0, alice, bytes32(uint256(9)), MIN, MIN - MIN * BPS / 10_000, MIN * BPS / 10_000);
         vm.prank(alice);
-        uint256 idx = desk.submit{value: MIN}(site, bytes32(uint256(9)), NOTE);
+        uint256 idx = desk.submit{value: MIN}(site, bytes32(uint256(9)), NOTE, SITE_KEY);
         assertEq(idx, 0);
         assertEq(hub.inboxCount(site), 1);
         MockHub.Entry memory e = hub.inboxAt(site, 0);
@@ -216,9 +216,10 @@ contract FrontDeskSubmitTest is DeskBase {
         assertEq(r.at, block.timestamp);
         assertEq(r.postage, MIN);
         assertEq(r.siteShare, MIN - deskShare);
-        (bool ok, uint256 postage) = desk.accepting(site);
+        (bool ok, uint256 postage, bytes32 key) = desk.accepting(site);
         assertTrue(ok);
         assertEq(postage, MIN);
+        assertEq(key, SITE_KEY);
     }
 
     function test_submit_refusesPostageOutsideFloorAndCap() public {
@@ -226,11 +227,11 @@ contract FrontDeskSubmitTest is DeskBase {
         vm.deal(alice, 2 ether);
         vm.startPrank(alice);
         vm.expectRevert(abi.encodeWithSelector(FrontDesk.PostageTooLow.selector, MIN - 1, MIN));
-        desk.submit{value: MIN - 1}(site, bytes32(0), NOTE);
+        desk.submit{value: MIN - 1}(site, bytes32(0), NOTE, SITE_KEY);
         vm.expectRevert(abi.encodeWithSelector(FrontDesk.PostageTooLow.selector, 0, MIN));
-        desk.submit(site, bytes32(0), NOTE);
+        desk.submit(site, bytes32(0), NOTE, SITE_KEY);
         vm.expectRevert(abi.encodeWithSelector(FrontDesk.PostageTooHigh.selector, 1 ether + 1, 1 ether));
-        desk.submit{value: 1 ether + 1}(site, bytes32(0), NOTE);
+        desk.submit{value: 1 ether + 1}(site, bytes32(0), NOTE, SITE_KEY);
         vm.stopPrank();
         assertEq(desk.lastSentAt(alice), 0);
     }
@@ -238,7 +239,7 @@ contract FrontDeskSubmitTest is DeskBase {
     function test_submit_paysMoreThanFloorAllSplit() public {
         uint256 paid = MIN + 12_345;
         vm.prank(alice);
-        uint256 idx = desk.submit{value: paid}(site, bytes32(0), NOTE);
+        uint256 idx = desk.submit{value: paid}(site, bytes32(0), NOTE, SITE_KEY);
         uint256 deskShare = paid * BPS / 10_000;
         assertEq(desk.deskBalance(), deskShare);
         assertEq(desk.siteBalance(site), paid - deskShare);
@@ -247,7 +248,7 @@ contract FrontDeskSubmitTest is DeskBase {
         vm.warp(block.timestamp + INTERVAL);
         vm.deal(alice, 1 ether);
         vm.prank(alice);
-        desk.submit{value: 1 ether}(site, bytes32(0), _note());
+        desk.submit{value: 1 ether}(site, bytes32(0), _note(), SITE_KEY);
     }
 
     function test_submit_refusesSwitchedOffSite() public {
@@ -256,8 +257,8 @@ contract FrontDeskSubmitTest is DeskBase {
         desk.switchOff(site);
         vm.prank(alice);
         vm.expectRevert(FrontDesk.SiteOff.selector);
-        desk.submit{value: MIN}(site, bytes32(0), NOTE);
-        (bool ok,) = desk.accepting(site);
+        desk.submit{value: MIN}(site, bytes32(0), NOTE, SITE_KEY);
+        (bool ok,,) = desk.accepting(site);
         assertFalse(ok);
         // and on again
         vm.prank(siteHolder);
@@ -268,7 +269,7 @@ contract FrontDeskSubmitTest is DeskBase {
     function test_submit_refusesUnknownSite() public {
         vm.prank(alice);
         vm.expectRevert(FrontDesk.UnknownSite.selector);
-        desk.submit{value: MIN}(bytes32(uint256(5)), bytes32(0), NOTE);
+        desk.submit{value: MIN}(bytes32(uint256(5)), bytes32(0), NOTE, SITE_KEY);
     }
 
     function test_submit_rateLimitPerSender() public {
@@ -276,11 +277,11 @@ contract FrontDeskSubmitTest is DeskBase {
         _submit(alice);
         vm.prank(alice);
         vm.expectRevert(abi.encodeWithSelector(FrontDesk.RateLimited.selector, t0 + INTERVAL));
-        desk.submit{value: MIN}(site, bytes32(0), NOTE);
+        desk.submit{value: MIN}(site, bytes32(0), NOTE, SITE_KEY);
         vm.warp(t0 + INTERVAL - 1);
         vm.prank(alice);
         vm.expectRevert(abi.encodeWithSelector(FrontDesk.RateLimited.selector, t0 + INTERVAL));
-        desk.submit{value: MIN}(site, bytes32(0), NOTE);
+        desk.submit{value: MIN}(site, bytes32(0), NOTE, SITE_KEY);
         _submit(bob); // another sender is not limited
         vm.warp(t0 + INTERVAL);
         assertEq(_submit(alice), 2);
@@ -292,7 +293,7 @@ contract FrontDeskSubmitTest is DeskBase {
         bytes32 s = fresh.switchOn(address(siteCpu), SITE_ID, MIN);
         vm.prank(alice);
         vm.expectRevert(FrontDesk.DeskNotReady.selector);
-        fresh.submit{value: MIN}(s, bytes32(0), NOTE);
+        fresh.submit{value: MIN}(s, bytes32(0), NOTE, SITE_KEY);
     }
 
     function test_submit_hubRefusalKeepsNothing() public {
@@ -302,10 +303,10 @@ contract FrontDeskSubmitTest is DeskBase {
         uint256 aliceBefore = alice.balance;
         vm.prank(alice);
         vm.expectRevert(MockHub.EmptyPayload.selector);
-        desk.submit{value: MIN}(site, bytes32(0), "");
+        desk.submit{value: MIN}(site, bytes32(0), "", SITE_KEY);
         vm.prank(alice);
         vm.expectRevert(abi.encodeWithSelector(MockHub.PayloadTooLarge.selector, 16_001, 16_000));
-        desk.submit{value: MIN}(site, bytes32(0), new bytes(16_001));
+        desk.submit{value: MIN}(site, bytes32(0), new bytes(16_001), SITE_KEY);
         assertEq(desk.deskBalance(), deskBefore);
         assertEq(desk.siteBalance(site), siteBefore);
         assertEq(desk.deliveries(), 1);
@@ -314,7 +315,7 @@ contract FrontDeskSubmitTest is DeskBase {
         assertEq(address(desk).balance, MIN);
         // the largest payload the hub takes still goes through
         vm.prank(alice);
-        desk.submit{value: MIN}(site, bytes32(0), new bytes(16_000));
+        desk.submit{value: MIN}(site, bytes32(0), new bytes(16_000), SITE_KEY);
     }
 
     function test_submit_refusesAfterSiteSold() public {
@@ -324,8 +325,8 @@ contract FrontDeskSubmitTest is DeskBase {
         siteCpu.transferFrom(siteHolder, buyer, SITE_ID);
         vm.prank(bob);
         vm.expectRevert(FrontDesk.SiteHolderChanged.selector);
-        desk.submit{value: MIN}(site, bytes32(0), NOTE);
-        (bool ok,) = desk.accepting(site);
+        desk.submit{value: MIN}(site, bytes32(0), NOTE, SITE_KEY);
+        (bool ok,,) = desk.accepting(site);
         assertFalse(ok);
         // the buyer publishes a key, switches on again and mail flows
         vm.prank(buyer);
@@ -333,14 +334,14 @@ contract FrontDeskSubmitTest is DeskBase {
         vm.prank(buyer);
         desk.switchOn(address(siteCpu), SITE_ID, 2 * MIN);
         vm.prank(bob);
-        desk.submit{value: 2 * MIN}(site, bytes32(0), _note());
+        desk.submit{value: 2 * MIN}(site, bytes32(0), _note(), bytes32(uint256(0xb0b)));
     }
 
     function test_submit_refusesBurnedSite() public {
         siteCpu.burn(SITE_ID);
         vm.prank(alice);
         vm.expectRevert(FrontDesk.SiteHolderChanged.selector);
-        desk.submit{value: MIN}(site, bytes32(0), NOTE);
+        desk.submit{value: MIN}(site, bytes32(0), NOTE, SITE_KEY);
     }
 }
 
@@ -425,7 +426,7 @@ contract FrontDeskMoneyTest is DeskBase {
         vm.warp(block.timestamp + 1 days);
         vm.prank(bob);
         vm.expectRevert(FrontDesk.DeskRetired.selector);
-        desk.submit{value: MIN}(site, bytes32(0), NOTE);
+        desk.submit{value: MIN}(site, bytes32(0), NOTE, SITE_KEY);
         vm.prank(siteHolder);
         vm.expectRevert(FrontDesk.DeskRetired.selector);
         desk.switchOn(address(siteCpu), SITE_ID, MIN);
@@ -479,10 +480,10 @@ contract FrontDeskMoneyTest is DeskBase {
 contract FrontDeskAttackTest is DeskBase {
     function test_reentry_throughHub_intoSubmit() public {
         _submit(bob); // sibling success
-        hub.setReenter(address(desk), abi.encodeCall(FrontDesk.submit, (site, bytes32(0), NOTE)));
+        hub.setReenter(address(desk), abi.encodeCall(FrontDesk.submit, (site, bytes32(0), NOTE, SITE_KEY)));
         vm.prank(alice);
         vm.expectRevert(FrontDesk.Reentrancy.selector);
-        desk.submit{value: MIN}(site, bytes32(0), NOTE);
+        desk.submit{value: MIN}(site, bytes32(0), NOTE, SITE_KEY);
     }
 
     function test_reentry_throughHub_intoWithdrawSite() public {
@@ -490,7 +491,7 @@ contract FrontDeskAttackTest is DeskBase {
         hub.setReenter(address(desk), abi.encodeCall(FrontDesk.withdrawSite, (site, payable(address(hub)))));
         vm.prank(alice);
         vm.expectRevert(FrontDesk.Reentrancy.selector);
-        desk.submit{value: MIN}(site, bytes32(0), NOTE);
+        desk.submit{value: MIN}(site, bytes32(0), NOTE, SITE_KEY);
         assertEq(desk.siteBalance(site), MIN - MIN * BPS / 10_000);
     }
 
@@ -499,7 +500,7 @@ contract FrontDeskAttackTest is DeskBase {
         hub.setReenter(address(desk), abi.encodeCall(FrontDesk.switchOff, (site)));
         vm.prank(alice);
         vm.expectRevert(FrontDesk.Reentrancy.selector);
-        desk.submit{value: MIN}(site, bytes32(0), NOTE);
+        desk.submit{value: MIN}(site, bytes32(0), NOTE, SITE_KEY);
     }
 
     function test_reentry_throughNFT_duringRetire() public {
@@ -539,7 +540,7 @@ contract FrontDeskAttackTest is DeskBase {
         desk.switchOff(site2);
         vm.prank(alice);
         vm.expectRevert(FrontDesk.SiteOff.selector);
-        desk.submit{value: MIN}(site2, bytes32(0), NOTE);
+        desk.submit{value: MIN}(site2, bytes32(0), NOTE, SITE_KEY);
         assertEq(hub.inboxCount(site2), 0);
     }
 }
@@ -557,7 +558,7 @@ contract FrontDeskFuzzTest is DeskBase {
         bytes32 s = d.switchOn(address(siteCpu), SITE_ID, postage);
         vm.deal(alice, postage);
         vm.prank(alice);
-        d.submit{value: postage}(s, bytes32(0), NOTE);
+        d.submit{value: postage}(s, bytes32(0), NOTE, SITE_KEY);
         uint256 deskShare = d.deskBalance();
         assertEq(deskShare + d.siteBalance(s), postage);
         assertEq(deskShare, postage * bps / 10_000);
@@ -573,9 +574,9 @@ contract FrontDeskFuzzTest is DeskBase {
         vm.prank(alice);
         if (wait < INTERVAL) {
             vm.expectRevert(abi.encodeWithSelector(FrontDesk.RateLimited.selector, t0 + INTERVAL));
-            desk.submit{value: MIN}(site, bytes32(0), NOTE);
+            desk.submit{value: MIN}(site, bytes32(0), NOTE, SITE_KEY);
         } else {
-            desk.submit{value: MIN}(site, bytes32(0), _note());
+            desk.submit{value: MIN}(site, bytes32(0), _note(), SITE_KEY);
             assertEq(desk.lastSentAt(alice), t0 + wait);
         }
     }
@@ -586,12 +587,12 @@ contract FrontDeskFuzzTest is DeskBase {
         vm.prank(alice);
         if (value < MIN) {
             vm.expectRevert(abi.encodeWithSelector(FrontDesk.PostageTooLow.selector, value, MIN));
-            desk.submit{value: value}(site, bytes32(0), NOTE);
+            desk.submit{value: value}(site, bytes32(0), NOTE, SITE_KEY);
         } else if (value > 1 ether) {
             vm.expectRevert(abi.encodeWithSelector(FrontDesk.PostageTooHigh.selector, value, 1 ether));
-            desk.submit{value: value}(site, bytes32(0), NOTE);
+            desk.submit{value: value}(site, bytes32(0), NOTE, SITE_KEY);
         } else {
-            desk.submit{value: value}(site, bytes32(0), _note());
+            desk.submit{value: value}(site, bytes32(0), _note(), SITE_KEY);
             assertEq(desk.deskBalance() + desk.siteBalance(site), value);
             assertEq(address(desk).balance, value);
         }
@@ -641,23 +642,23 @@ contract FrontDeskReviewTest is DeskBase {
     function test_submit_refusesDuplicateNote() public {
         bytes memory p = _note();
         vm.prank(bob);
-        desk.submit{value: MIN}(site, bytes32(0), p); // sibling success
+        desk.submit{value: MIN}(site, bytes32(0), p, SITE_KEY); // sibling success
         uint256 inbox = hub.inboxCount(site);
 
         vm.prank(alice); // another payer, not rate limited
         vm.expectRevert(DUPLICATE_NOTE);
-        desk.submit{value: MIN}(site, bytes32(0), p);
+        desk.submit{value: MIN}(site, bytes32(0), p, SITE_KEY);
 
         vm.warp(block.timestamp + INTERVAL); // the same payer, past the rate limit
         vm.prank(bob);
         vm.expectRevert(DUPLICATE_NOTE);
-        desk.submit{value: MIN}(site, bytes32(0), p);
+        desk.submit{value: MIN}(site, bytes32(0), p, SITE_KEY);
 
         assertEq(hub.inboxCount(site), inbox);
         assertEq(desk.receiptOf(site, 0).sender, bob);
         // a different payload from the same payer goes through
         vm.prank(bob);
-        desk.submit{value: MIN}(site, bytes32(0), _note());
+        desk.submit{value: MIN}(site, bytes32(0), _note(), SITE_KEY);
     }
 
     /// L2: a site whose holder has no usable TapeSend key cannot be switched on; visitors could not seal to it.
@@ -680,5 +681,78 @@ contract FrontDeskReviewTest is DeskBase {
         hub.publishKey(address(siteCpu), 8, bytes32(uint256(0xa11ce)));
         vm.prank(alice);
         desk.switchOn(address(siteCpu), 8, MIN);
+    }
+}
+
+/// Codex review finding 2 (2026-11-17): a note sealed to a key that is no longer the site's usable key is refused
+/// before any charge, so a sale plus a new switch-on, or a key change, cannot turn it into a paid, unreadable note.
+contract FrontDeskSealedKeyTest is DeskBase {
+    bytes32 constant BUYER_KEY = bytes32(uint256(0xb0b));
+
+    function test_submit_refusesNoteSealedBeforeSaleAndNewSwitchOn() public {
+        _submit(bob); // sibling success, sealed to SITE_KEY
+        bytes memory sealedToFormerHolder = _note();
+        address buyer = makeAddr("buyer");
+        vm.prank(siteHolder);
+        siteCpu.transferFrom(siteHolder, buyer, SITE_ID);
+        vm.prank(buyer);
+        hub.publishKey(address(siteCpu), SITE_ID, BUYER_KEY);
+        vm.prank(buyer);
+        desk.switchOn(address(siteCpu), SITE_ID, MIN);
+
+        uint256 siteBefore = desk.siteBalance(site);
+        uint256 aliceBefore = alice.balance;
+        uint256 inbox = hub.inboxCount(site);
+        vm.prank(alice);
+        vm.expectRevert(FrontDesk.SiteKeyChanged.selector);
+        desk.submit{value: MIN}(site, bytes32(0), sealedToFormerHolder, SITE_KEY);
+        assertEq(desk.siteBalance(site), siteBefore);
+        assertEq(alice.balance, aliceBefore);
+        assertEq(hub.inboxCount(site), inbox);
+        assertEq(desk.lastSentAt(alice), 0);
+
+        // sealed again to the buyer's key, it goes through
+        vm.prank(alice);
+        desk.submit{value: MIN}(site, bytes32(0), _note(), BUYER_KEY);
+        assertEq(hub.inboxCount(site), inbox + 1);
+    }
+
+    function test_submit_refusesAfterKeyChange() public {
+        _submit(bob);
+        bytes32 newKey = bytes32(uint256(0x2));
+        vm.prank(siteHolder);
+        hub.publishKey(address(siteCpu), SITE_ID, newKey);
+        vm.prank(alice);
+        vm.expectRevert(FrontDesk.SiteKeyChanged.selector);
+        desk.submit{value: MIN}(site, bytes32(0), _note(), SITE_KEY);
+        (bool ok,, bytes32 key) = desk.accepting(site);
+        assertTrue(ok);
+        assertEq(key, newKey);
+        vm.prank(alice);
+        desk.submit{value: MIN}(site, bytes32(0), _note(), newKey);
+    }
+
+    function test_submit_refusesKeyThatIsNotTheSites() public {
+        _submit(bob);
+        vm.startPrank(alice);
+        vm.expectRevert(FrontDesk.SiteKeyChanged.selector);
+        desk.submit{value: MIN}(site, bytes32(0), _note(), bytes32(uint256(0xdead)));
+        vm.expectRevert(FrontDesk.SiteKeyChanged.selector);
+        desk.submit{value: MIN}(site, bytes32(0), _note(), bytes32(0));
+        vm.stopPrank();
+    }
+
+    /// After a sale the former holder's key is not usable, so the page sees no key to seal to.
+    function test_accepting_noKeyAfterSale() public {
+        address buyer = makeAddr("buyer");
+        vm.prank(siteHolder);
+        siteCpu.transferFrom(siteHolder, buyer, SITE_ID);
+        (bool ok, uint256 floor, bytes32 key) = desk.accepting(site);
+        assertFalse(ok);
+        assertEq(floor, MIN);
+        assertEq(key, bytes32(0));
+        (ok, floor, key) = desk.accepting(bytes32(uint256(5)));
+        assertFalse(ok);
+        assertEq(key, bytes32(0));
     }
 }

@@ -124,6 +124,7 @@ contract FrontDesk {
     error SiteBound();
     error DuplicateNote();
     error NoUsableKey();
+    error SiteKeyChanged();
 
     modifier locked() {
         if (_lock != 1) revert Reentrancy();
@@ -199,10 +200,12 @@ contract FrontDesk {
     /// @notice Deliver a sealed note to a site's TapeSend inbox. `msg.value` is the postage: at least the site's
     ///         floor and at most MAX_POSTAGE. All of it is split between the site and the desk.
     /// @param site the site's endpoint (as returned by switchOn / read from SiteSwitchedOn)
-    /// @param ref passed to the hub unchanged (bound into the sealed context)
+    /// @param ref passed to the hub unchanged (bound into the sealed context); 0, or the id of a message replied to
     /// @param payload the TAP-10 payload, passed to the hub unchanged
+    /// @param siteKey the site's TapeSend key the payload was sealed to; refused unless it is still the site's usable
+    ///        key, so a note sealed before a sale or a key change is not charged and not delivered
     /// @return inboxIndex the note's index in the site's inbox
-    function submit(bytes32 site, bytes32 ref, bytes calldata payload)
+    function submit(bytes32 site, bytes32 ref, bytes calldata payload, bytes32 siteKey)
         external
         payable
         locked
@@ -214,6 +217,10 @@ contract FrontDesk {
         if (s.circuits == address(0)) revert UnknownSite();
         if (!s.on) revert SiteOff();
         if (_holderOf(s.circuits, s.tokenId) != s.holder) revert SiteHolderChanged();
+        {
+            ITapeSendHub.KeyView memory v = hub.keyFor(s.circuits, s.tokenId);
+            if (!v.usable || v.key != siteKey) revert SiteKeyChanged();
+        }
         uint256 postage = msg.value;
         if (postage < s.floor) revert PostageTooLow(postage, s.floor);
         if (postage > MAX_POSTAGE) revert PostageTooHigh(postage, MAX_POSTAGE);
@@ -300,12 +307,16 @@ contract FrontDesk {
         return hub.endpointOf(deskContainer());
     }
 
-    /// @notice Whether `submit` to this site would pass the desk's own checks now (rate limit not included).
-    function accepting(bytes32 site) external view returns (bool ok, uint256 floor) {
+    /// @notice Whether `submit` to this site would pass the desk's own checks now, with the floor and the key to
+    ///         seal to (rate limit and duplicates not included). `key` is zero unless the site's key is usable.
+    function accepting(bytes32 site) external view returns (bool ok, uint256 floor, bytes32 key) {
         Site storage s = _sites[site];
-        ok = !retired && s.on && _holderOf(deskCircuits, deskTokenId) == address(this)
-            && _holderOf(s.circuits, s.tokenId) == s.holder;
         floor = s.floor;
+        if (s.circuits == address(0)) return (false, floor, bytes32(0));
+        ITapeSendHub.KeyView memory v = hub.keyFor(s.circuits, s.tokenId);
+        key = v.usable ? v.key : bytes32(0);
+        ok = !retired && s.on && v.usable && _holderOf(deskCircuits, deskTokenId) == address(this)
+            && _holderOf(s.circuits, s.tokenId) == s.holder;
     }
 
     // ------------------------------------------------------------------ internal
