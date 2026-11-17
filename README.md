@@ -1,5 +1,43 @@
 # Front Desk
 
-A visitor with an ordinary X Layer wallet writes an encrypted note on a DeWEB site, and the site's owner finds it in their own TapeSend inbox.
+A visitor with an ordinary X Layer wallet writes an encrypted note on a DeWEB site, and the site's owner finds it in
+their own TapeSend inbox.
 
-Work in progress.
+Work in progress. Nothing is deployed yet. Built for X Layer Build X: TapeOut Accelerate.
+
+## How it works
+
+TapeSend only lets the holder of a TapeOut circuit with an opened container write to an inbox. The desk is a small
+contract (not upgradeable) that holds one such circuit. A site holder switches the desk on and sets a postage. The
+visitor's browser seals the note to the site's TapeSend key in the standard TAP-10 format, and the desk passes it to
+the TapeSend hub, which records it in the site's own inbox. The postage is split between the site and the desk and
+withdrawn by pull. Full rules and every refusal: [SPEC.md](SPEC.md).
+
+| Path | What |
+|---|---|
+| `contracts/src/FrontDesk.sol` | the desk |
+| `contracts/test/` | unit, attack, fuzz and invariant tests; `fork/K1.fork.t.sol` runs against the real hub on a fork |
+| `web/seal.js` | browser sealing (X25519, HKDF-SHA256, XChaCha20-Poly1305), TAP-10 v2 payloads |
+| `k1/` | the fork check: seal with `web/seal.js`, deliver through the desk on a fork, open with the TapeKit reference module |
+| `ci/setup.sh` | pinned toolchain, every download checked against its publisher's sha256 |
+
+## Checks
+
+- `ci` (every push): contract tests and the sealing module against the TapeKit reference module and its TAP-10
+  vectors, byte for byte.
+- `k1` (when contracts, sealing or K1 change, or on demand): on a fork of X Layer mainnet, a desk holding a real opened
+  circuit delivers a note from a wallet that holds no circuit into a real site inbox through the real hub; the
+  reference module then opens the payload the hub logged.
+- `deploy-desk`: manual mainnet deployment, never run automatically.
+
+## Prior art and what it builds on
+
+- TapeOut, DeWEB and TapeSend (TAP-10) by the TapeOut community; the TapeKit reference module `send/module` (MIT) is
+  used in CI as the reference the browser module is checked against, at a pinned commit.
+- `@noble/curves`, `@noble/ciphers`, `@noble/hashes` (MIT) for the primitives; Foundry and forge-std for tests.
+- Related approaches: TAP-14 channels, relays that send on a user's behalf, and apps that run a second delivery path
+  next to TapeSend. Front Desk keeps delivery inside the protocol's own inbox and key.
+
+## Licence
+
+MIT
