@@ -91,101 +91,128 @@ contract K1ForkTest is Test {
         assertEq(vm.parseJsonUint(sj, ".chainId"), 196, "sealed for chain 196");
     }
 
+    // state shared by the steps below (kept in storage to stay within the stack limit)
+    FrontDesk desk;
+    address deskHolder;
+    address siteHolder;
+    address deskContainer;
+    address visitor;
+    bytes32 site;
+    uint256 idx;
+    uint256 gasUsed;
+    bytes32 digest;
+    bytes logged;
+
     function test_K1_deskDeliversSealedNoteFromWalletWithoutCircuit() public {
+        _checkCircuits();
+        _deployDeskAndHandOverCircuit();
+        _publishSiteKeyAndSwitchOn();
+        _walletWithoutCircuitIsRefusedByHub();
+        _deliverThroughDesk();
+        _checkSentLog();
+        _checkReceiptAndMoney();
+        _writeDelivery();
+    }
+
+    function _checkCircuits() internal {
         // both circuits are real, opened, and held by plain accounts at the fork block
-        IDeWebHub.KeyView memory dk = hub.keyFor(deskCpu, deskId);
-        IDeWebHub.KeyView memory sk = hub.keyFor(siteCpu, siteId);
-        assertTrue(dk.opened, "desk container opened");
-        assertTrue(sk.opened, "site container opened");
-        address deskHolder = IERC721Full(deskCpu).ownerOf(deskId);
-        address siteHolder = IERC721Full(siteCpu).ownerOf(siteId);
+        assertTrue(hub.keyFor(deskCpu, deskId).opened, "desk container opened");
+        assertTrue(hub.keyFor(siteCpu, siteId).opened, "site container opened");
+        deskHolder = IERC721Full(deskCpu).ownerOf(deskId);
+        siteHolder = IERC721Full(siteCpu).ownerOf(siteId);
         assertEq(deskHolder.code.length, 0);
         assertEq(siteHolder.code.length, 0);
+    }
 
+    function _deployDeskAndHandOverCircuit() internal {
         // the desk, deployed with the same script the deploy workflow uses
-        FrontDesk desk = new DeployDesk().deploy(makeAddr("k1-owner"), deskCpu, deskId, 2_000, POSTAGE, 60);
+        desk = new DeployDesk().deploy(makeAddr("k1-owner"), deskCpu, deskId, 2_000, POSTAGE, 60);
         vm.prank(deskHolder);
         IERC721Full(deskCpu).safeTransferFrom(deskHolder, address(desk), deskId);
         assertEq(IERC721Full(deskCpu).ownerOf(deskId), address(desk));
-        address deskContainer = desk.deskContainer();
-        assertEq(deskContainer, dk.container);
+        deskContainer = desk.deskContainer();
+        assertEq(deskContainer, hub.keyFor(deskCpu, deskId).container);
+    }
 
+    function _publishSiteKeyAndSwitchOn() internal {
         // the site holder publishes a throwaway TapeSend key and switches the desk on
         vm.prank(siteHolder, siteHolder);
         hub.publishKey(siteCpu, siteId, 1, 0, recipientKey, XLAYER_CHAIN_BIT);
-        sk = hub.keyFor(siteCpu, siteId);
+        IDeWebHub.KeyView memory sk = hub.keyFor(siteCpu, siteId);
         assertTrue(sk.usable, "site key usable");
         assertEq(sk.key, recipientKey);
         vm.prank(siteHolder);
-        bytes32 site = desk.switchOn(siteCpu, siteId, POSTAGE);
+        site = desk.switchOn(siteCpu, siteId, POSTAGE);
         assertEq(site, sk.endpoint, "desk derives the hub's endpoint");
-        assertEq(site, vm.parseJsonBytes32(vm.readFile("k1/out/sealed.json"), ".to"), "sealed to this site");
-        assertEq(
-            desk.deskEndpoint(), vm.parseJsonBytes32(vm.readFile("k1/out/sealed.json"), ".from"), "sealed from desk"
-        );
+        string memory sj = vm.readFile("k1/out/sealed.json");
+        assertEq(site, vm.parseJsonBytes32(sj, ".to"), "sealed to this site");
+        assertEq(desk.deskEndpoint(), vm.parseJsonBytes32(sj, ".from"), "sealed from the desk container");
+    }
 
-        // a fresh wallet with no circuit cannot write to the inbox itself ...
-        address visitor = makeAddr("k1-visitor");
+    function _walletWithoutCircuitIsRefusedByHub() internal {
+        visitor = makeAddr("k1-visitor");
         vm.deal(visitor, 1 ether);
         vm.prank(visitor);
         vm.expectRevert(bytes4(keccak256("NotHolder()")));
         hub.send(deskCpu, deskId, site, ref, payload);
+    }
 
-        // ... but can through the desk
+    function _deliverThroughDesk() internal {
         uint256 inBefore = hub.inboxCount(site);
         uint256 outBefore = hub.outboxCount(deskContainer);
         vm.recordLogs();
         vm.prank(visitor);
         uint256 g = gasleft();
-        uint256 idx = desk.submit{value: POSTAGE}(site, ref, payload);
-        uint256 gasUsed = g - gasleft();
-        Vm.Log[] memory logs = vm.getRecordedLogs();
-
+        idx = desk.submit{value: POSTAGE}(site, ref, payload);
+        gasUsed = g - gasleft();
         assertEq(idx, inBefore);
         assertEq(hub.inboxCount(site), inBefore + 1, "one new inbox entry");
         assertEq(hub.outboxCount(deskContainer), outBefore + 1, "one new outbox entry");
         IDeWebHub.Entry memory e = hub.inboxAt(site, idx);
         assertEq(e.from, deskContainer, "from = desk container");
-        assertEq(e.blockNumber, block.number);
-        bytes32 digest = keccak256(abi.encodePacked(ref, keccak256(payload)));
+        assertEq(uint256(e.blockNumber), block.number);
+        digest = keccak256(abi.encodePacked(ref, keccak256(payload)));
         assertEq(e.digest, digest, "digest = keccak(ref, keccak(payload))");
         assertEq(hub.digestOf(ref, payload), digest);
+    }
 
-        // the payload as the hub logged it
-        bytes memory logged;
+    function _checkSentLog() internal {
+        Vm.Log[] memory logs = vm.getRecordedLogs();
         uint256 found;
         for (uint256 i = 0; i < logs.length; i++) {
-            if (logs[i].emitter == address(hub) && logs[i].topics[0] == SENT_TOPIC) {
-                assertEq(logs[i].topics[1], site);
-                assertEq(address(uint160(uint256(logs[i].topics[2]))), deskContainer);
-                assertEq(logs[i].topics[3], ref);
-                (uint256 inboxIndex,, bytes memory p) = abi.decode(logs[i].data, (uint256, uint256, bytes));
-                assertEq(inboxIndex, idx);
-                logged = p;
-                found++;
-            }
+            if (logs[i].emitter != address(hub) || logs[i].topics[0] != SENT_TOPIC) continue;
+            assertEq(logs[i].topics[1], site);
+            assertEq(address(uint160(uint256(logs[i].topics[2]))), deskContainer);
+            assertEq(logs[i].topics[3], ref);
+            (uint256 inboxIndex,, bytes memory p) = abi.decode(logs[i].data, (uint256, uint256, bytes));
+            assertEq(inboxIndex, idx);
+            logged = p;
+            found++;
         }
         assertEq(found, 1, "exactly one Sent log");
         assertEq(keccak256(logged), keccak256(payload));
+    }
 
-        // receipt and money
+    function _checkReceiptAndMoney() internal {
         FrontDesk.Receipt memory r = desk.receiptOf(site, idx);
         assertEq(r.sender, visitor);
-        assertEq(r.postage, POSTAGE);
-        assertEq(r.siteShare, POSTAGE - POSTAGE * 2_000 / 10_000);
+        assertEq(uint256(r.postage), POSTAGE);
+        assertEq(uint256(r.siteShare), POSTAGE - POSTAGE * 2_000 / 10_000);
         assertEq(desk.siteBalance(site), r.siteShare);
         assertEq(desk.deskBalance(), POSTAGE - r.siteShare);
         assertEq(address(desk).balance, POSTAGE);
+        uint256 before = siteHolder.balance;
         vm.prank(siteHolder);
         desk.withdrawSite(site, payable(siteHolder));
-
+        assertEq(siteHolder.balance, before + r.siteShare);
         // retire hands the circuit back
         vm.prank(makeAddr("k1-owner"));
         desk.retire(deskHolder);
         assertEq(IERC721Full(deskCpu).ownerOf(deskId), deskHolder);
+    }
 
-        console.log("K1 submit gas (execution, payload bytes):", gasUsed, payload.length);
-
+    function _writeDelivery() internal {
+        console.log("K1 submit gas (execution), payload bytes:", gasUsed, payload.length);
         string memory o = "delivered";
         vm.serializeBytes(o, "payload", logged);
         vm.serializeBytes32(o, "to", site);
@@ -193,7 +220,7 @@ contract K1ForkTest is Test {
         vm.serializeBytes32(o, "from", desk.deskEndpoint());
         vm.serializeAddress(o, "hub", address(hub));
         vm.serializeBytes32(o, "ref", ref);
-        vm.serializeBytes32(o, "digest", e.digest);
+        vm.serializeBytes32(o, "digest", digest);
         vm.serializeUint(o, "inboxIndex", idx);
         vm.serializeUint(o, "forkBlock", block.number);
         vm.serializeAddress(o, "desk", address(desk));
