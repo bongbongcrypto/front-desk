@@ -93,6 +93,7 @@ contract Session1ForkTest is Test {
     FrontDesk desk;
     bytes32 site;
     uint256 gasCost;
+    uint256 deployGasAllowed;
 
     function test_Session1_fitsTheCapAndEveryFeeIsTheOneRead() public {
         _readPrices();
@@ -126,6 +127,7 @@ contract Session1ForkTest is Test {
         assertEq(script.check(owner, address(cpu), deskId), owner, "deploy check passes for the new desk circuit");
         g = gasleft();
         desk = script.deploy(owner, address(cpu), deskId, 2_000, POSTAGE, 60);
+        deployGasAllowed = g - gasleft() + TX_ALLOWANCE;
         _gas("deploy desk", g - gasleft(), 0);
         assertEq(desk.owner(), owner);
         assertEq(desk.deskContainer(), deskContainer);
@@ -207,6 +209,7 @@ contract Session1ForkTest is Test {
         vm.serializeUint(ledger, "feesTwoCircuitsWei", feesPaid);
         vm.serializeUint(ledger, "transactions", txCount);
         vm.serializeUint(ledger, "gasAllowed", gasTotal);
+        vm.serializeUint(ledger, "deployGasAllowed", deployGasAllowed);
         vm.serializeUint(ledger, "gasCostCeilingWei", gasCost);
         string memory json = vm.serializeUint(ledger, "totalToFundWei", feesPaid + gasCost + 2 * POSTAGE);
         vm.writeJson(json, "k1/out/session1.json");

@@ -16,11 +16,11 @@ withdrawn by pull. Full rules and every refusal: [SPEC.md](SPEC.md).
 | Path | What |
 |---|---|
 | `contracts/src/FrontDesk.sol` | the desk |
-| `contracts/test/` | unit, attack, fuzz and invariant tests; `fork/K1.fork.t.sol` runs against the real hub on a fork |
+| `contracts/test/` | unit, attack, fuzz and invariant tests; `fork/K1.fork.t.sol` runs against the real hub on a fork; `fork/Session1.fork.t.sol` rehearses the first mainnet session on a fork |
 | `web/seal.js` | browser sealing (X25519, HKDF-SHA256, XChaCha20-Poly1305), TAP-10 v2 payloads |
 | `k1/` | the fork check: seal with `web/seal.js`, deliver through the desk on a fork, open with the TapeKit reference module |
 | `ci/setup.sh` | pinned toolchain, every download checked against its publisher's sha256 |
-| `ci/check-deploy-inputs.sh`, `ci/mutants.py` | deploy input checks (checksummed addresses); the removal test |
+| `ci/check-deploy-inputs.sh`, `ci/mutants.py`, `ci/k1-removal.sh` | deploy input checks (checksummed addresses); the removal tests of the unit suite and of K1 |
 
 ## Checks
 
@@ -31,7 +31,11 @@ withdrawn by pull. Full rules and every refusal: [SPEC.md](SPEC.md).
   circuit delivers a note from a wallet that holds no circuit into a real site inbox through the real hub; the
   reference module then opens the payload the hub logged.
   The receipt's payer must equal the visitor named in the sealed text, and a copy and a note sealed to a stale key are
-  refused on the real hub. Also once a day against the latest block.
+  refused on the real hub. Then K1 runs again with the desk's `hub.send` taken out and must fail on the inbox
+  check. Last, the first mainnet session is rehearsed on the same fork with a throwaway account funded with the
+  0.35 OKB cap: two circuits bought, taped out and opened, the desk deployed and switched on, one note sent; every
+  fee is read from the contract that charges it and checked against what left the account, and the deploy's gas
+  allowance must cover the simulated deploy transaction. Also scheduled once a day against the latest block.
 - `mutants` (when the contract changes, or on demand): every guard of the desk is taken out one at a time and the
   tests must fail each time.
 - `deploy-desk`: manual mainnet deployment, never run automatically.

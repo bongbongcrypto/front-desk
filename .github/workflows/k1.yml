@@ -91,16 +91,22 @@ jobs:
           want=$(node -p 'require("./k1/config.json").desk.container.toLowerCase()')
           block_args=()
           [[ "$FORK_BLOCK" == latest ]] || block_args=(--fork-block-number "$FORK_BLOCK")
+          # multiplier 100: the raw simulated gas, used by Step 6 to check the rehearsal's deploy allowance
           out=$(forge script contracts/script/DeployDesk.s.sol:DeployDesk --rpc-url "$RPC" "${block_args[@]}" \
-            --sender "$DEPLOYER" -vv 2>&1) || { echo "$out"; exit 1; }
+            --sender "$DEPLOYER" --gas-estimate-multiplier 100 -vv 2>&1) || { echo "$out"; exit 1; }
           echo "$out"
+          est=$(echo "$out" | grep -oE 'Estimated total gas used for script: [0-9]+' | awk '{print $NF}')
+          [[ "$est" =~ ^[0-9]+$ ]] || { echo "dry run: no gas estimate found"; exit 1; }
+          echo "$est" > "$RUNNER_TEMP/deploy-gas-estimate"
           got=$(echo "$out" | grep -oiE 'desk container 0x[0-9a-f]{40}' | awk '{print tolower($3)}')
           owner=$(echo "$out" | grep -oiE 'desk owner 0x[0-9a-f]{40}' | awk '{print $3}')
           [[ -n "$got" && "$got" == "$want" ]] || { echo "dry run: desk container '$got' != '$want'"; exit 1; }
           [[ "$owner" == "$DESK_OWNER" ]] || { echo "dry run: desk owner '$owner' != '$DESK_OWNER'"; exit 1; }
           echo "deploy gates on the fork: inputs checked (good and 3 bad), hub implementation pinned, desk circuit" \
             "exists and is opened, run() deployed with owner $owner and container $got" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Step 5 - rehearse the owner's mainnet session 1 on the fork (throwaway account funded with the cap)
+      - name: Step 5 - removal test of K1 (hub.send taken out, K1 must fail on the inbox check)
+        run: bash ci/k1-removal.sh
+      - name: Step 6 - rehearse the owner's mainnet session 1 on the fork (throwaway account funded with the cap)
         run: |
           set -euo pipefail
           block_args=()
@@ -115,5 +121,11 @@ jobs:
             console.log(`  fees for two circuits ${okb(s.feesTwoCircuitsWei)}; ${s.transactions} transactions, gas at 0.04 gwei ${okb(s.gasCostCeilingWei)}`);
             console.log(`  total to fund, with two postages: ${okb(s.totalToFundWei)} (cap 0.35 OKB)`);
           ' | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Step 6 - removal test of K1 (hub.send taken out, K1 must fail on the inbox check)
-        run: bash ci/k1-removal.sh
+          # the rehearsal's gas allowance for the deploy must cover what Step 4 simulated for a real deploy transaction
+          est=$(cat "$RUNNER_TEMP/deploy-gas-estimate")
+          allowed=$(node -p 'require("./k1/out/session1.json").deployGasAllowed')
+          [[ "$allowed" =~ ^[0-9]+$ ]] || { echo "rehearsal: no deploy gas allowance"; exit 1; }
+          if (( allowed < est )); then
+            echo "rehearsal deploy gas allowance $allowed is below the simulated deploy transaction $est"; exit 1
+          fi
+          echo "deploy gas: rehearsal allows $allowed, simulated deploy transaction $est" | tee -a "$GITHUB_STEP_SUMMARY"
