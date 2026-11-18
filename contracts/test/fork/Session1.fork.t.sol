@@ -82,19 +82,41 @@ contract Session1ForkTest is Test {
         vm.deal(visitor, 0);
     }
 
+    // state shared by the steps below (kept in storage to stay within the stack limit)
+    uint256 transistorCost;
+    uint256 tapeoutFee;
+    uint256 openFee;
+    uint256 deskId;
+    uint256 siteId;
+    address deskContainer;
+    bytes32 siteKey;
+    FrontDesk desk;
+    bytes32 site;
+    uint256 gasCost;
+
     function test_Session1_fitsTheCapAndEveryFeeIsTheOneRead() public {
-        assertLt(tr.minted(), tr.supplyCap(), "processor still sells transistors");
-        uint256 transistorCost = tr.mintPrice() + tr.protocolFee();
-        uint256 tapeoutFee = cpu.TAPEOUT_FEE();
-        uint256 openFee = opener.FEE();
-
-        (uint256 deskId, address deskContainer) = _fabricateAndOpen("desk", transistorCost, tapeoutFee, openFee);
-        (uint256 siteId,) = _fabricateAndOpen("site", transistorCost, tapeoutFee, openFee);
+        _readPrices();
+        (deskId, deskContainer) = _fabricateAndOpen("desk");
+        (siteId,) = _fabricateAndOpen("site");
         assertEq(feesPaid, 2 * (transistorCost + tapeoutFee + openFee), "fees = two circuits at the read prices");
+        _publishKeyAndDeploy();
+        _switchOnAndConsent();
+        _visitorNoteAndWithdrawals();
+        _checkTotals();
+        _writeLedger();
+    }
 
+    function _readPrices() internal {
+        assertLt(tr.minted(), tr.supplyCap(), "processor still sells transistors");
+        transistorCost = tr.mintPrice() + tr.protocolFee();
+        tapeoutFee = cpu.TAPEOUT_FEE();
+        openFee = opener.FEE();
+    }
+
+    function _publishKeyAndDeploy() internal {
         vm.startPrank(owner, owner);
         // the demo site's TapeSend key (a throwaway value; on mainnet it is derived from a wallet signature)
-        bytes32 siteKey = keccak256("front-desk/session1/site-key");
+        siteKey = keccak256("front-desk/session1/site-key");
         uint256 g = gasleft();
         hub.publishKey(address(cpu), siteId, 1, 0, siteKey, XLAYER_CHAIN_BIT);
         _gas("publish site key", g - gasleft(), 0);
@@ -103,7 +125,7 @@ contract Session1ForkTest is Test {
         DeployDesk script = new DeployDesk();
         assertEq(script.check(owner, address(cpu), deskId), owner, "deploy check passes for the new desk circuit");
         g = gasleft();
-        FrontDesk desk = script.deploy(owner, address(cpu), deskId, 2_000, POSTAGE, 60);
+        desk = script.deploy(owner, address(cpu), deskId, 2_000, POSTAGE, 60);
         _gas("deploy desk", g - gasleft(), 0);
         assertEq(desk.owner(), owner);
         assertEq(desk.deskContainer(), deskContainer);
@@ -112,9 +134,13 @@ contract Session1ForkTest is Test {
         cpu.safeTransferFrom(owner, address(desk), deskId);
         _gas("hand the desk circuit to the desk", g - gasleft(), 0);
         assertEq(cpu.ownerOf(deskId), address(desk));
+        vm.stopPrank();
+    }
 
-        g = gasleft();
-        bytes32 site = desk.switchOn(address(cpu), siteId, POSTAGE);
+    function _switchOnAndConsent() internal {
+        vm.startPrank(owner, owner);
+        uint256 g = gasleft();
+        site = desk.switchOn(address(cpu), siteId, POSTAGE);
         _gas("switch the demo site on", g - gasleft(), 0);
 
         // consent on record: one public TAP-10 message (kind 0x00) from the site's container to the desk's container
@@ -134,12 +160,14 @@ contract Session1ForkTest is Test {
         assertTrue(ok);
         _gas("fund the visitor account", 0, 0);
         vm.stopPrank();
+    }
 
+    function _visitorNoteAndWithdrawals() internal {
         // a wallet with no circuit sends a note of the K1 size (410 bytes; content is not sealed here, K1 checks that)
         bytes memory note = bytes.concat(hex"54530201", new bytes(406));
         uint256 inbox = hub.inboxCount(site);
         vm.prank(visitor, visitor);
-        g = gasleft();
+        uint256 g = gasleft();
         desk.submit{value: POSTAGE}(site, bytes32(0), note, siteKey);
         _gas("note from the visitor", g - gasleft(), 0);
         assertEq(hub.inboxCount(site), inbox + 1, "note in the site's inbox");
@@ -152,16 +180,19 @@ contract Session1ForkTest is Test {
         _gas("withdraw site and desk shares", g - gasleft(), 1);
         vm.stopPrank();
         assertEq(address(desk).balance, 0);
+    }
 
+    function _checkTotals() internal {
         // what left the owner's account: fees, plus what is still in the visitor account
-        uint256 spent = CAP - owner.balance;
-        assertEq(spent, feesPaid + visitor.balance, "only the read fees and the visitor's leftover postage left");
+        assertEq(CAP - owner.balance, feesPaid + visitor.balance, "only the read fees and the visitor's leftover postage left");
         assertEq(visitor.balance, POSTAGE, "the visitor keeps its unspent postage");
-        uint256 gasCost = gasTotal * GAS_PRICE_CEILING;
+        gasCost = gasTotal * GAS_PRICE_CEILING;
         assertLe(feesPaid + gasCost + 2 * POSTAGE, CAP, "session 1 fits the approved cap");
+    }
 
+    function _writeLedger() internal {
         console.log("processor, transistors:", address(cpu), address(tr));
-        console.log("per circuit (wei): transistor, tapeout, opening:", transistorCost, tapeoutFee);
+        console.log("per circuit (wei): transistor, tapeout:", transistorCost, tapeoutFee);
         console.log("  opening fee (wei):", openFee);
         console.log("fees for two circuits (wei):", feesPaid);
         console.log("transactions, gas allowed:", txCount, gasTotal);
@@ -183,10 +214,7 @@ contract Session1ForkTest is Test {
 
     /// Buys one NAND transistor, tapes out a one-NAND circuit and opens its container, as the owner. Each payment is
     /// exactly the fee read from the charging contract, and the owner's balance falls by exactly that much.
-    function _fabricateAndOpen(string memory label, uint256 transistorCost, uint256 tapeoutFee, uint256 openFee)
-        internal
-        returns (uint256 id, address container)
-    {
+    function _fabricateAndOpen(string memory label) internal returns (uint256 id, address container) {
         uint256 nand = tr.NAND();
         vm.startPrank(owner, owner);
         uint256 before = owner.balance;
