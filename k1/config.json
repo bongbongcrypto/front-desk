@@ -14,6 +14,11 @@
     "tokenId": 4,
     "container": "0xc96d31100fb12ff4a24630ea157053ae537eb79a"
   },
+  "session1": {
+    "note": "Rehearsal of the owner's mainnet session 1 on the fork. Processor with transistors left for sale at the lowest price read on 11-18 (mintPrice 0.00001 OKB plus protocolFee 0.00066 OKB per mint call); the test reads every price again at the fork block.",
+    "processor": "0x10af08dc3a03076d6e58054392c357ba22873c24",
+    "opener": "0x536add8f30f03b69f6fbf29d425a816a0dc50106"
+  },
   "ref": "0x0000000000000000000000000000000000000000000000000000000000000000",
   "visitor": "0x000000000000000000000000000000000000f00d"
 }

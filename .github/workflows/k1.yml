@@ -100,3 +100,20 @@ jobs:
           [[ "$owner" == "$DESK_OWNER" ]] || { echo "dry run: desk owner '$owner' != '$DESK_OWNER'"; exit 1; }
           echo "deploy gates on the fork: inputs checked (good and 3 bad), hub implementation pinned, desk circuit" \
             "exists and is opened, run() deployed with owner $owner and container $got" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Step 5 - rehearse the owner's mainnet session 1 on the fork (throwaway account funded with the cap)
+        run: |
+          set -euo pipefail
+          block_args=()
+          [[ "$FORK_BLOCK" == latest ]] || block_args=(--fork-block-number "$FORK_BLOCK")
+          forge test --match-path 'contracts/test/fork/Session1.fork.t.sol' --fork-url "$RPC" "${block_args[@]}" \
+            --fork-retries 5 --fork-retry-backoff 2000 -vv
+          node -e '
+            const s = require("./k1/out/session1.json");
+            const okb = (w) => (Number(BigInt(w)) / 1e18).toFixed(6) + " OKB";
+            console.log(`session 1 rehearsal at block ${s.forkBlock}, processor ${s.processor}:`);
+            console.log(`  per circuit: transistor ${okb(s.transistorCostWei)}, tape-out ${okb(s.tapeoutFeeWei)}, opening ${okb(s.openFeeWei)}`);
+            console.log(`  fees for two circuits ${okb(s.feesTwoCircuitsWei)}; ${s.transactions} transactions, gas at 0.04 gwei ${okb(s.gasCostCeilingWei)}`);
+            console.log(`  total to fund, with two postages: ${okb(s.totalToFundWei)} (cap 0.35 OKB)`);
+          ' | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Step 6 - removal test of K1 (hub.send taken out, K1 must fail on the inbox check)
+        run: bash ci/k1-removal.sh

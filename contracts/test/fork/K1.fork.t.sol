@@ -189,8 +189,9 @@ contract K1ForkTest is Test {
         uint256 g = gasleft();
         idx = desk.submit{value: POSTAGE}(site, ref, payload, recipientKey);
         gasUsed = g - gasleft();
-        assertEq(idx, inBefore);
+        // checked first: the K1 removal test (ci/k1-removal.sh) expects this message when hub.send is taken out
         assertEq(hub.inboxCount(site), inBefore + 1, "one new inbox entry");
+        assertEq(idx, inBefore, "inbox index = entries before");
         assertEq(hub.outboxCount(deskContainer), outBefore + 1, "one new outbox entry");
         IDeWebHub.Entry memory e = hub.inboxAt(site, idx);
         assertEq(e.from, deskContainer, "from = desk container");
