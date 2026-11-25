@@ -114,6 +114,8 @@ build wallet-chain wallet-chain-changed \
   "if (chain !== CHAIN_HEX) throw new Stop('wrong-network'" "if (false) throw new Stop('wrong-network'"
 build wallet-account wallet-account-changed \
   "if (!Array.isArray(accounts) || lower(accounts[0] || '') !== snap.account) throw" 'if (false) throw'
+build gate-facts gate-facts-one-host \
+  '  const facts = factReads(snap); // guard: the facts of the recovery gate are confirmed on every node' '  const facts = { reads: [], expected: {} }; // mutant: the gate facts from one host'
 note "console mutants: $BUILT built into $DIR"
 
 # the l1Fee term of the expected balance drop: its unit test must fail with its own assertion message

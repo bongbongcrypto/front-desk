@@ -1141,6 +1141,25 @@ function receiptKey(r) {
   return JSON.stringify(pick);
 }
 
+// The account facts the recovery gate was decided on (nonce, circuits held, NAND held, the holder of each tape-out
+// circuit), read on every node with the values of this click's refresh as the expected answers: a gate opened by one
+// host's answers sends nothing.
+function factReads(snap) {
+  const A = snap.account;
+  const c = snap.chain;
+  const reads = [
+    ['accountNonce', async (r) => hexQty(await r.call('eth_getTransactionCount', [A, 'latest'])).toString()],
+    ['accountCircuits', rUint(CFG.processor, callData('balanceOf721', A))],
+    ['accountNand', rUint(S.transistors, callData('balanceOf1155', A, S.nandId))],
+  ];
+  const expected = { accountNonce: String(c.nonce), accountCircuits: String(c.circuitsHeld), accountNand: String(c.nand) };
+  snap.tapeIds.forEach((id, i) => {
+    reads.push([`tapeHolder${i}`, rAddr(CFG.processor, callData('ownerOf', id))]);
+    expected[`tapeHolder${i}`] = String(c.holders[i]);
+  });
+  return { reads, expected };
+}
+
 async function sendStep(id, plan, snap) {
   const step = STEP[id];
   const gasPrice = snap.chain.gasPrice;
@@ -1163,7 +1182,8 @@ async function sendStep(id, plan, snap) {
     }
     throw e;
   }
-  const { values: cv, line } = await onNodes(plan.reads, plan.expected);
+  const facts = factReads(snap); // guard: the facts of the recovery gate are confirmed on every node
+  const { values: cv, line } = await onNodes([...plan.reads, ...facts.reads], { ...plan.expected, ...facts.expected });
   const tx = plan.build(cv); // the target, calldata and value from the confirmed values alone
   setRow(id, 'confirm', `${line}. Confirm ${plan.label} in your wallet.`);
   await walletUnchanged(snap);

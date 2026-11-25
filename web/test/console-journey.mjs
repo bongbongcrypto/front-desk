@@ -895,6 +895,26 @@ const PROBES = {
     pass: /^ended in wrong-network; eth_sendTransaction was not requested; The wallet moved to another network\..*; switched during the step true$/,
     run: () => walletSwitch(`window.__fdChainId = '0x1'; true`),
   },
+  'gate-facts-one-host': {
+    // after step 2 with storage cleared, rpc.xlayer.tech says the owner has sent nothing and holds no circuit, so its
+    // answers open the recovery gate; the honest node answers, and its facts are the guard
+    soft: true, mutant: 'gate-facts',
+    caught: /^ended in rejected; eth_sendTransaction was requested; /,
+    pass: /^ended in node-disagrees; eth_sendTransaction was not requested; xlayerrpc\.okx\.com reports accountNonce 2, accountCircuits 1, not what the other reads gave/,
+    run: async (mutant, url) => {
+      const circuitsOf = lower(callData('balanceOf721', OWNER));
+      net.edit = (m, req, json, h) => {
+        if (h !== XL || !json || !('result' in json)) return null;
+        if (m === 'eth_getTransactionCount' && lower(req.params?.[0] ?? '') === OWNER) return { ...json, result: '0x0' };
+        if (isCall(req, circuitsOf, P)) return { ...json, result: '0x' + abi.word(0n) };
+        return null;
+      };
+      await setStore(null);
+      await open(url);
+      await reject();
+      return clickStep('desk-mint', true);
+    },
+  },
 };
 // the impersonation is node state, not chain state; it is set again after every revert in case a revert drops it
 const reimpersonate = async () => {
@@ -991,6 +1011,7 @@ await probe('sim-refused');
 await probe('receipt-forged-once');
 await doStep('desk-tapeout');
 await probe('storage-cleared');
+await probe('gate-facts-one-host');
 // step 3, after the wallet account and network are switched during a click
 await probe('wallet-account-changed');
 await probe('wallet-chain-changed');
