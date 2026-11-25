@@ -79,6 +79,22 @@ build zero node-all-silent \
   'if (confirmed === 0) {' 'if (false) {'
 build silent-blocks node-one-silent \
   'silent.push(node.host);' "throw new Stop('node-unconfirmed', 'mutant: a node that does not answer blocks the step');"
+# review round: C3 NAND id, C6 connect lock, C7 storage failure, C2 polled receipt, C1 saved receipts, C4 pasted
+# role, C5 funded visitor
+build node-nand node-nand-forged \
+  "['nandId', rUint(T, SEL.NAND)], // guard" "['nandId', async () => S.nandId.toString()], // mutant"
+build connect-busy click-during-connect \
+  "document.body.dataset.wallet = 'connected'; // guard" "document.body.dataset.wallet = 'connected'; S.busy = false; // mutant"
+build store-fails storage-write-fails \
+  "try { saveHash(hash); } catch (e) { halt('stopped'" "saveHash(hash); if (false) { halt('stopped'"
+build receipt-key receipt-forged-once \
+  'if (receiptKey(receipt) !== values.receipt) halt(' 'if (false) halt('
+build receipt-nodes deploy-receipt-forged \
+  'if (confirm.length) await onNodes(confirm, keys); // guard' '// mutant: saved receipts from one node; // guard'
+build pasted-role pasted-site-id \
+  'S.ids = ids.slice(0, 2); // guard' 'for (const p of S.pasted) if (!ids.includes(p)) ids.push(p); S.ids = ids.slice(0, 2); // mutant'
+build fund-held fund-hash-lost \
+  'if (BigInt(pre.visitorBalance) >= value || BigInt(pre.visitorNonce) > 0n) return' 'if (false) return'
 note "console mutants: $BUILT built into $DIR"
 
 # the l1Fee term of the expected balance drop: its unit test must fail with its own assertion message

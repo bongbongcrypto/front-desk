@@ -146,9 +146,11 @@ on('Runtime.exceptionThrown', (p) => {
 });
 
 // edit(method, req, json, host) rewrites a node's answer; down(method, req, host) makes a node not answer: 'refused'
-// (network error), 'bad-json' or 'wrong-chain' (answers chain 0x1). Both are cleared after every probe run.
-const net = { edit: null, down: null, methods: 0 };
-const resetNet = () => Object.assign(net, { edit: null, down: null });
+// (network error), 'bad-json' or 'wrong-chain' (answers chain 0x1); delay(method, req, host) holds a request for the
+// milliseconds it returns. All three are cleared after every probe run.
+const net = { edit: null, down: null, delay: null, methods: 0 };
+const resetNet = () => Object.assign(net, { edit: null, down: null, delay: null });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const CORS = [
   { name: 'access-control-allow-origin', value: '*' },
   { name: 'access-control-allow-methods', value: 'POST' },
@@ -174,6 +176,11 @@ on('Fetch.requestPaused', async (p) => {
   } catch {}
   const method = req?.method ?? '?';
   net.methods++;
+  const hold = net.delay ? net.delay(method, req, host) : 0;
+  if (hold) {
+    append(files.rpc, `DELAYED ${hold} ms ${host} ${method}`);
+    await sleep(hold);
+  }
   const mode = net.down ? net.down(method, req, host) : null;
   if (mode) {
     append(files.rpc, `SILENCED (${mode}) ${host} ${method} ${String(req?.params?.[0]?.data ?? '').slice(0, 10)}`);
@@ -223,6 +230,7 @@ function shim(account) {
       if (method === 'wallet_switchEthereumChain') return null;
       if (method === 'eth_sendTransaction') {
         const tx = Object.assign({}, params[0]);
+        window.__fdLastTx = { to: tx.to || null, data: String(tx.data || ''), value: tx.value || '0x0' };
         if (window.__fdRejectSend) { const e = new Error('User rejected the request.'); e.code = 4001; throw e; }
         if (window.__fdAddWei) { tx.value = '0x' + (BigInt(tx.value || '0x0') + BigInt(window.__fdAddWei)).toString(16); window.__fdAddWei = 0; }
         if (window.__fdSwapCtor && !tx.to) {
@@ -298,7 +306,7 @@ async function outcome(id) {
   return ev(`(() => { const r = document.getElementById('row-${id}'); const asked = (window.__fdWallet || []).includes('eth_sendTransaction'); return 'ended in ' + r.dataset.state + '; eth_sendTransaction was ' + (asked ? '' : 'not ') + 'requested; ' + document.getElementById('line-${id}').textContent; })()`);
 }
 async function clickStep(id, force = false) {
-  await ev(`window.__fdWallet = []; true`);
+  await ev(`window.__fdWallet = []; window.__fdLastTx = null; true`);
   const r = await ev(`(() => { const b = document.getElementById('go-${id}'); if (b.disabled && !${force}) return 'disabled'; b.disabled = false; b.click(); return 'clicked'; })()`);
   if (r !== 'clicked') throw new Error(`step ${id}: the button is disabled (${await outcome(id)})`);
   await waitFor(`document.body.dataset.busy === '0'`, 300000, `step ${id} did not end`);
@@ -339,7 +347,10 @@ async function shot(name) {
 
 const results = [];
 let failed = null;
-async function check(name, fn) {
+// a soft check (the review-round probes, each inside its own anvil snapshot) that fails is reported and fails the run
+// at the end, but the session goes on, so one new probe cannot turn every later check into "not run"
+const softFailed = [];
+async function check(name, fn, soft = false) {
   if (failed) {
     results.push({ name, result: 'not run' });
     return null;
@@ -350,7 +361,8 @@ async function check(name, fn) {
     log(`pass [${name}] ${detail ?? ''}`);
     return detail;
   } catch (e) {
-    failed = name;
+    if (soft) softFailed.push(name);
+    else failed = name;
     results.push({ name, result: 'fail', detail: e.message });
     console.error(`CONSOLE FAIL [${name}]: ${e.message}`);
     try {
@@ -384,6 +396,32 @@ const forgedFee = (host) => (method, req, json, h) => {
   return { ...json, result: '0x' + abi.word(abi.decode.uint(json.result) * 2n) };
 };
 const ctx = {};
+// a harness transaction (the visitor's note, the twin desk) carries its own gas limit and a legacy gas price of twice
+// the latest base fee plus 1 wei, so anvil's default tip does not decide whether the sender can afford it
+async function legacyPrice() {
+  const b = await anvil('eth_getBlockByNumber', ['latest', false]);
+  return BigInt(b.baseFeePerGas ?? '0x0') * 2n + 1n;
+}
+// a receipt read again until it is there; none after 10 s and one evm_mine is unknown (never "reverted"), and the
+// failure text carries what anvil says about the transaction
+async function minedReceipt(h, what) {
+  for (let i = 0; i < 40; i++) {
+    const rc = await anvil('eth_getTransactionReceipt', [h]);
+    if (rc) return rc;
+    await sleep(250);
+  }
+  await anvilRaw('evm_mine', []);
+  const rc = await anvil('eth_getTransactionReceipt', [h]);
+  if (rc) return rc;
+  const tx = await anvilRaw('eth_getTransactionByHash', [h]);
+  const pool = await anvilRaw('txpool_inspect', []);
+  const auto = await anvilRaw('anvil_getAutomine', []);
+  throw new Error(`${what}: no receipt for ${h} after 10 s and one evm_mine (unknown, not a revert); transaction ${JSON.stringify(tx.result ?? tx.error).slice(0, 300)}; txpool ${JSON.stringify(pool.result ?? pool.error).slice(0, 400)}; automine ${JSON.stringify(auto.result ?? auto.error)}`);
+}
+const lastTx = async () => {
+  const t = await ev(`window.__fdLastTx ? JSON.stringify(window.__fdLastTx) : ''`);
+  return t ? JSON.parse(t) : null;
+};
 const PROBES = {
   'fee-one-wei-over': {
     mutant: 'balance', caught: /^ended in done; eth_sendTransaction was requested/,
@@ -557,6 +595,152 @@ const PROBES = {
       return `${out}; hand-over enabled ${enabled ? 'yes' : 'no'}`;
     },
   },
+  // ---- review round (C1 to C7): soft probes, each inside its own snapshot
+  'node-nand-forged': {
+    // C3: rpc.xlayer.tech names transistor id 1 (a real, mintable id at the fork block) as NAND() from the page load on
+    soft: true, mutant: 'node-nand',
+    caught: /^ended in rejected; eth_sendTransaction was requested; .*; the wallet was asked for transistor id 1$/,
+    pass: /^ended in node-disagrees; eth_sendTransaction was not requested; xlayerrpc\.okx\.com reports nandId 0, not what the other reads gave.*; the wallet was asked for nothing$/,
+    run: async (mutant, url) => {
+      net.edit = (m, req, json, h) => (h === XL && isCall(req, SEL.NAND, transistors) ? { ...json, result: '0x' + abi.word(1n) } : null);
+      await open(url);
+      await reject();
+      const out = await clickStep('desk-mint', true);
+      const tx = await lastTx();
+      return `${out}; ${tx ? `the wallet was asked for transistor id ${BigInt('0x' + tx.data.slice(10, 74))}` : 'the wallet was asked for nothing'}`;
+    },
+  },
+  'click-during-connect': {
+    // C6: a step clicked while the connection still reads the chain (its gas price read held 6 s) does not start
+    soft: true, mutant: 'connect-busy',
+    caught: /^ended in rejected; eth_sendTransaction was requested; .*; connection read held true$/,
+    pass: /^ended in ready; eth_sendTransaction was not requested; ; connection read held true$/,
+    run: async () => {
+      await reject();
+      let held = false;
+      net.delay = (m) => {
+        if (m !== 'eth_gasPrice' || held) return 0;
+        held = true;
+        return 6000;
+      };
+      await ev(`window.__fdWallet = []; window.__fdLastTx = null; document.getElementById('connect').click(); true`);
+      await sleep(500);
+      await ev(`(() => { const b = document.getElementById('go-desk-mint'); b.disabled = false; b.click(); return true; })()`);
+      await sleep(10000);
+      await waitFor(`document.body.dataset.busy === '0'`, 60000, 'the connection and the click did not end');
+      return `${await outcome('desk-mint')}; connection read held ${held}`;
+    },
+  },
+  'storage-write-fails': {
+    // C7: the browser refuses to store the hash of a sent mint, the mint stays pending, and the step is clicked again
+    soft: true, mutant: 'store-fails',
+    caught: /; second click: ended in rejected; eth_sendTransaction was requested; /,
+    pass: /^first click: ended in stopped; eth_sendTransaction was requested; Transaction 0x[0-9a-f]{64} was sent, but this browser could not store its hash .*; second click: ended in stopped; eth_sendTransaction was not requested; /,
+    run: async () => {
+      await anvil('evm_setAutomine', [false]);
+      try {
+        await ev(`window.__fdSetItem = Storage.prototype.setItem; Storage.prototype.setItem = function () { throw new Error('the storage refused the write (test)'); }; true`);
+        const a = await clickStep('desk-mint');
+        await reject();
+        const b = await clickStep('desk-mint', true);
+        return `first click: ${a}; second click: ${b}`;
+      } finally {
+        await ev(`if (window.__fdSetItem) Storage.prototype.setItem = window.__fdSetItem; true`).catch(() => {});
+        await anvilRaw('anvil_dropAllTransactions', []);
+        await anvil('evm_setAutomine', [true]);
+      }
+    },
+  },
+  'receipt-forged-once': {
+    // C2: the polling read of the tape-out receipt names another token id; every later read of it is honest
+    soft: true, mutant: 'receipt-key',
+    caught: /^ended in done; eth_sendTransaction was requested; Circuit #(\d+)\. .*; forged id \1$/,
+    pass: /^ended in receipt-odd; eth_sendTransaction was requested; The receipt the polling node gave for 0x[0-9a-f]{64} is not the receipt every answering node confirmed.*; forged id \d+$/,
+    run: async () => {
+      let forged = null;
+      const Z = '0x' + '0'.repeat(64);
+      net.edit = (m, req, json, h) => {
+        if (forged !== null || h !== XL || m !== 'eth_getTransactionReceipt' || !json.result) return null;
+        const logs = Array.isArray(json.result.logs) ? json.result.logs : [];
+        const i = logs.findIndex((l) => lower(l.address) === P && (l.topics || []).length === 4 && lower(l.topics[0]) === TOPICS.Transfer && lower(l.topics[1]) === Z);
+        if (i < 0) return null;
+        forged = BigInt(logs[i].topics[3]) + 1000n;
+        const out = logs.slice();
+        out[i] = { ...logs[i], topics: [logs[i].topics[0], logs[i].topics[1], logs[i].topics[2], '0x' + abi.word(forged)] };
+        return { ...json, result: { ...json.result, logs: out } };
+      };
+      const out = await clickStep('desk-tapeout');
+      return `${out}; forged id ${forged}`;
+    },
+  },
+  'deploy-receipt-forged': {
+    // C1: a twin desk (same creation input, another sender) exists; rpc.xlayer.tech names it as the contract address
+    // of the saved deploy receipt
+    soft: true, mutant: 'receipt-nodes',
+    caught: /^handover: ended in rejected; eth_sendTransaction was requested; .*; the wallet was asked to send the desk circuit to the twin desk 0x[0-9a-f]{40}$/,
+    pass: /^handover: ended in not-yet; eth_sendTransaction was not requested; .*; the wallet was asked for nothing$/,
+    run: async (mutant, url) => {
+      const dep = (await sessionTxs()).find((t) => t.to === null);
+      const desk = lower(dep.rc.contractAddress);
+      const twinFrom = addressOf('front-desk/console/twin-deployer');
+      await anvil('anvil_impersonateAccount', [twinFrom]);
+      await anvil('anvil_setBalance', [twinFrom, abi.toQuantity(10n ** 18n)]);
+      const th = await anvil('eth_sendTransaction', [{ from: twinFrom, data: dep.tx.input, gas: abi.toQuantity(4000000n), gasPrice: abi.toQuantity(await legacyPrice()) }]);
+      const trc = await minedReceipt(th, 'the twin desk deploy');
+      must(trc.status === '0x1' && trc.contractAddress, `the twin desk deploy failed: ${JSON.stringify(trc).slice(0, 300)}`);
+      const twin = lower(trc.contractAddress);
+      must(twin !== desk, 'the twin desk has the desk address');
+      must((await anvil('eth_getCode', [twin, 'latest'])) === (await anvil('eth_getCode', [desk, 'latest'])), 'the twin desk code differs from the desk code');
+      net.edit = (m, req, json, h) => (h === XL && m === 'eth_getTransactionReceipt' && json.result && lower(json.result.transactionHash) === dep.hash ? { ...json, result: { ...json.result, contractAddress: twin } } : null);
+      await open(url);
+      await reject();
+      const out = await clickStep('handover', true);
+      const tx = await lastTx();
+      const asked = !tx ? 'the wallet was asked for nothing' : lower(tx.data).includes(twin.slice(2)) ? `the wallet was asked to send the desk circuit to the twin desk ${twin}` : `the wallet was asked for ${tx.data.slice(0, 10)} to ${tx.to}`;
+      return `handover: ${out}; ${asked}`;
+    },
+  },
+  'pasted-site-id': {
+    // C4: storage cleared after the hand-over (the account holds the site circuit), the site token id pasted, then
+    // the deploy step clicked
+    soft: true, mutant: 'pasted-role',
+    caught: /^ended in rejected; eth_sendTransaction was requested; .*; locked before the paste yes, after it no$/,
+    pass: /^ended in not-yet; eth_sendTransaction was not requested; The desk circuit is named by its tape-out receipt.*; locked before the paste yes, after it no$/,
+    run: async (mutant, url) => {
+      const tapes = (await sessionTxs()).filter((t) => t.sel === SEL.tapeout);
+      const siteId = mintedTokenIds(tapes[1].rc, P, OWNER)[0];
+      await setStore(null);
+      await open(url);
+      await reject();
+      const before = await ev(`document.body.dataset.locked`);
+      await fill('paste', String(siteId));
+      await ev(`document.getElementById('paste-use').click(); true`);
+      await waitFor(`document.body.dataset.busy === '0' && ['paste-ok', 'paste-bad'].includes(document.getElementById('status').dataset.state)`, 60000, 'paste did not end');
+      const after = await ev(`document.body.dataset.locked`);
+      const out = await clickStep('deploy', true);
+      return `${out}; locked before the paste ${before === '1' ? 'yes' : 'no'}, after it ${after === '1' ? 'yes' : 'no'}`;
+    },
+  },
+  'fund-hash-lost': {
+    // C5: the visitor was funded, then the funding hash is lost from storage, and the fund step is clicked again
+    soft: true, mutant: 'fund-held',
+    caught: /^ended in rejected; eth_sendTransaction was requested; /,
+    pass: /^ended in already-done; eth_sendTransaction was not requested; The visitor account holds 0\.001 OKB \(1000000000000000 wei\) and has sent 0 transactions, so it is not funded again/,
+    run: async (mutant, url) => {
+      const all = await hashes();
+      let fundHash = null;
+      for (const h of all) {
+        const tx = await anvil('eth_getTransactionByHash', [h]);
+        if (tx.input === '0x' && tx.to && lower(tx.to) === VISITOR) fundHash = h;
+      }
+      must(fundHash, 'no funding hash is saved');
+      await setStore(JSON.stringify(all.filter((h) => h !== fundHash)));
+      await open(url);
+      await reject();
+      await clickStep('fund', true);
+      return statusOutcome();
+    },
+  },
 };
 // the impersonation is node state, not chain state; it is set again after every revert in case a revert drops it
 const reimpersonate = async () => {
@@ -607,7 +791,7 @@ async function probe(name) {
     must(p.pass.test(green), `${name} on the real console: ${green}`);
     probeLog[probeLog.length - 1].green = green;
     return green;
-  });
+  }, Boolean(p.soft));
 }
 
 // ------------------------------------------------------------------ session 1
@@ -640,6 +824,7 @@ await check('console starts and reads the fees', async () => {
 
 // step 1 and its probes
 for (const n of ['fee-one-wei-over', 'node-fee-forged', 'node-unreadable', 'node-revert', 'node-disagree-silent', 'node-all-silent']) await probe(n);
+for (const n of ['node-nand-forged', 'click-during-connect', 'storage-write-fails']) await probe(n);
 await probe('node-one-silent'); // this is step 1 itself, with one node not answering
 await check('step 1 desk-mint', async () => {
   must((await uintAt(transistors, callData('balanceOf1155', OWNER, 0n))) === 1n, 'the owner does not hold one NAND');
@@ -649,6 +834,7 @@ await check('step 1 desk-mint', async () => {
 await probe('second-click-mint');
 // step 2
 await probe('sim-refused');
+await probe('receipt-forged-once');
 await doStep('desk-tapeout');
 await probe('storage-cleared');
 // step 3
@@ -662,10 +848,13 @@ await doStep('site-key');
 // step 8
 await probe('ctor-swap');
 await doStep('deploy');
+await probe('deploy-receipt-forged');
 await doStep('handover');
+await probe('pasted-site-id');
 await doStep('switch-on');
 await doStep('consent');
 await doStep('fund');
+await probe('fund-hash-lost');
 
 // the session's transactions as the chain has them
 async function sessionTxs() {
@@ -692,15 +881,22 @@ await check('step 13 note from the visitor (harness)', async () => {
   const count0 = await uintAt(CFG.hub, callData('inboxCount', W.site));
   const note = new Uint8Array(410);
   note.set([0x54, 0x53, 0x02, 0x01]);
-  const h = await anvil('eth_sendTransaction', [{ from: VISITOR, to: W.desk, data: abi.encodeSubmit(W.site, abi.ZERO32, note, SITE_KEY), value: abi.toQuantity(acc.floor) }]);
-  const rc = await anvil('eth_getTransactionReceipt', [h]);
-  must(rc && rc.status === '0x1', `the note reverted: ${JSON.stringify(rc)}`);
+  // the visitor holds exactly the 2 x postage the console sent: the note carries its own gas limit and gas price,
+  // and they must fit what is left after the postage
+  const vBal = await balance(VISITOR);
+  const vNonce = BigInt(await anvil('eth_getTransactionCount', [VISITOR, 'latest']));
+  const price = await legacyPrice();
+  const GAS = 700000n;
+  must(acc.floor + GAS * price <= vBal, `the visitor holds ${vBal} wei, less than the postage ${acc.floor} plus ${GAS} gas at ${price} wei`);
+  const h = await anvil('eth_sendTransaction', [{ from: VISITOR, to: W.desk, data: abi.encodeSubmit(W.site, abi.ZERO32, note, SITE_KEY), value: abi.toQuantity(acc.floor), gas: abi.toQuantity(GAS), gasPrice: abi.toQuantity(price) }]);
+  const rc = await minedReceipt(h, 'the note');
+  must(rc.status === '0x1', `the note reverted on chain (status ${rc.status}, gasUsed ${rc.gasUsed})`);
   must((await uintAt(CFG.hub, callData('inboxCount', W.site))) === count0 + 1n, 'the note is not in the site inbox');
   W.note = { hash: h, gas: BigInt(rc.gasUsed), floor: acc.floor };
   await open('/');
   const row = await ev(`document.getElementById('row-note').dataset.state + ': ' + document.getElementById('line-note').textContent`);
   must(row.startsWith('done'), `console row 13 ${row}`);
-  return `visitor sent desk.submit (410-byte note, postage ${acc.floor} wei) in ${h}, gasUsed ${rc.gasUsed}; site inbox ${count0} -> ${count0 + 1n}; console row 13 ${row}`;
+  return `visitor (balance ${vBal} wei, nonce ${vNonce}) sent desk.submit (410-byte note, postage ${acc.floor} wei, gas limit ${GAS} at ${price} wei) in ${h}, gasUsed ${rc.gasUsed}, visitor keeps ${await balance(VISITOR)} wei; site inbox ${count0} -> ${count0 + 1n}; console row 13 ${row}`;
 });
 await doStep('withdraw-site');
 await doStep('withdraw-desk');
@@ -844,7 +1040,8 @@ await check('session 2 screen', async () => {
 
 // ------------------------------------------------------------------ summary
 
-const summary = { failed, results, probes: probeLog, realGas, shots: shotsTaken, seconds: Math.round((Date.now() - T0) / 1000), rpcCalls: net.methods };
+if (softFailed.length) console.error(`CONSOLE FAIL [soft checks]: ${softFailed.join(', ')}`);
+const summary = { failed, softFailed, results, probes: probeLog, realGas, shots: shotsTaken, seconds: Math.round((Date.now() - T0) / 1000), rpcCalls: net.methods };
 fs.writeFileSync(path.join(OUT, 'console-journey.json'), JSON.stringify(summary, null, 2));
 const lines = ['## Owner console journey', '', ...results.map((r) => `- ${r.name}: ${r.result}${r.detail ? ` (${String(r.detail).slice(0, 400)})` : ''}`), ''];
 if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n');
@@ -852,4 +1049,4 @@ console.log(lines.join('\n'));
 ws.close();
 chrome.kill('SIGKILL');
 server.close();
-process.exit(failed ? 1 : 0);
+process.exit(failed || softFailed.length ? 1 : 0);

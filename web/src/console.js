@@ -179,6 +179,8 @@ async function loadSaved() {
   const txs = [];
   const pending = [];
   const unknown = [];
+  const confirm = [];
+  const keys = {};
   for (const h of savedHashes()) {
     const tx = await rpc.call('eth_getTransactionByHash', [h]);
     const kind = kindOf(tx);
@@ -199,21 +201,29 @@ async function loadSaved() {
       unknown.push(h);
       continue;
     }
+    keys[h] = receiptKey(r);
+    confirm.push([h, async (n) => receiptKey(await n.call('eth_getTransactionReceipt', [h]))]);
     txs.push({ hash: h, kind, tx, receipt: r, ok: r.status === '0x1', block: BigInt(r.blockNumber), index: BigInt(r.transactionIndex || '0x0') });
   }
+  // every saved receipt (status, logs, contract address) is the one every answering node reports, because the token
+  // ids, the desk address and the done steps are taken from them
+  if (confirm.length) await onNodes(confirm, keys); // guard: saved receipts are confirmed on every node
   txs.sort((a, b) => (a.block === b.block ? (a.index < b.index ? -1 : 1) : a.block < b.block ? -1 : 1));
   S.txs = txs;
   S.pending = pending;
   S.unknown = unknown;
-  // circuit token ids: the tape-out receipts in chain order (desk, then site), then pasted ids
+  // circuit token ids: the tape-out receipts in chain order (desk, then site). A pasted token id explains a held
+  // circuit for the lock, but it never takes the desk or the site role: the paste order says nothing about the role.
   const ids = [];
   for (const t of ok('tapeout')) {
     const m = mintedTokenIds(t.receipt, CFG.processor, S.account);
     if (m.length === 1 && !ids.includes(m[0])) ids.push(m[0]);
   }
-  for (const p of S.pasted) if (!ids.includes(p)) ids.push(p);
-  S.ids = ids.slice(0, 2);
+  S.ids = ids.slice(0, 2); // guard: circuit roles come from tape-out receipts, never from a pasted token id
 }
+
+/** The circuits this page knows of: the two roles from the receipts, then pasted token ids. */
+const known = () => [...S.ids, ...S.pasted.filter((p) => !S.ids.includes(p))];
 
 // ------------------------------------------------------------------ chain reads for the screen
 
@@ -251,7 +261,7 @@ async function refresh() {
     c.nand = T && S.nandId !== null ? await u(T, callData('balanceOf1155', A, S.nandId)) : null;
     c.circuitsHeld = await u(P, callData('balanceOf721', A));
     c.holders = [];
-    for (const id of S.ids) c.holders.push(await tryR(() => rAddr(P, callData('ownerOf', id))(rpc)));
+    for (const id of known()) c.holders.push(await tryR(() => rAddr(P, callData('ownerOf', id))(rpc)));
     const [deskId, siteId] = S.ids;
     if (deskId !== undefined) c.deskOpened = await tryR(async () => (await rBool(CFG.opener, callData('isOpened', P, deskId))(rpc)) === 'true');
     if (siteId !== undefined) {
@@ -311,7 +321,7 @@ function lockReason(c) {
   if (c.circuitsHeld > BigInt(explained)) {
     return `This account holds ${c.circuitsHeld} circuit${c.circuitsHeld === 1n ? '' : 's'} of this processor and the saved transactions explain ${explained}. Paid steps are locked until you paste the tape-out transaction hash or the circuit token id below.`;
   }
-  const spare = BigInt(Math.max(0, ok('mint').length - S.ids.length));
+  const spare = BigInt(Math.max(0, ok('mint').length - known().length));
   if (c.nand > spare) {
     return `This account holds ${c.nand} NAND transistor${c.nand === 1n ? '' : 's'} and the saved transactions explain ${spare}. Paid steps are locked until you paste the purchase transaction hash below.`;
   }
@@ -390,10 +400,11 @@ function stepState(id) {
   if (pend) return st('pending', `Transaction ${pend.hash} is waiting to be included. It is not sent again.`);
   switch (id) {
     case 'desk-mint':
-      if (S.ids.length >= 1 || ok('mint').length >= 1) return st('done', S.ids.length ? `Spent on the desk circuit #${deskId}.` : 'Bought.', c.transistorCost);
+      if (known().length >= 1 || ok('mint').length >= 1) return st('done', S.ids.length ? `Spent on the desk circuit #${deskId}.` : 'Bought.', c.transistorCost);
       return st('ready', '', c.transistorCost);
     case 'desk-tapeout':
       if (S.ids.length >= 1) return st('done', `Desk circuit #${deskId}.`, c.tapeoutFee);
+      if (known().length >= 1) return st('done', 'A pasted circuit is counted. Paste its tape-out transaction hash to use it as the desk circuit.', c.tapeoutFee);
       if (ok('mint').length < 1 && !(c.nand > 0n)) return st('not-yet', 'Step 1 comes before this one.', c.tapeoutFee);
       return st('ready', '', c.tapeoutFee);
     case 'desk-open':
@@ -401,12 +412,13 @@ function stepState(id) {
       if (c.deskOpened === true) return st('done', `Container of #${deskId} opened.`, c.openFee);
       return st(c.deskOpened === null ? 'unknown' : 'ready', '', c.openFee);
     case 'site-mint':
-      if (S.ids.length >= 2 || ok('mint').length >= 2) return st('done', S.ids.length >= 2 ? `Spent on the site circuit #${siteId}.` : 'Bought.', c.transistorCost);
+      if (known().length >= 2 || ok('mint').length >= 2) return st('done', S.ids.length >= 2 ? `Spent on the site circuit #${siteId}.` : 'Bought.', c.transistorCost);
       if (c.deskOpened !== true) return st('not-yet', 'The desk container is opened in step 3.', c.transistorCost);
       return st('ready', '', c.transistorCost);
     case 'site-tapeout':
       if (S.ids.length >= 2) return st('done', `Site circuit #${siteId}.`, c.tapeoutFee);
-      if (ok('mint').length < 2 && !(c.nand > 0n && S.ids.length === 1)) return st('not-yet', 'Step 4 comes before this one.', c.tapeoutFee);
+      if (known().length >= 2) return st('done', 'A pasted circuit is counted. Paste its tape-out transaction hash to use it as the site circuit.', c.tapeoutFee);
+      if (ok('mint').length < 2 && !(c.nand > 0n && known().length === 1)) return st('not-yet', 'Step 4 comes before this one.', c.tapeoutFee);
       return st('ready', '', c.tapeoutFee);
     case 'site-open':
       if (siteId === undefined) return st('not-yet', 'The site circuit is taped out in step 5.', c.openFee);
@@ -487,18 +499,20 @@ async function planFor(id) {
     case 'desk-mint':
     case 'site-mint': {
       const desk = id === 'desk-mint';
-      if (S.ids.length >= (desk ? 1 : 2)) return { done: `The ${desk ? 'desk' : 'site'} circuit exists (#${S.ids[desk ? 0 : 1]}). Nothing was sent.` };
+      if (known().length >= (desk ? 1 : 2)) return { done: `The ${desk ? 'desk' : 'site'} circuit exists (#${known()[desk ? 0 : 1]}). Nothing was sent.` };
       if (!desk && S.chain.deskOpened !== true) return { notYet: 'The desk container is opened in step 3.' };
       const T = S.transistors;
       if (!T || S.nandId === null) throw new Stop('unknown', 'The transistor contract could not be read. Read the chain again.');
       const reads = [
         ['transistors', rAddr(P, SEL.transistors)],
+        ['nandId', rUint(T, SEL.NAND)], // guard: the transistor id in the calldata is confirmed on every node
         ['protocolFee', rUint(T, SEL.protocolFee)],
         ['mintPrice', rUint(T, SEL.mintPrice)],
         ['nand', rUint(T, callData('balanceOf1155', A, S.nandId))],
       ];
       const pre = await readVia(rpc, reads);
       if (pre.transistors !== T) throw new Stop('unknown', `The processor now names transistors ${pre.transistors}, not ${T}. Reload the page.`);
+      if (pre.nandId !== S.nandId.toString()) throw new Stop('unknown', `The transistor contract now names NAND id ${pre.nandId}, not ${S.nandId}. Reload the page.`);
       if (desk && BigInt(pre.nand) >= 1n) return { done: 'This account holds a NAND transistor for the desk circuit. It is not bought again. Nothing was sent.' }; // guard: a held transistor is not bought again (desk)
       if (!desk && BigInt(pre.nand) >= 1n) return { done: 'This account holds a NAND transistor for the site circuit. It is not bought again. Nothing was sent.' }; // guard: a held transistor is not bought again (site)
       const value = fee(pre, 'mintPrice') + fee(pre, 'protocolFee'); // one transistor: amount x mintPrice + one protocolFee per call
@@ -507,7 +521,7 @@ async function planFor(id) {
     case 'desk-tapeout':
     case 'site-tapeout': {
       const desk = id === 'desk-tapeout';
-      if (S.ids.length >= (desk ? 1 : 2)) return { done: `The ${desk ? 'desk' : 'site'} circuit exists. Nothing was sent.` };
+      if (known().length >= (desk ? 1 : 2)) return { done: `The ${desk ? 'desk' : 'site'} circuit exists. Nothing was sent.` };
       const reads = [
         ['tapeoutFee', rUint(P, SEL.TAPEOUT_FEE)],
         ['nand', rUint(S.transistors, callData('balanceOf1155', A, S.nandId))],
@@ -572,7 +586,7 @@ async function planFor(id) {
     case 'deploy': {
       if (S.desk) return { done: `The desk ${S.desk} is deployed and reads back. Nothing was sent.` };
       if (!CFG.creationCode) return { notYet: 'This build carries no desk creation code.' };
-      if (deskId === undefined) return { notYet: 'The desk circuit is not taped out yet.' };
+      if (deskId === undefined) return { notYet: 'The desk circuit is named by its tape-out receipt: tape it out, or paste that transaction hash.' };
       // DeployDesk.check as reads: hub implementation, the hub's code rule, the desk circuit exists, is held by this
       // account and is opened
       const reads = [
@@ -682,11 +696,18 @@ async function planFor(id) {
       const visitor = checksummedOrNull($('visitor').value);
       if (!visitor) return { notYet: 'Paste the visitor account in its checksummed form (mixed case, EIP-55).' };
       if (visitor === A) return { notYet: 'The visitor account must be another account than this one.' };
-      const reads = [['accepting', async (r) => { const x = decode.accepting(await ec(r, S.desk, callData('accepting', S.chain.siteEp))); return `${x.ok} ${x.floor}`; }]];
+      const reads = [
+        ['accepting', async (r) => { const x = decode.accepting(await ec(r, S.desk, callData('accepting', S.chain.siteEp))); return `${x.ok} ${x.floor}`; }],
+        ['visitorBalance', rBalance(visitor, 'latest')],
+        ['visitorNonce', async (r) => hexQty(await r.call('eth_getTransactionCount', [visitor, 'latest'])).toString()],
+      ];
       const pre = await readVia(rpc, reads);
       const [okFlag, floorText] = pre.accepting.split(' ');
       if (okFlag !== 'true') return { notYet: 'The desk does not accept notes for the site yet.' };
       const value = 2n * BigInt(floorText); // two postages at the site's floor
+      // a saved hash is not the sole record of the funding: a visitor that holds two postages or has sent a
+      // transaction is not funded again, whatever this browser has stored
+      if (BigInt(pre.visitorBalance) >= value || BigInt(pre.visitorNonce) > 0n) return { done: `The visitor account holds ${okbWei(BigInt(pre.visitorBalance))} and has sent ${pre.visitorNonce} transaction${pre.visitorNonce === '1' ? '' : 's'}, so it is not funded again. Nothing was sent.` }; // guard: a funded visitor is not paid again
       return {
         to: visitor, data: '0x', value, reads, expected: pre, label: `${okbWei(value)} to ${visitor}`,
         verifyReads: (bn) => [['visitorBefore', rBalance(visitor, q(bn - 1n))], ['visitorAfter', rBalance(visitor, q(bn))]],
@@ -980,8 +1001,9 @@ async function sendStep(id, plan) {
   }
   if (typeof hash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(hash)) throw new Stop('wallet-error', `The wallet returned no transaction hash (${String(hash).slice(0, 80)}).`);
   hash = lower(hash);
-  saveHash(hash);
   S.pending.push({ hash, kind: step.kind });
+  // the wallet has sent: a hash this browser cannot store stops the page, so no later click can send the step again
+  try { saveHash(hash); } catch (e) { halt('stopped', `Transaction ${hash} was sent, but this browser could not store its hash (${msgOf(e)}). Nothing more is sent from this page. Keep the hash, and paste it after a reload.`); } // guard: a hash that cannot be stored stops the page
   setRow(id, 'pending', `Sent ${hash}. Waiting for X Layer to include it. It is not sent again.`);
   const receipt = await waitForReceipt(hash);
   if (!receipt) throw new Stop('pending', `Transaction ${hash} is not included yet, or the node could not tell. It is not sent again. Read the chain again later.`);
@@ -1004,6 +1026,8 @@ async function verify(id, plan, hash, receipt) {
     ...(plan.verifyReads ? plan.verifyReads(bn) : []),
   ];
   const { values, line } = await onNodes(reads, null);
+  // the receipt the callbacks read (logs, contract address) is the one every answering node reported
+  if (receiptKey(receipt) !== values.receipt) halt('receipt-odd', `The receipt the polling node gave for ${hash} is not the receipt every answering node confirmed. The flow stops here and nothing is sent again.`); // guard: polled receipt equals the confirmed one
   const rc = JSON.parse(values.receipt);
   if (rc.transactionHash !== hash || rc.from !== S.account) halt('receipt-odd', `The receipt is for ${rc.transactionHash} from ${rc.from}, not this transaction.`);
   if (plan.to ? rc.to !== lower(plan.to) : !rc.contractAddress) halt('receipt-odd', `The receipt names ${rc.to || rc.contractAddress}, not the step's contract.`);
@@ -1086,7 +1110,7 @@ async function onPaste() {
       if (values.holder !== S.account) throw new Stop('paste-bad', `Circuit #${id} is held by ${values.holder}, not this account.`);
       if (!S.pasted.includes(id)) S.pasted.push(id);
       await refresh();
-      setStatus('paste-ok', `Circuit #${id} is held by this account and counted as the ${S.ids.indexOf(id) === 0 ? 'desk' : 'site'} circuit for this page visit (token ids are not stored).`);
+      setStatus('paste-ok', `Circuit #${id} is held by this account and counted as a held circuit for this page visit (token ids are not stored). A step that uses the desk or the site circuit needs that circuit's tape-out transaction hash.`);
     } else throw new Stop('paste-bad', 'Paste a transaction hash (0x and 64 hex digits) or a circuit token id (a whole number).');
   } catch (e) {
     const x = e instanceof Stop ? e : new Stop('paste-bad', `The pasted value could not be checked: ${msgOf(e)}`);
@@ -1156,6 +1180,7 @@ async function connect() {
     return;
   }
   S.busy = true;
+  render();
   try {
     const p = S.providers[0].provider;
     const accounts = await p.request({ method: 'eth_requestAccounts' });
@@ -1166,8 +1191,7 @@ async function connect() {
     }
     S.provider = p;
     S.account = lower(accounts[0]);
-    document.body.dataset.wallet = 'connected';
-    S.busy = false;
+    document.body.dataset.wallet = 'connected'; // guard: the step lock stays held until the connection has read the chain
     setStatus('reading', 'Connected. Reading the session from X Layer.');
     const c = await refresh();
     const lockText = S.lock ? ` ${S.lock}` : '';
