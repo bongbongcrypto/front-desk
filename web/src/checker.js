@@ -304,6 +304,7 @@ async function implOnNodes() {
       impl = decode.address(await node.rpc.call('eth_getStorageAt', [CFG.hub, IMPL_SLOT, 'latest']));
     } catch (e) {
       if (e instanceof RpcDownError || e instanceof RpcError) continue;
+      // guard: an unreadable or reverted implementation answer is a disagreement
       setStatus('node-disagrees', `${node.host} gave a hub implementation answer that could not be read (${e && e.message ? e.message : String(e)}). Switching on stays closed.`);
       return false;
     }
@@ -334,21 +335,35 @@ async function onSwitchCheck() {
     if (!(await implOnNodes())) return; // guard: each node's implementation before the check
     if (!(await connect())) return;
     const data = calldata('switchOn', target.circuits, target.token, floor);
-    // the desk check runs on each configured node on its own. Every node that answers must give the same result. A
-    // node that does not answer (network error, timeout, refused by the browser, bad JSON, another chain, a node-side
-    // refusal) does not block and is named; no answer at all keeps switching on closed
+    // the desk check runs on each configured node on its own, and every node that answers must give the same result.
+    // A node's answer counts as "would accept" when it is a 32-byte word (0x and 64 hex digits) equal to the site's
+    // endpoint, case-insensitive. A revert is a refusal, explained below. A node that does not answer (network error,
+    // timeout, refused by the browser, bad JSON, another chain, a JSON-RPC error such as a rate limit) does not block
+    // and is named. Any other exception while reading or handling an answer (a null result, a word of another length,
+    // a word that is another endpoint, anything unparsable) counts as a disagreement, never as silence. No answer at
+    // all keeps switching on closed
+    const want = lower(target.endpoint);
     const answers = [];
     const silent = [];
     for (const node of NODES) { // guard: the switch-on check runs on every node that answers
       try {
-        answers.push({ host: node.host, result: lower(await node.rpc.call('eth_call', [{ from: S.account, to: CFG.desk, data }, 'latest'])), revert: null });
+        const r = await node.rpc.call('eth_call', [{ from: S.account, to: CFG.desk, data }, 'latest']);
+        if (typeof r !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(r)) throw new Error(`the answer ${String(JSON.stringify(r)).slice(0, 80)} is not a 32-byte word`); // a non-string answer stops here, an array that holds the endpoint included
+        if (lower(r) !== want) throw new Error(`the answer ${lower(r)} is not the site's endpoint ${want}`); // guard: a switch-on answer is the site's endpoint
+        answers.push({ host: node.host, result: want, revert: null });
       } catch (e) {
         if (e instanceof RevertError) answers.push({ host: node.host, result: null, revert: e.data || '' });
-        else silent.push(node.host); // guard: a checker node that does not answer is named and not counted
+        else if (e instanceof RpcDownError || e instanceof RpcError) silent.push(node.host); // guard: a checker node that does not answer is named and not counted
+        else answers.push({ host: node.host, result: null, revert: null, unreadable: e && e.message ? e.message : String(e) });
       }
     }
     if (!answers.length) { // guard: at least one node runs the switch-on check
       setStatus('node-unconfirmed', `The desk check could not run on any node (${silent.join(' and ')} did not answer), so switching on stays closed. Try again in a moment.`);
+      return;
+    }
+    const odd = answers.find((a) => a.unreadable !== undefined);
+    if (odd) { // guard: an unreadable switch-on answer is a disagreement
+      setStatus('node-disagrees', `The nodes disagree on this switch-on: ${odd.host} gave an answer that is not a pass for this site (${odd.unreadable}). Switching on stays closed.`);
       return;
     }
     const split = answers.find((a) => a.result !== answers[0].result || a.revert !== answers[0].revert);

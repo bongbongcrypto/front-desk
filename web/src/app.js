@@ -489,11 +489,11 @@ async function nodesAgree(sealed) {
       }
     } catch (e) {
       // a revert is an answer: the desk read of this site failed on this node while it worked at load
-      if (e instanceof RevertError) differs.push(`a refusal to read the site (${decodeRevert(e.data).name})`);
+      if (e instanceof RevertError) differs.push(`a refusal to read the site (${decodeRevert(e.data).name})`); // guard: a node revert is a disagreement
       else if (e instanceof RpcDownError || e instanceof RpcError) {
         silent.push(node.host); // guard: a node that does not answer is named and not counted
         continue;
-      } else differs.push(`an answer that could not be read (${e && e.message ? e.message : String(e)})`);
+      } else differs.push(`an answer that could not be read (${e && e.message ? e.message : String(e)})`); // guard: an unreadable node answer is a disagreement
     }
     if (differs.length) {
       setStatus('node-disagrees', `${node.host} reports ${differs.join(', ')}, not what this note was sealed and priced with. The nodes disagree, so nothing was sent. Reload the page to read the site again.`);

@@ -189,9 +189,9 @@ page_mutant checker-nodes checker "$CFG" checker checker-node-forged-check check
 page_mutant checker-disagree checker "$CFG" checker checker-node-forged-check checker-node-forged-check '^ended in not-holder with switch-on disabled' web/src/checker.js \
   '    if (split) { // guard: the nodes that answer give the same result' '    if (false) { // mutant'
 page_mutant checker-silent-name checker "$CFG" checker checker-one-silent checker-one-silent 'refused by CORS: .*Checked on 1 of 2 nodes\. Send it' web/src/checker.js \
-  '        else silent.push(node.host); // guard: a checker node that does not answer is named and not counted' '        else; // mutant: a silent node is not named'
+  'silent.push(node.host); // guard: a checker node that does not answer is named and not counted' '; // mutant: a silent node is not named'
 page_mutant checker-silent-blocks checker "$CFG" checker checker-one-silent checker-one-silent '^ended in node-unconfirmed with switch-on disabled' web/src/checker.js \
-  '        else silent.push(node.host); // guard: a checker node that does not answer is named and not counted' "        else { setStatus('node-unconfirmed', 'mutant: a silent node blocks the check'); return; }"
+  'silent.push(node.host); // guard: a checker node that does not answer is named and not counted' "{ setStatus('node-unconfirmed', 'mutant: a silent node blocks the check'); return; }"
 page_mutant checker-node-zero checker "$CFG" checker checker-all-silent checker-all-silent '^ended in switch-ok with switch-on enabled with no node answering' web/src/checker.js \
   '    if (!answers.length) { // guard: at least one node runs the switch-on check' '    if (false) { // mutant'
 
@@ -225,6 +225,26 @@ page_mutant checker-impl-nodes checker "$CFG" checker checker-node-impl-forged c
 page_mutant checker-impl-nodes-send checker "$CFG" checker checker-node-impl-forged-before-send checker-node-impl-forged-before-send '^ended in rejected; eth_sendTransaction was requested while' web/src/checker.js \
   "    if (!(await implOnNodes())) return; // guard: each node's implementation before the send" '    // mutant: the implementation is not asked of each node before the send'
 
+# review round 3, B3: a revert or an answer that cannot be read, from a node that did answer, is a disagreement. In
+# each probe the other node is silent, so it cannot mask the removed guard. The switch-on answer must be a 32-byte
+# word equal to the site endpoint: without the unreadable check a null answer opens switching on; without the endpoint
+# comparison another word does; an unreadable answer counted as silent leaves no node answering
+page_mutant checker-switch-unreadable checker "$CFG" checker checker-node-null-check checker-node-null-check '^ended in switch-ok with switch-on enabled; eth_sendTransaction was requested; rpc\.xlayer\.tech answered the switchOn check with result null' web/src/checker.js \
+  '    if (odd) { // guard: an unreadable switch-on answer is a disagreement' '    if (false) { // mutant'
+page_mutant checker-switch-silent checker "$CFG" checker checker-node-null-check checker-node-null-check '^ended in node-unconfirmed with switch-on disabled; eth_sendTransaction was not requested; rpc\.xlayer\.tech answered the switchOn check with result null' web/src/checker.js \
+  '        else answers.push({ host: node.host, result: null, revert: null, unreadable: e && e.message ? e.message : String(e) });' '        else silent.push(node.host); // mutant: an unreadable answer counted as silent'
+page_mutant checker-switch-endpoint checker "$CFG" checker checker-node-other-word checker-node-other-word '^ended in switch-ok with switch-on enabled; eth_sendTransaction was requested; rpc\.xlayer\.tech answered the switchOn check with a 32-byte word' web/src/checker.js \
+  'if (lower(r) !== want) throw' 'if (false) throw'
+# implOnNodes: an unreadable implementation answer counted as silent. The check then runs on xlayerrpc.okx.com alone,
+# which passes, and the send asks the wallet
+page_mutant checker-impl-unreadable checker "$CFG" checker checker-node-impl-unreadable checker-node-impl-unreadable '^ended in switch-ok with switch-on enabled; eth_sendTransaction was requested; xlayerrpc\.okx\.com answered the hub implementation slot' web/src/checker.js \
+  '      if (e instanceof RpcDownError || e instanceof RpcError) continue;' '      continue; // mutant: every implementation answer that throws counted as silent'
+# nodesAgree: a revert to accepting(site), or an accepting answer that cannot be read, counted as a confirmation
+page_mutant node-unreadable index "$CFG" '' node-accepting-unreadable node-accepting-unreadable '^ended in rejected; eth_sendTransaction was requested with an accepting answer that is not whole words' web/src/app.js \
+  '      } else differs.push(`an answer that could not be read (${e && e.message ? e.message : String(e)})`); // guard: an unreadable node answer is a disagreement' '      } else; // mutant: an unreadable node answer counted as confirmed'
+page_mutant node-revert index "$CFG" '' node-accepting-revert node-accepting-revert '^ended in rejected; eth_sendTransaction was requested with a revert to accepting' web/src/app.js \
+  '      if (e instanceof RevertError) differs.push(`a refusal to read the site (${decodeRevert(e.data).name})`); // guard: a node revert is a disagreement' '      if (e instanceof RevertError); // mutant: a node revert counted as confirmed'
+
 # item 7: a fork started at another block than the pinned one (restarts anvil, so last)
 echo "::group::mutant fork-block (anvil-start.sh)"
 mutate web/test/anvil-start.sh '--fork-block-number "$FORK_BLOCK"' '--fork-block-number "$((FORK_BLOCK - 1))"'
@@ -239,4 +259,4 @@ restore
 CAUGHT=$((CAUGHT + 1))
 note "page mutant fork-block: caught by the eth_blockNumber check in anvil-start.sh"
 echo "::endgroup::"
-note "page mutants: $CAUGHT caught, each by its own probe or test (a mutant that is not caught stops this script)"
+note "page mutants: $CAUGHT caught, each by its named probe or test (a mutant that is not caught stops this script)"

@@ -773,11 +773,11 @@ if (process.env.CHECK === 'checker' || process.env.CHECK === 'checker-mainnet') 
     return await text('status');
   });
   await probe('checker-node-forged-check', async () => {
-    // one node says the desk would accept a switch-on from an account that does not hold the site; the other node
-    // tells the truth
+    // one node says the desk would accept a switch-on from an account that does not hold the site, with a well-formed
+    // pass (the site's endpoint word); the other node tells the truth
     net.edit = (method, req, j, host) => {
       if (host !== 'rpc.xlayer.tech' || method !== 'eth_call' || !dataOf(req).startsWith(abi.FN.switchOn[0]) || !j.error) return null;
-      return { jsonrpc: '2.0', id: j.id, result: '0x' };
+      return { jsonrpc: '2.0', id: j.id, result: '0x' + abi.word(FORK.site) };
     };
     await loadPage('wallet');
     await waitFor(`document.getElementById('status').dataset.state === 'ready'`, 20000, 'not ready');
@@ -814,6 +814,62 @@ if (process.env.CHECK === 'checker' || process.env.CHECK === 'checker-mainnet') 
     const sendOn = !(await ev(`document.getElementById('switch-send').disabled`));
     const hosts = new Set(net.silenced.map((x) => x.split(' ')[0]));
     must(end === 'node-unconfirmed' && !sendOn && hosts.size === 2, `ended in ${end} with switch-on ${sendOn ? 'enabled' : 'disabled'} with no node answering (silenced: ${net.silenced.join(', ')}): ${await text('status')}`);
+    return await text('status');
+  });
+  // review round 3, B3: a switch-on answer is a pass when it is a 32-byte word equal to the site's endpoint; a revert
+  // or an answer that cannot be read is a disagreement, never silence. One node gives the answer and the other node is
+  // silent, because an honest second node would mask a removed guard. A switch-on that opens anyway is pressed (the
+  // wallet refuses it), so the probe shows whether the wallet was asked to send
+  const pressIfOpen = async () => {
+    const sendOn = !(await ev(`document.getElementById('switch-send').disabled`));
+    if (sendOn) {
+      await mark();
+      must((await click('switch-send')) === 'clicked', 'switch-on disabled');
+      await settled(30000, 'the switch-on did not end');
+    }
+    return { sendOn, sent: await walletSent() };
+  };
+  const switchOnAnswer = (name, forged, what) => probe(name, async () => {
+    await holderChecked();
+    let edited = 0;
+    net.down = (method, req, host) => (host === 'xlayerrpc.okx.com' ? 'refused' : null);
+    net.edit = (method, req, j, host) => {
+      if (host !== 'rpc.xlayer.tech' || method !== 'eth_call' || !dataOf(req).startsWith(abi.FN.switchOn[0])) return null;
+      edited++;
+      return { jsonrpc: '2.0', id: j.id, result: forged };
+    };
+    await ev(`window.__fdWallet = []; window.__fdRejectSend = true; true`);
+    await mark();
+    must((await click('switch-check')) === 'clicked', 'switch-check disabled');
+    const end = await settled(20000, 'the switch-on check did not end');
+    const { sendOn, sent } = await pressIfOpen();
+    must(edited > 0, `the switchOn check on rpc.xlayer.tech was not seen (ended in ${end})`);
+    must(net.silenced.some((x) => x.startsWith('xlayerrpc.okx.com ')), `xlayerrpc.okx.com was not asked (ended in ${end})`);
+    must(end === 'node-disagrees' && !sendOn && !sent, `ended in ${end} with switch-on ${sendOn ? 'enabled' : 'disabled'}; eth_sendTransaction ${sent ? 'was requested' : 'was not requested'}; rpc.xlayer.tech answered the switchOn check with ${what} while xlayerrpc.okx.com was silent`);
+    return await text('status');
+  });
+  await switchOnAnswer('checker-node-null-check', null, 'result null');
+  await switchOnAnswer('checker-node-other-word', '0x' + '00'.repeat(11) + 'c4' + 'ab'.repeat(20), 'a 32-byte word that is not the site endpoint');
+  // an implementation slot that cannot be read, from xlayerrpc.okx.com. Armed after the check: rpc.xlayer.tech still
+  // serves the checker's own reads, but its per-node client is refused the chain id, so that node is silent in the
+  // node checks
+  await probe('checker-node-impl-unreadable', async () => {
+    await holderChecked();
+    let edited = 0;
+    net.down = (method, req, host) => (method === 'eth_chainId' && host === 'rpc.xlayer.tech' ? 'refused' : null);
+    net.edit = (method, req, j, host) => {
+      if (host !== 'xlayerrpc.okx.com' || method !== 'eth_getStorageAt') return null;
+      edited++;
+      return { jsonrpc: '2.0', id: j.id, result: '0x1234' };
+    };
+    await ev(`window.__fdWallet = []; window.__fdRejectSend = true; true`);
+    await mark();
+    must((await click('switch-check')) === 'clicked', 'switch-check disabled');
+    const end = await settled(20000, 'the switch-on check did not end');
+    const { sendOn, sent } = await pressIfOpen();
+    must(edited > 0, `the implementation read on xlayerrpc.okx.com was not seen (ended in ${end})`);
+    must(net.silenced.some((x) => x.startsWith('rpc.xlayer.tech eth_chainId ')), `rpc.xlayer.tech was not made silent (ended in ${end})`);
+    must(end === 'node-disagrees' && !sendOn && !sent, `ended in ${end} with switch-on ${sendOn ? 'enabled' : 'disabled'}; eth_sendTransaction ${sent ? 'was requested' : 'was not requested'}; xlayerrpc.okx.com answered the hub implementation slot with 0x1234 while rpc.xlayer.tech was silent`);
     return await text('status');
   });
   await probe('checker-readback-forged', async () => {
@@ -1478,6 +1534,31 @@ await probe('node-all-silent', async () => {
   must(end === 'node-unconfirmed' && !sent && hosts.size === 2, `ended in ${end}; eth_sendTransaction ${sent ? 'was requested' : 'was not requested'} with no node answering (silenced: ${net.silenced.join(', ')}): ${await text('status')}`);
   return await text('status');
 });
+
+// review round 3, B3 follow-up: xlayerrpc.okx.com answers accepting(site) with a revert or a value that cannot be read
+// while rpc.xlayer.tech is silent in the node check (it serves the page's own reads, but its per-node client is
+// refused the chain id). Each must stop the send as a disagreement; the silent node cannot mask a removed guard
+const acceptingAnswer = (name, forge, what) => probe(name, async () => {
+  await nextMinute();
+  await readyWithNote('wallet', NOTE + ` ${name} probe.`);
+  await ev(`window.__fdWallet = []; window.__fdRejectSend = true; true`);
+  let forged = 0;
+  net.down = (method, req, host) => (method === 'eth_chainId' && host === 'rpc.xlayer.tech' ? 'refused' : null);
+  net.edit = (method, req, j, host) => {
+    if (host !== 'xlayerrpc.okx.com' || method !== 'eth_call' || !calldataOf(req).startsWith(abi.FN.accepting[0])) return null;
+    forged++;
+    return forge(j);
+  };
+  must((await click('send')) === 'clicked', 'send disabled');
+  const end = await settled(60000, 'the send did not end');
+  const sent = await walletSent();
+  must(forged > 0, `the accepting read on xlayerrpc.okx.com was not seen (ended in ${end})`);
+  must(net.silenced.some((x) => x.startsWith('rpc.xlayer.tech eth_chainId ')), `rpc.xlayer.tech was not made silent (ended in ${end})`);
+  must(end === 'node-disagrees' && !sent, `ended in ${end}; eth_sendTransaction ${sent ? 'was requested' : 'was not requested'} with ${what} from xlayerrpc.okx.com while rpc.xlayer.tech was silent`);
+  return await text('status');
+});
+await acceptingAnswer('node-accepting-unreadable', (j) => ({ jsonrpc: '2.0', id: j.id, result: '0x1234' }), 'an accepting answer that is not whole words');
+await acceptingAnswer('node-accepting-revert', (j) => ({ jsonrpc: '2.0', id: j.id, error: { code: 3, message: 'execution reverted' } }), 'a revert to accepting(site)');
 
 await probe('desk-receipt-forged', async () => {
   // the desk receipt read at the receipt block names another payer; the page must not show a match
