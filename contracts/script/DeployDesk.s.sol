@@ -11,7 +11,13 @@ contract DeployDesk is Script {
     /// TapeSend / DeWEB hub proxy on X Layer (chain 196).
     address public constant HUB = 0xe61A9C7213a6Aa616C246a2B569e555B417b25ee;
     /// The hub implementation this build and K1 were checked against (ERC-1967 slot of the proxy).
-    address public constant HUB_IMPLEMENTATION = 0xdCC57797089eBD9f26e686379A4323f353a3F9C6;
+    address public constant HUB_IMPLEMENTATION = 0xf6b86f44bD039bACc8D3670971D556202d579261;
+    /// That implementation's processor code rule, read from its getters on 2026-11-25: runtime code of 295 bytes
+    /// whose first 242 bytes (everything before the compiler metadata) hash to CIRCUIT_CODE_PREFIX. The desk's
+    /// constructor checks these values against the hub again and keeps them as immutables.
+    uint256 public constant CIRCUIT_CODE_LENGTH = 295;
+    uint256 public constant CIRCUIT_CODE_PREFIX_LENGTH = 242;
+    bytes32 public constant CIRCUIT_CODE_PREFIX = 0xf5c0b3bfe077f68ecc401f4a93a1ad3dcb509597dd58981e2a0c662f0f29dc6c;
     bytes32 public constant IMPL_SLOT = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
 
     function deploy(
@@ -22,16 +28,34 @@ contract DeployDesk is Script {
         uint256 minPostage,
         uint256 rateInterval
     ) public returns (FrontDesk) {
-        return new FrontDesk(HUB, owner, circuits, tokenId, deskShareBps, minPostage, rateInterval);
+        return new FrontDesk(
+            HUB,
+            owner,
+            circuits,
+            tokenId,
+            deskShareBps,
+            minPostage,
+            rateInterval,
+            CIRCUIT_CODE_LENGTH,
+            CIRCUIT_CODE_PREFIX_LENGTH,
+            CIRCUIT_CODE_PREFIX
+        );
     }
 
-    /// @notice What must hold before any gas is spent: the hub runs the checked implementation, and the desk circuit
-    ///         exists and has an opened container. Returns the circuit's current holder (who must hand it over).
+    /// @notice What must hold before any gas is spent: the hub runs the checked implementation with the pinned
+    ///         processor code rule, and the desk circuit exists and has an opened container. Returns the circuit's
+    ///         current holder (who must hand it over).
     function check(address owner, address circuits, uint256 tokenId) public view returns (address holder) {
         require(owner != address(0), "desk owner is zero");
         require(
             address(uint160(uint256(vm.load(HUB, IMPL_SLOT)))) == HUB_IMPLEMENTATION,
             "hub implementation is not the one this build was checked against"
+        );
+        require(
+            ITapeSendHub(HUB).circuitCodeLength() == CIRCUIT_CODE_LENGTH
+                && ITapeSendHub(HUB).circuitCodePrefixLength() == CIRCUIT_CODE_PREFIX_LENGTH
+                && ITapeSendHub(HUB).circuitCodePrefix() == CIRCUIT_CODE_PREFIX,
+            "hub processor code rule is not the one this build was checked against"
         );
         ITapeSendHub.KeyView memory v = ITapeSendHub(HUB).keyFor(circuits, tokenId);
         require(v.current != address(0), "desk circuit token does not exist");

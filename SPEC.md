@@ -27,10 +27,18 @@ The desk never reads, stores or checks the content. It cannot open a note: it ha
 |---|---|---|
 | `hub` | TapeSend / DeWEB hub proxy | a contract |
 | `owner` | the desk operator: withdraws the desk share, can retire the desk | not zero. Not transferable (see below) |
-| `deskCircuits`, `deskTokenId` | the circuit the desk holds | a genuine processor (code hash equals `hub.circuitCodehash()` and `factory.isCPU`) |
+| `deskCircuits`, `deskTokenId` | the circuit the desk holds | a genuine processor (see below) |
+| `circuitCodeLength`, `circuitCodePrefixLength`, `circuitCodePrefix` | the hub's processor code rule: exact runtime code length, and keccak256 of the code's first `circuitCodePrefixLength` bytes | each equal to the hub's getter of the same name at deploy; `0 < circuitCodePrefixLength <= circuitCodeLength` |
 | `deskShareBps` | the desk's share of each postage, in basis points | 0 to 5,000 (`MAX_DESK_SHARE_BPS`) |
 | `minPostage` | lowest floor a site may set, in wei | 1 wei to 1 OKB (`MAX_POSTAGE`) |
 | `rateInterval` | seconds a sender must wait between two notes | 0 (off) to 86,400 |
+
+A **genuine processor** is a contract whose runtime code is exactly `circuitCodeLength` bytes long, whose first
+`circuitCodePrefixLength` bytes hash (keccak256) to `circuitCodePrefix`, and which the hub's `factory()` reports as
+`isCPU`. The bytes after the prefix are compiler metadata and may differ, so processors built from the same source by
+another compile are accepted, as the hub itself accepts them (hub implementation of 2026-11-18). The rule is fixed at
+deploy; the factory is read from the hub on every check. The deploy script pins the values it was checked against:
+code length 295, prefix length 242, prefix hash `0xf5c0b3bfe077f68ecc401f4a93a1ad3dcb509597dd58981e2a0c662f0f29dc6c`.
 
 The deployer only pays gas: `owner` is a constructor argument, so the account that deploys need not be the account
 that operates the desk.
@@ -108,6 +116,8 @@ deployed and given the same circuit for the cost of gas.
 | `deskShareBps > 5_000` | `ShareTooHigh(bps, max)` |
 | `minPostage == 0` or `> MAX_POSTAGE` | `BadMinPostage(minPostage)` |
 | `rateInterval > 86_400` | `IntervalTooLong(interval, max)` |
+| The code rule given at deploy is empty (`circuitCodePrefixLength == 0`) or longer than the code | `BadCodeRule()` |
+| The code rule given at deploy differs from the hub's getters | `CodeRuleMismatch()` |
 | The circuit contract is not a genuine processor | `NotCPU()` |
 | The site's container is not opened | `NotOpened()` |
 | Caller is not the site circuit's current holder (by the NFT or by the hub) | `NotSiteHolder()` |
@@ -161,13 +171,15 @@ single address from flooding one inbox within a block.
 
 - The hub is upgradeable by one plain account. All state is written before the hub call, every state-changing
   function holds one lock, and the receipt write after the call happens under the lock. The desk still relies on the
-  hub for three answers: a site's endpoint (`accountOf`, `endpointOf`), whether a processor is genuine
-  (`circuitCodehash`, `factory`), and a site's key and opened state (`keyFor`). A hub upgraded to lie can therefore:
+  hub for three answers: a site's endpoint (`accountOf`, `endpointOf`), whether a processor is genuine (the code
+  rule read from the hub once at deploy, and `factory` on every check), and a site's key and opened state (`keyFor`). A hub upgraded to lie can therefore:
   refuse or censor notes; give visitors a wrong key to seal to; and bind a site that was never switched on to a wrong
   circuit, so that visitors who pay that site pay the wrong holder. It cannot move money that is already credited:
   a site is bound to its `(circuits, tokenId)` once (`SiteBound`), and withdrawals read the holder from the circuit
   NFT itself, whose beacon has no owner. Every K1 run and every deploy checks that the hub runs the implementation the
-  build was checked against.
+  build was checked against (`0xf6b86f44bd039bacc8d3670971d556202d579261`, live since block 76,218,561) and that its
+  code rule getters return the pinned values. If a later hub changes its rule, the desk keeps its own: a processor
+  the desk's rule refuses cannot be switched on, and one the hub refuses is left to the hub's own checks in `keyFor` and `send`.
 - Payments out are pull only, with the balance set to zero before the transfer.
 - `safeTransferFrom` into the desk is accepted only for the exact desk NFT, and only before retire. The desk circuit
   sent with a plain `transferFrom` also makes the desk ready (the desk checks `ownerOf`, not how the NFT arrived).

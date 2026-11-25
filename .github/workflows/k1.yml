@@ -21,7 +21,7 @@ on:
       fork_block:
         description: 'Fork block number, or "latest" to run against current mainnet state'
         required: false
-        default: '76145333'
+        default: '76800000'
 
 permissions:
   contents: read
@@ -37,7 +37,7 @@ jobs:
     timeout-minutes: 15
     env:
       RPC: https://rpc.xlayer.tech
-      FORK_BLOCK: ${{ github.event_name == 'schedule' && 'latest' || inputs.fork_block || '76145333' }}
+      FORK_BLOCK: ${{ github.event_name == 'schedule' && 'latest' || inputs.fork_block || '76800000' }}
     steps:
       - name: Check out (plain git)
         env:

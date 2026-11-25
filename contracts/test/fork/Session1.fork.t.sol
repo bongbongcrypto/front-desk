@@ -128,11 +128,11 @@ contract Session1ForkTest is Test {
         g = gasleft();
         desk = script.deploy(owner, address(cpu), deskId, 2_000, POSTAGE, 60);
         uint256 exec = g - gasleft();
-        // A real deploy is a creation transaction: its initcode (creation code plus 7 constructor words) is calldata,
+        // A real deploy is a creation transaction: its initcode (creation code plus 10 constructor words) is calldata,
         // which a CREATE from a contract does not pay. Upper bound: every byte at the non-zero price (16), the
         // EIP-3860 word cost (2 per word), and the creation surcharge (32,000) although the measured CREATE already
         // paid it.
-        uint256 initcode = type(FrontDesk).creationCode.length + 7 * 32;
+        uint256 initcode = type(FrontDesk).creationCode.length + 10 * 32;
         uint256 creation = 32_000 + 16 * initcode + 2 * ((initcode + 31) / 32);
         deployGasAllowed = exec + creation + TX_ALLOWANCE;
         _gas("deploy desk", exec + creation, 0);

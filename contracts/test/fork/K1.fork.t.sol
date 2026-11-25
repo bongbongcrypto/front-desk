@@ -38,6 +38,16 @@ interface IDeWebHub {
     function digestOf(bytes32 ref, bytes calldata payload) external pure returns (bytes32);
     function accountOf(address circuits, uint256 tokenId) external view returns (address);
     function endpointOf(address container) external view returns (bytes32);
+    function factory() external view returns (address);
+    function circuitCodeLength() external view returns (uint256);
+    function circuitCodePrefixLength() external view returns (uint256);
+    function circuitCodePrefix() external view returns (bytes32);
+}
+
+/// The processor factory the hub names. `cpuAt(uint256)` and `isCPU(address)` from the deployed bytecode.
+interface IProcessorRegistry {
+    function isCPU(address) external view returns (bool);
+    function cpuAt(uint256 index) external view returns (address);
 }
 
 interface IERC721Full {
@@ -95,6 +105,10 @@ contract K1ForkTest is Test {
         assertEq(claimedVisitor, vm.parseJsonAddress(cfg, ".visitor"));
         deployer = new DeployDesk();
         assertEq(deployer.HUB_IMPLEMENTATION(), vm.parseJsonAddress(cfg, ".hubImplementation"), "deploy pin = K1 pin");
+        // the processor code rule pinned in the deploy script is the hub's own, at this block
+        assertEq(hub.circuitCodeLength(), deployer.CIRCUIT_CODE_LENGTH(), "pinned code length = hub");
+        assertEq(hub.circuitCodePrefixLength(), deployer.CIRCUIT_CODE_PREFIX_LENGTH(), "pinned prefix length = hub");
+        assertEq(hub.circuitCodePrefix(), deployer.CIRCUIT_CODE_PREFIX(), "pinned prefix hash = hub");
     }
 
     // state shared by the steps below (kept in storage to stay within the stack limit)
@@ -136,6 +150,9 @@ contract K1ForkTest is Test {
         assertEq(deployer.check(makeAddr("k1-owner"), deskCpu, deskId), deskHolder, "check returns the holder");
         _deployChecksRefuse();
         desk = deployer.deploy(makeAddr("k1-owner"), deskCpu, deskId, 2_000, POSTAGE, 60);
+        assertEq(desk.circuitCodeLength(), hub.circuitCodeLength());
+        assertEq(desk.circuitCodePrefixLength(), hub.circuitCodePrefixLength());
+        assertEq(desk.circuitCodePrefix(), hub.circuitCodePrefix());
         vm.prank(deskHolder);
         IERC721Full(deskCpu).safeTransferFrom(deskHolder, address(desk), deskId);
         assertEq(IERC721Full(deskCpu).ownerOf(deskId), address(desk));
@@ -169,6 +186,10 @@ contract K1ForkTest is Test {
         vm.expectRevert(bytes("hub implementation is not the one this build was checked against"));
         deployer.check(makeAddr("k1-owner"), deskCpu, deskId);
         vm.store(address(hub), IMPL_SLOT, impl);
+        vm.mockCall(address(hub), abi.encodeCall(IDeWebHub.circuitCodePrefix, ()), abi.encode(bytes32(uint256(1))));
+        vm.expectRevert(bytes("hub processor code rule is not the one this build was checked against"));
+        deployer.check(makeAddr("k1-owner"), deskCpu, deskId);
+        vm.clearMockedCalls();
     }
 
     function _walletWithoutCircuitIsRefusedByHub() internal {
@@ -276,5 +297,50 @@ contract K1ForkTest is Test {
         vm.serializeAddress(o, "desk", address(desk));
         string memory json = vm.serializeUint(o, "submitGas", gasUsed);
         vm.writeJson(json, "k1/out/delivered.json");
+    }
+
+    /// The hub's processor rule on the real chain: processor #409 has other compiler metadata (another full code
+    /// hash) than the K1 processors and is genuine; the same code with one prefix byte changed, or one byte longer,
+    /// is not, while a changed metadata byte still is. The factory keys by address, so `isCPU` stays true throughout
+    /// and only the code rule decides.
+    function test_K1_processorRuleAcceptsMetadataVariantOnly() public {
+        string memory cfg = vm.readFile("k1/config.json");
+        address v = vm.parseJsonAddress(cfg, ".variant.circuits");
+        IProcessorRegistry reg = IProcessorRegistry(hub.factory());
+        assertEq(reg.cpuAt(vm.parseJsonUint(cfg, ".variant.index")), v, "factory lists the variant at its index");
+        assertTrue(reg.isCPU(v));
+        assertTrue(v.codehash != deskCpu.codehash, "variant has another full code hash");
+        bytes memory code = v.code;
+        uint256 plen = hub.circuitCodePrefixLength();
+        assertEq(code.length, hub.circuitCodeLength());
+        assertEq(_prefixHash(code, plen), hub.circuitCodePrefix(), "variant prefix = hub prefix");
+        assertEq(_prefixHash(deskCpu.code, plen), hub.circuitCodePrefix(), "desk processor prefix = hub prefix");
+        assertEq(_prefixHash(siteCpu.code, plen), hub.circuitCodePrefix(), "site processor prefix = hub prefix");
+
+        address op = makeAddr("k1-owner");
+        assertEq(deployer.deploy(op, v, 1, 2_000, POSTAGE, 60).deskCircuits(), v, "variant accepted");
+
+        bytes memory changed = bytes.concat(code);
+        changed[plen] = bytes1(uint8(changed[plen]) ^ 0x01); // first metadata byte
+        vm.etch(v, changed);
+        assertEq(deployer.deploy(op, v, 1, 2_000, POSTAGE, 60).deskCircuits(), v, "metadata change accepted");
+
+        changed = bytes.concat(code);
+        changed[plen - 1] = bytes1(uint8(changed[plen - 1]) ^ 0x01); // last prefix byte
+        vm.etch(v, changed);
+        vm.expectRevert(FrontDesk.NotCPU.selector);
+        deployer.deploy(op, v, 1, 2_000, POSTAGE, 60);
+
+        vm.etch(v, bytes.concat(code, hex"00"));
+        vm.expectRevert(FrontDesk.NotCPU.selector);
+        deployer.deploy(op, v, 1, 2_000, POSTAGE, 60);
+        vm.etch(v, code);
+    }
+
+    function _prefixHash(bytes memory code, uint256 n) internal pure returns (bytes32 h) {
+        require(n <= code.length, "prefix longer than code");
+        assembly ("memory-safe") {
+            h := keccak256(add(code, 0x20), n)
+        }
     }
 }

@@ -1,13 +1,13 @@
 {
   "note": "K1 on a fork of X Layer mainnet. Two real opened circuits whose holders are plain accounts, found by read-only calls at the fork block. Nothing here is sent to the chain.",
   "chainId": 196,
-  "forkBlock": 76145333,
+  "forkBlock": 76800000,
   "hub": "0xe61a9c7213a6aa616c246a2b569e555b417b25ee",
-  "hubImplementation": "0xdcc57797089ebd9f26e686379a4323f353a3f9c6",
+  "hubImplementation": "0xf6b86f44bd039bacc8d3670971d556202d579261",
   "desk": {
     "circuits": "0x68f65046fdeab90d8db376c27b5e6ae159d240cc",
-    "tokenId": 10,
-    "container": "0xc0b4900262d0bc13f2c67c0fc4cf92c04e0ab814"
+    "tokenId": 11,
+    "container": "0xd09abd74ca548c7a0de26e20125f35605ff35517"
   },
   "site": {
     "circuits": "0x10af08dc3a03076d6e58054392c357ba22873c24",
@@ -18,6 +18,11 @@
     "note": "Rehearsal of the owner's mainnet session 1 on the fork. Processor with transistors left for sale at the lowest price read on 11-18 (mintPrice 0.00001 OKB plus protocolFee 0.00066 OKB per mint call); the test reads every price again at the fork block.",
     "processor": "0x10af08dc3a03076d6e58054392c357ba22873c24",
     "opener": "0x536add8f30f03b69f6fbf29d425a816a0dc50106"
+  },
+  "variant": {
+    "note": "Processor #409 of the factory (cpuAt(409)): the same code prefix as the K1 processors, other compiler metadata, so another full code hash. Read 2026-11-25.",
+    "circuits": "0x39e44dba62811e87fde122ca4d6c082568a384d0",
+    "index": 409
   },
   "ref": "0x0000000000000000000000000000000000000000000000000000000000000000",
   "visitor": "0x000000000000000000000000000000000000f00d"
