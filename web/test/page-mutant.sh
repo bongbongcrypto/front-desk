@@ -245,6 +245,11 @@ page_mutant node-unreadable index "$CFG" '' node-accepting-unreadable node-accep
 page_mutant node-revert index "$CFG" '' node-accepting-revert node-accepting-revert '^ended in rejected; eth_sendTransaction was requested with a revert to accepting' web/src/app.js \
   '      if (e instanceof RevertError) differs.push(`a refusal to read the site (${decodeRevert(e.data).name})`); // guard: a node revert is a disagreement' '      if (e instanceof RevertError); // mutant: a node revert counted as confirmed'
 
+# review round 3b, C1: a node that disagreed and then did not answer a later read counted as silent. The other node
+# confirms its own forged floor, so the wallet is asked
+page_mutant node-disagree-silent index "$CFG" '' node-disagrees-then-silent node-disagrees-then-silent '^ended in rejected; eth_sendTransaction was requested \(value 0x[0-9a-f]+\) with a floor ten times the desk floor' web/src/app.js \
+  '        if (!differs.length) continue; // guard: a node that disagreed and then went silent still disagrees' '        continue; // mutant: a later silent read drops the disagreement'
+
 # item 7: a fork started at another block than the pinned one (restarts anvil, so last)
 echo "::group::mutant fork-block (anvil-start.sh)"
 mutate web/test/anvil-start.sh '--fork-block-number "$FORK_BLOCK"' '--fork-block-number "$((FORK_BLOCK - 1))"'

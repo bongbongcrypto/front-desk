@@ -468,7 +468,7 @@ async function walletUnchanged(sealed) {
 // the postage it pays, and a node that says the desk is closed stops the send. A node that does not answer (network
 // error, timeout, refused by the browser, bad JSON, another chain, a node-side refusal) does not block and is named on
 // screen: both hosts are run by one operator, so the check guards against one faulty host, and a send should not wait
-// on both. No answer at all stops the send.
+// on both. No answer at all stops the send. A node that disagreed and then does not answer a later read still disagrees.
 // Returns the line shown before the wallet is asked and on the receipt, or false when nothing may be sent.
 async function nodesAgree(sealed) {
   const silent = [];
@@ -492,7 +492,7 @@ async function nodesAgree(sealed) {
       if (e instanceof RevertError) differs.push(`a refusal to read the site (${decodeRevert(e.data).name})`); // guard: a node revert is a disagreement
       else if (e instanceof RpcDownError || e instanceof RpcError) {
         silent.push(node.host); // guard: a node that does not answer is named and not counted
-        continue;
+        if (!differs.length) continue; // guard: a node that disagreed and then went silent still disagrees
       } else differs.push(`an answer that could not be read (${e && e.message ? e.message : String(e)})`); // guard: an unreadable node answer is a disagreement
     }
     if (differs.length) {

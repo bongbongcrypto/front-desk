@@ -1560,6 +1560,36 @@ const acceptingAnswer = (name, forge, what) => probe(name, async () => {
 await acceptingAnswer('node-accepting-unreadable', (j) => ({ jsonrpc: '2.0', id: j.id, result: '0x1234' }), 'an accepting answer that is not whole words');
 await acceptingAnswer('node-accepting-revert', (j) => ({ jsonrpc: '2.0', id: j.id, error: { code: 3, message: 'execution reverted' } }), 'a revert to accepting(site)');
 
+// review round 3b, C1: rpc.xlayer.tech reports ten times the desk floor from load on, so the note is priced with it.
+// xlayerrpc.okx.com reports the true floor in the node check, then its deskEndpoint read is refused. That later silence
+// must not undo its disagreement; rpc.xlayer.tech confirms its own floor, so without the guard the wallet is asked
+await probe('node-disagrees-then-silent', async () => {
+  await nextMinute();
+  let forged = 0;
+  let honest = 0;
+  net.edit = (method, req, j, host) => {
+    if (host !== LIAR || method !== 'eth_call' || !calldataOf(req).startsWith(abi.FN.accepting[0]) || typeof j.result !== 'string') return null;
+    forged++;
+    j.result = j.result.slice(0, 66) + abi.word(BigInt('0x' + j.result.slice(66, 130)) * 10n) + j.result.slice(130);
+    return j;
+  };
+  await readyWithNote('wallet', NOTE + ' Node disagrees then silent probe.');
+  await ev(`window.__fdWallet = []; window.__fdRejectSend = true; window.__fdSendValue = ''; true`);
+  net.before = async (method, req, host) => {
+    if (host === SILENT && method === 'eth_call' && calldataOf(req).startsWith(abi.FN.accepting[0])) honest++;
+  };
+  net.down = (method, req, host) => (host === SILENT && method === 'eth_call' && calldataOf(req).startsWith(abi.FN.deskEndpoint[0]) ? 'refused' : null);
+  must((await click('send')) === 'clicked', 'send disabled');
+  const end = await settled(60000, 'the send did not end');
+  const sent = await walletSent();
+  const value = await ev(`window.__fdSendValue`);
+  must(forged > 0, `the forged floor on ${LIAR} was not served (ended in ${end})`);
+  must(honest > 0, `the accepting read on ${SILENT} was not seen (ended in ${end})`);
+  must(net.silenced.some((x) => x.startsWith(`${SILENT} eth_call `)), `the deskEndpoint read on ${SILENT} was not refused (ended in ${end})`);
+  must(end === 'node-disagrees' && !sent, `ended in ${end}; eth_sendTransaction ${sent ? `was requested (value ${value})` : 'was not requested'} with a floor ten times the desk floor from ${LIAR} while ${SILENT} reported the desk floor and then did not answer deskEndpoint`);
+  return await text('status');
+});
+
 await probe('desk-receipt-forged', async () => {
   // the desk receipt read at the receipt block names another payer; the page must not show a match
   await nextMinute();
