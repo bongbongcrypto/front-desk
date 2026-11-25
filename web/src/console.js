@@ -417,7 +417,7 @@ function verifiedOf(ids, complete) {
     deploy: Boolean(D) && deskId !== undefined && S.deskTokenId === deskId,
     handover: Boolean(D) && deskId !== undefined && okTxs('handover').some((t) => t.desk === D && t.tid === deskId),
     'switch-on': Boolean(D) && siteId !== undefined && okTxs('switch-on').some((t) => t.to === D && t.tid === siteId),
-    // consent counts only when it went to the endpoint of the desk read back on every node
+    // a consent counts when it went to the endpoint of the desk read back on every node, and never to another endpoint
     consent: siteId !== undefined && Boolean(D) && okTxs('consent').some((t) => t.tid === siteId && t.ep === S.deskEp), // guard: consent verified to the desk endpoint
     fund: okTxs('fund').length > 0,
     'withdraw-site': Boolean(D) && okTxs('withdraw-site').some((t) => t.to === D),
