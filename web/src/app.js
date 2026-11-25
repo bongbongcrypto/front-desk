@@ -317,9 +317,11 @@ async function sealNote(from) {
   const recipients = [siteKey];
   if (DEMO_PUB && toHex(DEMO_PUB) !== lower(acc.key)) recipients.push(DEMO_PUB);
   const content = encodeNote({ body: deskNoteBody({ visitor: from, reply, text }), ts: Date.now() });
-  const payload = seal({ content, recipients, to: S.site, from: S.deskEndpoint, hub: CFG.hub, ref: ZERO32, chainId: CFG.chainId });
+  // the desk endpoint the note is sealed from is kept with it, so each node is asked for it again before the send
+  const deskFrom = S.deskEndpoint;
+  const payload = seal({ content, recipients, to: S.site, from: deskFrom, hub: CFG.hub, ref: ZERO32, chainId: CFG.chainId });
   const digest = digestOf(fromHex(ZERO32), payload);
-  const sealed = { payload, digest, key: acc.key, floor: acc.floor, from, value, data: encodeSubmit(S.site, ZERO32, payload, acc.key), slots: recipients.length };
+  const sealed = { payload, digest, key: acc.key, floor: acc.floor, deskFrom, from, value, data: encodeSubmit(S.site, ZERO32, payload, acc.key), slots: recipients.length };
   S.sealed = sealed;
   $('sealed').hidden = false;
   setText('sealed-size', `${payload.length} bytes`);
@@ -413,9 +415,10 @@ async function enoughBalance(sealed) {
   return false;
 }
 
-// right before the wallet is asked to send, the hub implementation, the wallet's network and its account are read
-// again. A change, or a read that fails, stops the send: nothing is sent on a value that could not be confirmed. Then
-// each node is asked on its own (nodesAgree), whose line for the screen is returned.
+// right before the wallet is asked to send, the hub implementation is read again, then each node is asked on its own
+// (nodesAgree), then the wallet's network and its account are read again, after the node answers, so a wallet change
+// while a slow node answers still stops the send. A change, or a read that fails, stops the send: nothing is sent on a
+// value that could not be confirmed. The line for the screen from nodesAgree is returned.
 async function confirmBeforeSend(sealed) {
   let impl;
   try {
@@ -431,6 +434,14 @@ async function confirmBeforeSend(sealed) {
     setStatus('impl-differs', 'The hub implementation changed after this page loaded. Nothing was sent. You can read the inbox. Sending is paused.');
     return false;
   }
+  const checkedOn = await nodesAgree(sealed);
+  if (!checkedOn) return false;
+  if (!(await walletUnchanged(sealed))) return false; // guard: the wallet is read again after the node answers
+  return checkedOn;
+}
+
+// the wallet's network and account, read again just before the send
+async function walletUnchanged(sealed) {
   let chain;
   let accounts;
   try {
@@ -448,14 +459,16 @@ async function confirmBeforeSend(sealed) {
     setStatus('account-changed', 'The wallet account changed after the note was sealed. Nothing was sent. Send again to seal it for the new account.');
     return false;
   }
-  return await nodesAgree(sealed);
+  return true;
 }
 
-// every configured node is asked on its own for the hub implementation and the site's key and floor. Each node that
-// answers must equal what the note was sealed and priced with, so one node that lies cannot pick the key a note is
-// sealed to or the postage it pays. A node that does not answer (network error, timeout, refused by the browser, bad
-// JSON, another chain, a node-side refusal) does not block and is named on screen: both hosts are run by one operator,
-// so the check guards against one faulty host, and a send should not wait on both. No answer at all stops the send.
+// every configured node is asked on its own for the hub implementation, whether the desk accepts notes for the site,
+// the site's key and floor, and the desk endpoint. Each node that answers must equal what the note was sealed and
+// priced with, so one node that lies cannot pick the key a note is sealed to, the desk endpoint it is sealed from, or
+// the postage it pays, and a node that says the desk is closed stops the send. A node that does not answer (network
+// error, timeout, refused by the browser, bad JSON, another chain, a node-side refusal) does not block and is named on
+// screen: both hosts are run by one operator, so the check guards against one faulty host, and a send should not wait
+// on both. No answer at all stops the send.
 // Returns the line shown before the wallet is asked and on the receipt, or false when nothing may be sent.
 async function nodesAgree(sealed) {
   const silent = [];
@@ -467,8 +480,12 @@ async function nodesAgree(sealed) {
       if (lower(impl) !== lower(CFG.hubImplementation)) differs.push(`hub implementation ${impl}`); // guard: node implementation
       if (!differs.length) {
         const acc = decode.accepting(await node.rpc.call('eth_call', [{ to: CFG.desk, data: calldata('accepting', S.site) }, 'latest']));
+        if (!acc.ok) differs.push('the desk closed for this site'); // guard: node accepting
         if (lower(acc.key) !== lower(sealed.key)) differs.push(`site key ${acc.key}`); // guard: node key
         if (acc.floor !== sealed.floor || acc.floor !== S.floor) differs.push(`floor ${okb(acc.floor)}`); // guard: node floor
+        // the note is sealed from the desk endpoint read at load; a node that reports another one disagrees
+        const dEp = decode.bytes32(await node.rpc.call('eth_call', [{ to: CFG.desk, data: calldata('deskEndpoint') }, 'latest']));
+        if (lower(dEp) !== lower(sealed.deskFrom)) differs.push(`desk endpoint ${dEp}`); // guard: node desk endpoint
       }
     } catch (e) {
       // a revert is an answer: the desk read of this site failed on this node while it worked at load

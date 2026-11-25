@@ -207,6 +207,24 @@ page_mutant checker-busy checker "$CFG" checker checker-busy-after-send checker-
 page_mutant checker-readback checker "$CFG" checker checker-readback-forged checker-readback-forged '^ended in switched-on while the desk read back the site for another token' web/src/checker.js \
   '    if (!same || !site.on || site.floor !== ready.floor || lower(site.holder) !== ready.account) { // guard: read-back is this site' '    if (!site || !site.on || site.floor !== ready.floor || lower(site.holder) !== ready.account) { // mutant'
 
+# review round 3, third review: what one node or a wallet change could still let through before a send or a switch-on
+page_mutant node-accepting index "$CFG" '' node-closed-forged node-closed-forged '^ended in rejected; eth_sendTransaction was requested' web/src/app.js \
+  "        if (!acc.ok) differs.push('the desk closed for this site'); // guard: node accepting" '        // mutant: the node accepting flag is not read'
+page_mutant node-desk-endpoint index "$CFG" '' node-desk-endpoint-forged node-desk-endpoint-forged '^ended in rejected; eth_sendTransaction was requested' web/src/app.js \
+  '        if (lower(dEp) !== lower(sealed.deskFrom)) differs.push(`desk endpoint ${dEp}`); // guard: node desk endpoint' '        // mutant: the node desk endpoint is not compared'
+# the wallet read put back before the node check, as it was
+page_mutant wallet-after-nodes index "$CFG" '' account-changed-during-node-check account-changed-during-node-check '^ended in rejected; eth_sendTransaction was requested after the wallet moved' web/src/app.js \
+  '  const checkedOn = await nodesAgree(sealed);
+  if (!checkedOn) return false;
+  if (!(await walletUnchanged(sealed))) return false; // guard: the wallet is read again after the node answers' \
+  '  if (!(await walletUnchanged(sealed))) return false; // mutant: the wallet is read before the nodes answer
+  const checkedOn = await nodesAgree(sealed);
+  if (!checkedOn) return false;'
+page_mutant checker-impl-nodes checker "$CFG" checker checker-node-impl-forged checker-node-impl-forged '^ended in switch-ok with switch-on enabled while' web/src/checker.js \
+  "    if (!(await implOnNodes())) return; // guard: each node's implementation before the check" '    // mutant: the implementation is not asked of each node before the check'
+page_mutant checker-impl-nodes-send checker "$CFG" checker checker-node-impl-forged-before-send checker-node-impl-forged-before-send '^ended in rejected; eth_sendTransaction was requested while' web/src/checker.js \
+  "    if (!(await implOnNodes())) return; // guard: each node's implementation before the send" '    // mutant: the implementation is not asked of each node before the send'
+
 # item 7: a fork started at another block than the pinned one (restarts anvil, so last)
 echo "::group::mutant fork-block (anvil-start.sh)"
 mutate web/test/anvil-start.sh '--fork-block-number "$FORK_BLOCK"' '--fork-block-number "$((FORK_BLOCK - 1))"'

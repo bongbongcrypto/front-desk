@@ -874,6 +874,35 @@ if (process.env.CHECK === 'checker' || process.env.CHECK === 'checker-mainnet') 
     must(end === 'account-changed' && !sent, `ended in ${end}; eth_sendTransaction ${sent ? 'was requested' : 'was not requested'} after the wallet moved to another account`);
     return await text('status');
   });
+  // review round 3, third review: the hub implementation is asked of each node on its own before the check and before
+  // the send. xlayerrpc.okx.com reports another one; the checker's own reads go to rpc.xlayer.tech
+  const CHECKER_OTHER_IMPL = '0x' + 'beef'.repeat(10);
+  const implOn = (host) => (method, req, j, h) => {
+    if (h !== host || method !== 'eth_getStorageAt' || typeof j.result !== 'string') return null;
+    j.result = '0x' + '0'.repeat(24) + CHECKER_OTHER_IMPL.slice(2);
+    return j;
+  };
+  await probe('checker-node-impl-forged', async () => {
+    await holderChecked();
+    net.edit = implOn('xlayerrpc.okx.com');
+    await mark();
+    must((await click('switch-check')) === 'clicked', 'switch-check disabled');
+    const end = await settled(20000, 'the switch-on check did not end');
+    const sendOn = !(await ev(`document.getElementById('switch-send').disabled`));
+    must(end === 'impl-differs' && !sendOn, `ended in ${end} with switch-on ${sendOn ? 'enabled' : 'disabled'} while xlayerrpc.okx.com reports hub implementation ${CHECKER_OTHER_IMPL}`);
+    return await text('status');
+  });
+  await probe('checker-node-impl-forged-before-send', async () => {
+    await switchReady();
+    net.edit = implOn('xlayerrpc.okx.com');
+    await ev(`window.__fdWallet = []; window.__fdRejectSend = true; true`);
+    await mark();
+    must((await click('switch-send')) === 'clicked', 'switch-on disabled after a passing check');
+    const end = await settled(30000, 'the switch-on did not end');
+    const sent = await walletSent();
+    must(end === 'impl-differs' && !sent, `ended in ${end}; eth_sendTransaction ${sent ? 'was requested' : 'was not requested'} while xlayerrpc.okx.com reports hub implementation ${CHECKER_OTHER_IMPL}`);
+    return await text('status');
+  });
   finish();
 }
 
@@ -1385,6 +1414,39 @@ await oneNodeProbe('node-impl-forged', (method, req, j) => {
   j.result = '0x' + '0'.repeat(24) + OTHER_IMPL.slice(2);
   return j;
 }, `hub implementation ${OTHER_IMPL}`, SILENT);
+// review round 3, third review. rpc.xlayer.tech reports another desk endpoint from load on, so the note is sealed from
+// it; xlayerrpc.okx.com tells the truth at the node check
+const FORGED_DESK_EP = '0x' + '00'.repeat(11) + 'c4' + 'ab'.repeat(20);
+await oneNodeProbe('node-desk-endpoint-forged', (method, req, j) => {
+  if (method !== 'eth_call' || !calldataOf(req).startsWith(abi.FN.deskEndpoint[0]) || typeof j.result !== 'string') return null;
+  j.result = FORGED_DESK_EP;
+  return j;
+}, `desk endpoint ${FORGED_DESK_EP}`);
+// xlayerrpc.okx.com says the desk is closed for the site, with the same key and floor
+await oneNodeProbe('node-closed-forged', (method, req, j) => {
+  if (method !== 'eth_call' || !calldataOf(req).startsWith(abi.FN.accepting[0]) || typeof j.result !== 'string') return null;
+  j.result = '0x' + abi.word(0n) + j.result.slice(66);
+  return j;
+}, 'the desk closed for this site', SILENT);
+// the wallet moves to another account while xlayerrpc.okx.com answers the node check: the wallet is read after it
+await probe('account-changed-during-node-check', async () => {
+  await nextMinute();
+  await readyWithNote('wallet', NOTE + ' Node check account probe.');
+  await ev(`window.__fdWallet = []; true`);
+  let moved = false;
+  net.before = async (method, req, host) => {
+    if (!moved && host === SILENT && method === 'eth_call' && calldataOf(req).startsWith(abi.FN.accepting[0])) {
+      moved = true;
+      await ev(`window.__fdAccount = ${JSON.stringify(lower(FORK.deployer))}; window.__fdRejectSend = true; true`);
+    }
+  };
+  must((await click('send')) === 'clicked', 'send disabled');
+  const end = await settled(60000, 'the send did not end');
+  const sent = await walletSent();
+  must(moved, `the node check on ${SILENT} was not seen (ended in ${end})`);
+  must(end === 'account-changed' && !sent, `ended in ${end}; eth_sendTransaction ${sent ? 'was requested' : 'was not requested'} after the wallet moved to another account during the node check`);
+  return await text('status');
+});
 
 // a node that does not answer is named and does not block: the note goes out and the receipt says 1 of 2
 await probe('node-one-silent', async () => {

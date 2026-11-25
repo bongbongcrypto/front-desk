@@ -294,6 +294,27 @@ async function implPinned() {
   return true;
 }
 
+// each configured node is asked on its own for the hub implementation, so one node cannot report the pinned one for
+// the others. Every node that answers must report the pinned implementation; a node that does not answer is passed over
+// here (the switch-on check names it, and implPinned needs one answer)
+async function implOnNodes() {
+  for (const node of NODES) {
+    let impl;
+    try {
+      impl = decode.address(await node.rpc.call('eth_getStorageAt', [CFG.hub, IMPL_SLOT, 'latest']));
+    } catch (e) {
+      if (e instanceof RpcDownError || e instanceof RpcError) continue;
+      setStatus('node-disagrees', `${node.host} gave a hub implementation answer that could not be read (${e && e.message ? e.message : String(e)}). Switching on stays closed.`);
+      return false;
+    }
+    if (lower(impl) !== lower(CFG.hubImplementation)) {
+      setStatus('impl-differs', `${node.host} reports hub implementation ${impl}, not the one this checker was built against. Reading continues. Switching on is paused.`);
+      return false;
+    }
+  }
+  return true;
+}
+
 async function onSwitchCheck() {
   if (S.busy || !S.target) return;
   const target = S.target;
@@ -310,6 +331,7 @@ async function onSwitchCheck() {
       return;
     }
     if (!(await implPinned())) return;
+    if (!(await implOnNodes())) return; // guard: each node's implementation before the check
     if (!(await connect())) return;
     const data = calldata('switchOn', target.circuits, target.token, floor);
     // the desk check runs on each configured node on its own. Every node that answers must give the same result. A
@@ -383,6 +405,7 @@ async function onSwitchSend() {
       return;
     }
     if (!(await implPinned())) return;
+    if (!(await implOnNodes())) return; // guard: each node's implementation before the send
     let chain;
     let accounts;
     try {
