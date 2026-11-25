@@ -63,3 +63,29 @@ export function explainRevert(r) {
       return { state: 'failed', text: r.raw ? `The call failed with an unknown reason (${String(r.raw).slice(0, 10)}).` : 'The call failed and the node gave no reason.' };
   }
 }
+
+// Refusals of the desk's switchOn, for the site checker. `ctx` carries the connected account and the holder read.
+export function explainSwitchOn(r, ctx = {}) {
+  const a = r.args || [];
+  switch (r.name) {
+    case 'NotSiteHolder':
+      return { state: 'not-holder', text: `The connected account ${ctx.account || 'unknown'} is not this site's holder${ctx.holder ? ` (${ctx.holder})` : ''}. Connect the holder's wallet.` };
+    case 'NotOpened':
+      return { state: 'not-opened', text: "The site's container is not opened, so the desk cannot be switched on for it." };
+    case 'NoUsableKey':
+      return { state: 'no-key', text: 'The site has no usable TapeSend key. Publish one in the TapeSend app, then check again.' };
+    case 'PostageBelowMinimum':
+      return { state: 'floor-low', text: `A floor of ${formatOkb(a[0])} OKB is below the desk minimum of ${formatOkb(a[1])} OKB.` };
+    case 'PostageTooHigh':
+      return { state: 'floor-high', text: `A floor of ${formatOkb(a[0])} OKB is above the desk cap of ${formatOkb(a[1])} OKB.` };
+    case 'NotCPU':
+      return { state: 'not-cpu', text: 'The desk does not accept this processor: it failed the code check.' };
+    case 'SiteBound':
+      return { state: 'site-bound', text: 'This site is already bound to another token on the desk.' };
+    case 'DeskRetired':
+      return { state: 'desk-retired', text: 'This desk is retired. It takes no new sites.' };
+    default:
+      return { state: 'switch-failed', text: explainRevert(r).text };
+  }
+}
+

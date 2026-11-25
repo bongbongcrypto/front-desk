@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Front Desk: check a site</title>
+<meta name="description" content="Paste a TapeOut site name and see what it still needs before visitors can leave it sealed notes through Front Desk.">
+<style>
+:root {
+  /* tokens: the same set as the note page */
+  --canvas: #e4ddd5;
+  --sheet: #ffffff;
+  --ink: #151515;
+  --ink-2: #4f4f4f;
+  --stamp: #dd3508;
+  --red-text: #b02a06;
+  --tag: #d7cabb;
+  --rule: #4f4f4f;
+  --ok: #1d5c2e;
+  --font-ui: "Instrument Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "Fragment Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+  --radius: 8px;
+  --gap: 24px;
+}
+* { box-sizing: border-box; }
+html { background: var(--canvas); color: var(--ink); font: 16px/1.5 var(--font-ui); }
+body { margin: 0; padding: 32px 24px 64px; }
+.wrap { max-width: 1120px; margin: 0 auto; }
+h1 { font-size: clamp(28px, 4vw, 44px); line-height: 1.1; margin: 8px 0 12px; letter-spacing: -0.01em; max-width: 18ch; }
+h2 { font-size: 18px; margin: 0 0 12px; }
+p { margin: 0 0 12px; }
+.mark { font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; font-size: 13px; margin: 0; }
+.lede { color: var(--ink-2); max-width: 60ch; }
+.test { display: inline-block; background: var(--tag); padding: 4px 10px; border-radius: var(--radius); font-size: 14px; margin-top: 8px; }
+.sheet { background: var(--sheet); border-radius: var(--radius); padding: 24px; margin-top: var(--gap); }
+label { display: block; font-weight: 600; font-size: 14px; margin: 0 0 6px; }
+label .hint { font-weight: 400; color: var(--ink-2); }
+input { width: 100%; font: inherit; color: var(--ink); background: var(--sheet); border: 1px solid var(--rule); border-radius: var(--radius); padding: 10px 12px; }
+input:focus, button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.ask { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: end; }
+button { font: inherit; font-weight: 600; cursor: pointer; border-radius: var(--radius); padding: 10px 16px; border: 1px solid var(--ink); background: var(--sheet); color: var(--ink); }
+button.pill { background: var(--ink); color: var(--sheet); border-radius: 999px; padding: 10px 28px; }
+button:disabled { cursor: not-allowed; opacity: 0.45; }
+.status { overflow-wrap: anywhere; margin: 16px 0 0; padding: 12px 16px; background: var(--sheet); border-radius: var(--radius); border: 1px solid var(--rule); }
+.rows { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 20px; font-size: 14px; margin: 0; }
+.rows dt { color: var(--ink-2); }
+.rows dd { margin: 0; font-family: var(--font-mono); overflow-wrap: anywhere; }
+.rows dd[data-v="yes"]::before { content: "yes  "; color: var(--ok); font-weight: 700; white-space: pre; }
+.rows dd[data-v="no"]::before { content: "no  "; color: var(--red-text); font-weight: 700; white-space: pre; }
+.rows dd[data-v="unknown"]::before { content: "?  "; color: var(--ink-2); font-weight: 700; white-space: pre; }
+.missing { margin: 0; padding-left: 18px; }
+.missing li + li { margin-top: 8px; }
+.actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 16px; align-items: center; }
+.wallet { font-size: 14px; color: var(--ink-2); margin-top: 12px; overflow-wrap: anywhere; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: 12px; background: var(--canvas); border-radius: var(--radius); padding: 12px; margin: 8px 0 0; }
+.warn { border: 1px solid var(--red-text); color: var(--red-text); background: var(--sheet); padding: 12px 16px; border-radius: var(--radius); margin: 12px 0; }
+footer { margin-top: 48px; padding-top: 16px; border-top: 1px solid var(--rule); font-size: 13px; color: var(--ink-2); }
+footer p { overflow-wrap: anywhere; }
+[hidden] { display: none !important; }
+@media (max-width: 860px) {
+  body { padding: 20px 16px 48px; }
+  .sheet { padding: 18px; }
+  .ask { grid-template-columns: minmax(0, 1fr); }
+  .rows { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .rows dd { margin-bottom: 8px; }
+}
+</style>
+<!--FD_CONFIG-->
+</head>
+<body data-ready="0" data-state="loading" data-wallet="unknown">
+<div class="wrap">
+<header>
+  <p class="mark">Front Desk</p>
+  <h1>Check a site before it takes notes.</h1>
+  <p class="lede">Paste a TapeOut site name. This page reads X Layer and shows what the site still needs before visitors can leave it sealed notes. Reading needs no wallet.</p>
+  <p id="test-label" class="test" hidden></p>
+</header>
+
+<form id="ask" class="sheet ask" autocomplete="off">
+  <div>
+    <label for="name">Site name <span class="hint">(token.area.processor, for example 4.2.12)</span></label>
+    <input id="name" name="name" inputmode="decimal" spellcheck="false" placeholder="4.2.12">
+  </div>
+  <button id="check" class="pill" type="submit">Check site</button>
+</form>
+
+<p id="status" class="status" role="status" aria-live="polite" data-state="loading">Reading X Layer.</p>
+
+<section id="result" class="sheet" hidden>
+  <h2>What X Layer says</h2>
+  <dl class="rows">
+    <dt>Site name</dt><dd id="r-name"></dd>
+    <dt>Processor</dt><dd id="r-circuits"></dd>
+    <dt>Holder</dt><dd id="r-holder"></dd>
+    <dt>Container</dt><dd id="r-container"></dd>
+    <dt>TapeSend key</dt><dd id="r-key"></dd>
+    <dt>Live on the gateway</dt><dd id="r-live"></dd>
+    <dt>Front Desk</dt><dd id="r-desk"></dd>
+  </dl>
+  <h2 style="margin-top: 20px">What is missing</h2>
+  <ul id="missing" class="missing"></ul>
+</section>
+
+<section id="holder" class="sheet" hidden>
+  <h2>For the holder: switch the desk on</h2>
+  <p>The desk takes notes for a site after its holder switches it on and sets a postage floor. This page checks the call with the desk before your wallet opens.</p>
+  <label for="floor">Postage floor <span class="hint">(OKB, at least the desk minimum <span id="min-postage">reading</span>)</span></label>
+  <input id="floor" inputmode="decimal" spellcheck="false">
+  <div class="actions">
+    <button id="switch-check" type="button">Check switch-on</button>
+    <button id="switch-send" type="button" disabled>Switch on</button>
+  </div>
+  <p id="wallet-line" class="wallet">Switching on needs the holder's wallet on X Layer.</p>
+  <p id="switch-tx" class="wallet" hidden></p>
+</section>
+
+<section id="form-block" class="sheet" hidden>
+  <h2>Your form</h2>
+  <p>Paste this block over the block with id fd-config in a copy of the Front Desk note page. That copy then takes notes for this site. It carries no demo key: notes open in your TapeSend inbox.</p>
+  <pre id="config-block"></pre>
+</section>
+
+<footer>
+  <p id="foot-addresses"></p>
+  <p>The checker reads the TapeOut factory, the TapeSend hub, DomainBinding and the desk. It publishes no key and binds no name. Source and build hashes are in the project repository.</p>
+</footer>
+</div>
+<p id="boot-error" class="warn" hidden></p>
+<!--FD_CODE-->
+<script type="module">
+// Loader: the page code ships as one gzip block (built in CI, sha256 in the build log). Each module becomes a blob URL,
+// dependencies before dependents, and the entry module starts the page.
+const fail = (msg) => { const e = document.getElementById('boot-error'); e.textContent = msg; e.hidden = false; document.body.dataset.state = 'boot-error'; };
+try {
+  if (typeof DecompressionStream === 'undefined') throw new Error('This browser cannot unpack the page code. Use a current browser.');
+  const b64 = document.getElementById('fd-code').textContent.trim();
+  const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  const text = await new Response(new Blob([bin]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+  const pack = JSON.parse(text);
+  const urls = {};
+  for (const id of pack.order) {
+    const src = pack.code[id].replace(/(["'])fd:(\d+)\1/g, (m, q, n) => {
+      if (!urls[n]) throw new Error('module order is broken');
+      return q + urls[n] + q;
+    });
+    urls[id] = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+  }
+  await import(urls[pack.entry]);
+} catch (e) {
+  fail('The page code did not start: ' + (e && e.message ? e.message : String(e)));
+}
+</script>
+</body>
+</html>

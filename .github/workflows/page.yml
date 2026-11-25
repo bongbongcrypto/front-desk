@@ -56,13 +56,14 @@ jobs:
         env:
           REQUIRE_FOUNDRY: '1'
         run: node --test web/test/crosscheck.test.mjs
-      - name: Build the page (mainnet config) twice and compare
+      - name: Build the page (mainnet config) twice and compare, and the checker
         run: |
           set -euo pipefail
           node web/build.mjs --config web/site.config.json --out web/dist/index.html | tee -a "$GITHUB_STEP_SUMMARY"
           node web/build.mjs --config web/site.config.json --out "$RUNNER_TEMP/again/index.html" > /dev/null
           cmp web/dist/index.html "$RUNNER_TEMP/again/index.html"
           echo "build is reproducible: $(cat web/dist/index.html.sha256)" | tee -a "$GITHUB_STEP_SUMMARY"
+          node web/build.mjs --page checker --config web/site.config.json --out web/dist/checker.html | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Shipped code against the TAP-10 vectors and the reference module
         run: DIST=web/dist/index.html node --test web/test/bundle.test.mjs
       - name: Start the fork
@@ -74,6 +75,7 @@ jobs:
           set -euo pipefail
           node web/build.mjs --config web/test/out/page.config.json --out web/dist/test/index.html | tee -a "$GITHUB_STEP_SUMMARY"
           DIST=web/dist/test/index.html node --test web/test/bundle.test.mjs
+          node web/build.mjs --page checker --config web/test/out/page.config.json --out web/dist/test/checker.html | tee -a "$GITHUB_STEP_SUMMARY"
           node -e '
             const fs = require("fs");
             const cut = (f) => fs.readFileSync(f, "utf8").replace(/<script type="application\/json" id="fd-config">[^<]*<\/script>/, "");
@@ -84,6 +86,8 @@ jobs:
         run: CHECK=not-configured OUT=web/test/out/mainnet PAGE=web/dist/index.html node web/test/journey.mjs
       - name: Journey in headless Chrome (no wallet, rejected, send, receipt, demo inbox, refusals, wrong network, implementation warning, unknown receipt, RPC fallback)
         run: OUT=web/test/out/journey PAGE=web/dist/test/index.html node web/test/journey.mjs
+      - name: Site checker in headless Chrome (name lookup, bad names, non-holder refused, holder switch-on)
+        run: CHECK=checker OUT=web/test/out/checker PAGE=web/dist/test/checker.html node web/test/journey.mjs
       - name: Removal test (hub.send taken out, the journey must fail on the inbox step)
         run: bash web/test/page-removal.sh
       - name: Collect logs

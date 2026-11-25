@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import * as abi from '../src/abi.js';
-import { explainRevert } from '../src/explain.js';
+import { explainRevert, explainSwitchOn } from '../src/explain.js';
 import { createRpc, RevertError, RpcDownError, RpcError, revertDataOf } from '../src/rpc.js';
 import { seal, digestOf, fromHex, toHex, publicKeyOf, encodeNote } from '../seal.js';
 
@@ -203,4 +203,30 @@ test('rpc: a revert is an answer, never retried on another node', async () => {
   await assert.rejects(createRpc([A, B], { fetchImpl: y.f }).call('eth_x', []), RpcError);
   assert.equal(revertDataOf({ code: -32603, data: { data: { data: '0xf015865e' + w(5n) } } }), '0xf015865e' + w(5n));
   assert.equal(revertDataOf({ code: 4001, message: 'User rejected' }), null);
+});
+
+test('site names: token.area.processor on X Layer (area 2), with or without .tape', () => {
+  assert.deepEqual(abi.parseSiteName(' 4.2.12 '), { ok: true, token: 4n, cpu: 12n, name: '4.2.12' });
+  assert.deepEqual(abi.parseSiteName('1.2.344.TAPE'), { ok: true, token: 1n, cpu: 344n, name: '1.2.344' });
+  assert.equal(abi.parseSiteName('04.2.012').name, '4.2.12');
+  assert.equal(abi.parseSiteName('4.9.12').ok, false);
+  assert.match(abi.parseSiteName('4.9.12').error, /Area 9 is not X Layer/);
+  for (const bad of ['', '4.2', '4.2.12.eth', 'a.2.12', '4..12', '-1.2.12', '4.2.12/']) assert.equal(abi.parseSiteName(bad).ok, false, bad);
+});
+
+test('switchOn calldata and refusals for the checker', () => {
+  const c = '0x10af08dc3a03076d6e58054392c357ba22873c24';
+  assert.equal(abi.calldata('switchOn', c, 4n, 500000000000000n), '0xfa9cfa3b' + w(c) + w(4n) + w(500000000000000n));
+  const err = (name, ...args) => {
+    const sel = Object.entries(abi.ERRORS).find(([, [n]]) => n === name)[0];
+    return abi.decodeRevert(sel + args.map((x) => w(x)).join(''));
+  };
+  const ctx = { account: '0x' + '22'.repeat(20), holder: '0x' + '33'.repeat(20) };
+  const notHolder = explainSwitchOn(err('NotSiteHolder'), ctx);
+  assert.equal(notHolder.state, 'not-holder');
+  assert.ok(notHolder.text.includes(ctx.account) && notHolder.text.includes(ctx.holder));
+  assert.deepEqual(explainSwitchOn(err('PostageBelowMinimum', 100000000000000n, 500000000000000n)), { state: 'floor-low', text: 'A floor of 0.0001 OKB is below the desk minimum of 0.0005 OKB.' });
+  assert.equal(explainSwitchOn(err('PostageTooHigh', 2n * 10n ** 18n, 10n ** 18n)).state, 'floor-high');
+  for (const [n, st] of [['NotOpened', 'not-opened'], ['NoUsableKey', 'no-key'], ['NotCPU', 'not-cpu'], ['SiteBound', 'site-bound'], ['DeskRetired', 'desk-retired']]) assert.equal(explainSwitchOn(err(n)).state, st, n);
+  assert.equal(explainSwitchOn(abi.decodeRevert('0xdeadbeef')).state, 'switch-failed');
 });

@@ -2,6 +2,7 @@
 // lockfile; never on a key-bearing machine.
 //
 //   node web/build.mjs --config web/site.config.json --out web/dist/index.html
+//   node web/build.mjs --page checker --config web/site.config.json --out web/dist/checker.html
 //
 // What it does:
 // - reads the pinned chain constants from k1/config.json and the page settings from --config;
@@ -19,8 +20,11 @@ import { fileURLToPath } from 'node:url';
 
 const WEB = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.dirname(WEB);
-const ENTRY = path.join(WEB, 'src', 'app.js');
-const TEMPLATE = path.join(WEB, 'src', 'index.html');
+// page -> [entry module, HTML template]
+const PAGES = {
+  index: [path.join(WEB, 'src', 'app.js'), path.join(WEB, 'src', 'index.html')],
+  checker: [path.join(WEB, 'src', 'checker.js'), path.join(WEB, 'src', 'checker.html')],
+};
 
 const arg = (name, fallback) => {
   const i = process.argv.indexOf(name);
@@ -111,7 +115,7 @@ function resolve(spec, fromFile) {
   return p;
 }
 
-function collect() {
+function collect(ENTRY) {
   const ids = new Map(); // abs path -> id
   const mods = []; // { id, file, deps, code }
   const order = [];
@@ -189,20 +193,22 @@ function pageConfig(file) {
 
 // ------------------------------------------------------------------ main
 
-export function build(configFile) {
+export function build(configFile, page = 'index') {
+  if (!PAGES[page]) die(`unknown page ${page}`);
+  const [ENTRY, TEMPLATE] = PAGES[page];
   const template = fs.readFileSync(TEMPLATE, 'utf8');
   const problems = [];
-  for (const f of [TEMPLATE, ...fs.readdirSync(path.join(WEB, 'src')).filter((n) => n.endsWith('.js')).map((n) => path.join(WEB, 'src', n))]) {
+  for (const f of [...Object.values(PAGES).map((x) => x[1]), ...fs.readdirSync(path.join(WEB, 'src')).filter((n) => n.endsWith('.js')).map((n) => path.join(WEB, 'src', n))]) {
     for (const p of copyProblems(fs.readFileSync(f, 'utf8'))) problems.push(`${rel(f)} ${p}`);
   }
   if (problems.length) die('copy rules:\n' + problems.join('\n'));
   if (!template.includes('<!--FD_CONFIG-->') || !template.includes('<!--FD_CODE-->')) die('template markers missing');
 
   const cfg = pageConfig(configFile);
-  const { mods, order, entry, sealId } = collect();
+  const { mods, order, entry, sealId } = collect(ENTRY);
   const pack = {
     entry: String(entry),
-    seal: String(sealId),
+    seal: sealId === undefined ? null : String(sealId),
     order: order.map(String),
     names: Object.fromEntries(mods.map((m) => [String(m.id), nameOf(m.file)])),
     code: Object.fromEntries(mods.map((m) => [String(m.id), m.code])),
@@ -228,7 +234,7 @@ export function build(configFile) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const configFile = path.resolve(arg('--config', path.join(WEB, 'site.config.json')));
   const out = path.resolve(arg('--out', path.join(WEB, 'dist', 'index.html')));
-  const { html, manifest } = build(configFile);
+  const { html, manifest } = build(configFile, arg('--page', 'index'));
   fs.mkdirSync(path.dirname(out), { recursive: true });
   fs.writeFileSync(out, html);
   fs.writeFileSync(out + '.sha256', `${manifest.sha256}  ${path.basename(out)}\n`);

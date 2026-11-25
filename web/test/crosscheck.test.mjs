@@ -28,7 +28,7 @@ const pairs = (out, hexLen) => {
 
 const DESK = 'contracts/src/FrontDesk.sol:FrontDesk';
 const HUB_IFACE = 'contracts/test/fork/K1.fork.t.sol:IDeWebHub';
-const DESK_FNS = ['submit', 'accepting', 'siteOf', 'receiptOf', 'deskEndpoint', 'deskContainer', 'deskShareBps', 'minPostage', 'rateInterval', 'retired', 'deliveries', 'lastSentAt', 'delivered', 'hub'];
+const DESK_FNS = ['submit', 'accepting', 'siteOf', 'receiptOf', 'deskEndpoint', 'deskContainer', 'deskShareBps', 'minPostage', 'rateInterval', 'retired', 'deliveries', 'lastSentAt', 'delivered', 'hub', 'switchOn'];
 const HUB_FNS = ['keyFor', 'inboxCount', 'inboxAt', 'endpointOf'];
 
 test('function selectors match forge inspect', { skip }, () => {

@@ -202,6 +202,10 @@ function renderWallets() {
   pick.hidden = S.providers.length < 2;
   if (S.account) return;
   document.body.dataset.wallet = S.providers.length ? 'found' : 'none';
+  if (!CFG.desk || !CFG.site) {
+    setText('wallet-line', S.providers.length ? 'Wallet found. Sending opens when the desk is deployed.' : 'No wallet found. Sending needs a wallet on X Layer, once the desk is deployed.');
+    return;
+  }
   setText('wallet-line', S.providers.length
     ? 'Wallet found. Connect it to send. You can also seal and check a note without one.'
     : 'No wallet found. You can still seal a note and check it with the desk. Sending needs a wallet on X Layer.');
@@ -437,7 +441,7 @@ async function onSend() {
 function startReceipt(send) {
   const box = $('receipt');
   box.classList.remove('show');
-  for (const id of ['r-block', 'r-index', 'r-digest-hub', 'r-match', 'r-postage', 'r-site', 'r-desk', 'r-sender']) setText(id, 'waiting');
+  for (const id of ['r-block', 'r-index', 'r-digest-hub', 'r-match', 'r-postage', 'r-site', 'r-desk', 'r-sender']) setText(id, 'not read yet');
   $('r-match').dataset.match = '';
   setText('r-digest-sealed', send.sealed.digest);
   const a = $('r-tx');

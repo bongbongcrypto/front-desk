@@ -195,10 +195,10 @@ await s('Runtime.enable');
 await s('Log.enable');
 await s('Fetch.enable', { patterns: RPC_HOSTS.map((u) => ({ urlPattern: u + '*', requestStage: 'Request' })) });
 
-function shim(mode) {
+function shim(mode, account = FORK.visitor) {
   return `(() => {
   const MODE = ${JSON.stringify(mode)};
-  const ACCOUNT = ${JSON.stringify(lower(FORK.visitor))};
+  const ACCOUNT = ${JSON.stringify(lower(account))};
   if (MODE === 'none') return;
   let id = 1;
   const rpc = async (method, params) => {
@@ -230,9 +230,9 @@ function shim(mode) {
 }
 
 let shimId = null;
-async function loadPage(mode) {
+async function loadPage(mode, account) {
   if (shimId) await s('Page.removeScriptToEvaluateOnNewDocument', { identifier: shimId });
-  shimId = (await s('Page.addScriptToEvaluateOnNewDocument', { source: shim(mode) })).identifier;
+  shimId = (await s('Page.addScriptToEvaluateOnNewDocument', { source: shim(mode, account) })).identifier;
   await s('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
   await s('Page.navigate', { url: `http://127.0.0.1:${PORT}/` });
   await waitFor(`document.body && document.body.dataset.ready === '1'`, 30000, 'page did not finish loading');
@@ -337,6 +337,91 @@ function finish() {
   process.exit(1);
 }
 
+// the site checker on the fork: the demo site by name, bad names, a non-holder refused, the holder switching on
+if (process.env.CHECK === 'checker') {
+  const K1 = JSON.parse(fs.readFileSync(path.join(here, '..', '..', 'k1', 'config.json'), 'utf8'));
+  const BINDING = '0x68809fd2fb343aa57d0aeb7f33defe477c9666f9';
+  const v = (id) => ev(`document.getElementById(${JSON.stringify(id)}).dataset.v`);
+  const mark = () => ev(`document.getElementById('status').dataset.state = 'clicked'`);
+  const runCheck = async (name) => {
+    await fill('name', name);
+    await mark();
+    must((await click('check')) === 'clicked', 'check button disabled');
+    return waitFor(`(() => { const s = document.getElementById('status').dataset.state; return ['clicked', 'checking'].includes(s) ? '' : s; })()`, 30000, `the check of ${name} did not finish`);
+  };
+  await step('checker-read', async () => {
+    await loadPage('wallet');
+    await waitFor(`document.getElementById('status').dataset.state === 'ready'`, 20000, 'the checker did not reach ready');
+    must((await ev(`document.getElementById('floor').value`)) === '0.0005', 'floor field does not start at the desk minimum');
+    const end = await runCheck(FORK.siteName);
+    must(end === 'checked', `check ended in ${end}: ${await text('status')}`);
+    must(pageErrors.length === 0, `page errors: ${pageErrors.join(' | ')}`);
+    must(lower(await text('r-circuits')) === lower(K1.site.circuits), `processor ${await text('r-circuits')}`);
+    must(lower(await text('r-holder')) === lower(FORK.siteHolder), `holder ${await text('r-holder')}`);
+    must((await v('r-container')) === 'yes' && (await text('r-container')).includes(lower(K1.site.container)), `container row ${await text('r-container')}`);
+    must((await v('r-key')) === 'yes' && (await text('r-key')).includes(lower(FORK.sitePub)), `key row ${await text('r-key')}`);
+    must((await v('r-desk')) === 'yes' && /floor 0\.0005 OKB/.test(await text('r-desk')), `desk row ${await text('r-desk')}`);
+    // the gateway row against the chain, read here directly
+    const live = abi.decode.bool(await call(BINDING, abi.calldata('isContainerLive', K1.site.container)));
+    must((await v('r-live')) === (live ? 'yes' : 'no'), `gateway row ${await v('r-live')}, chain says ${live}`);
+    const missing = await ev(`[...document.querySelectorAll('#missing li')].map((l) => l.dataset.item || '').join(',')`);
+    must(missing === (live ? '' : 'live'), `missing list "${missing}"`);
+    // the form block is this site's config for the note page
+    const block = (await text('config-block')).trim();
+    const m = /^<script type="application\/json" id="fd-config">(.*)<\/script>$/s.exec(block);
+    must(m, `config block: ${block.slice(0, 120)}`);
+    const c = JSON.parse(m[1]);
+    must(lower(c.desk) === lower(FORK.desk) && lower(c.site.circuits) === lower(K1.site.circuits) && c.site.tokenId === String(K1.site.tokenId), 'config block names another site');
+    must(c.test === false && c.demoKeyLabel === '' && c.chainId === 196 && lower(c.hub) === lower(FORK.hub), 'config block flags');
+    await shot('07-checker');
+    return `${FORK.siteName}: processor ${K1.site.circuits}, desk on at 0.0005 OKB, gateway live ${live}, missing "${missing}"`;
+  });
+  await step('checker-names', async () => {
+    let end = await runCheck('4.9.12');
+    must(end === 'bad-name' && /Area 9 is not X Layer/.test(await text('status')), `other area ended in ${end}`);
+    end = await runCheck('1.2.999999');
+    must(end === 'no-processor' && (await v('r-circuits')) === 'no', `missing processor ended in ${end}: ${await text('status')}`);
+    end = await runCheck(`1.2.${K1.variant.index}`);
+    must(lower(await text('r-circuits')) === lower(K1.variant.circuits), `cpuAt(${K1.variant.index}) shows ${await text('r-circuits')}`);
+    return `other area refused, index 999999 has no processor, ${K1.variant.index} resolves to ${K1.variant.circuits} (${end})`;
+  });
+  await step('checker-not-holder', async () => {
+    must((await runCheck(FORK.siteName)) === 'checked', 'recheck failed');
+    await fill('floor', '0.0005');
+    await mark();
+    must((await click('switch-check')) === 'clicked', 'switch-check disabled');
+    await waitFor(`document.getElementById('status').dataset.state === 'not-holder'`, 20000, 'a non-holder switch-on was not refused');
+    const t = await text('status');
+    must(t.includes(lower(FORK.visitor)) && t.includes(lower(FORK.siteHolder)), `not-holder text: ${t}`);
+    must(await ev(`document.getElementById('switch-send').disabled`), 'switch-on is enabled for a non-holder');
+    await shot('08-checker-not-holder');
+    return t;
+  });
+  await step('checker-holder-switch', async () => {
+    await loadPage('wallet', FORK.siteHolder);
+    await waitFor(`document.getElementById('status').dataset.state === 'ready'`, 20000, 'not ready');
+    must((await runCheck(FORK.siteName)) === 'checked', 'check failed');
+    await fill('floor', '0.0001');
+    await mark();
+    must((await click('switch-check')) === 'clicked', 'switch-check disabled');
+    await waitFor(`document.getElementById('status').dataset.state === 'floor-low'`, 20000, 'a floor below the desk minimum was not refused');
+    await fill('floor', '0.0005');
+    must((await click('switch-check')) === 'clicked', 'switch-check disabled');
+    await waitFor(`document.getElementById('status').dataset.state === 'switch-ok'`, 20000, 'the holder switch-on check did not pass');
+    must((await click('switch-send')) === 'clicked', 'switch-on disabled after a passing check');
+    await waitFor(`document.getElementById('status').dataset.state === 'switched-on'`, 30000, 'the switch-on did not finish');
+    const hash = /0x[0-9a-f]{64}/.exec(await text('switch-tx'))?.[0];
+    must(hash, 'no switch-on hash on screen');
+    const r = await anvil('eth_getTransactionReceipt', [hash]);
+    must(r && r.status === '0x1' && lower(r.from) === lower(FORK.siteHolder) && lower(r.to) === lower(FORK.desk), 'switch-on receipt differs');
+    const site = abi.decode.siteOf(await call(FORK.desk, abi.calldata('siteOf', FORK.site)));
+    must(site.on && site.floor === 500000000000000n && lower(site.holder) === lower(FORK.siteHolder), 'desk siteOf after the switch-on differs');
+    must((await v('r-desk')) === 'yes', 'desk row after the switch-on');
+    return `holder switched on in ${hash}, floor 0.0005 OKB kept`;
+  });
+  finish();
+}
+
 // the published build (mainnet config, no desk yet) must start and say so plainly
 if (process.env.CHECK === 'not-configured') {
   await step('not-configured', async () => {
@@ -346,6 +431,9 @@ if (process.env.CHECK === 'not-configured') {
     must((await text('impl-read')).startsWith('0xf6b86f'), `hub implementation shows ${await text('impl-read')}`);
     must(await ev(`document.getElementById('send').disabled && document.getElementById('seal').disabled`), 'buttons are enabled without a desk');
     must(await ev(`document.getElementById('test-label').hidden`), 'the mainnet build shows the test label');
+    await waitFor(`document.body.dataset.wallet === 'none'`, 5000, 'the no-wallet line did not show');
+    const line = await text('wallet-line');
+    must(!/seal/i.test(line) && /once the desk is deployed/.test(line), `wallet line on the build without a desk: ${line}`);
     await shot('00-not-configured');
     return await text('status');
   });

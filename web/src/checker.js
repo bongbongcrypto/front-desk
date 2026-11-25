@@ -1,0 +1,383 @@
+// Front Desk site checker. A site name (token.area.processor) is resolved on X Layer: the processor from the TapeOut
+// factory, then container, holder and TapeSend key from the hub, the gateway status from DomainBinding, and the desk
+// switch for the site. A failed read is shown as "could not read", never as "no". The holder can check the desk's
+// switchOn with eth_call and then send it from their own wallet. The page publishes no key and binds no name.
+// Every chain-supplied or visitor string is rendered with textContent.
+import { calldata, decode, decodeRevert, formatOkb, parseOkb, parseSiteName } from './abi.js';
+import { explainSwitchOn } from './explain.js';
+import { createRpc, RevertError, RpcDownError, RpcError, revertDataOf } from './rpc.js';
+
+const CFG = JSON.parse(document.getElementById('fd-config').textContent);
+const $ = (id) => document.getElementById(id);
+const lower = (s) => String(s).toLowerCase();
+const CHAIN_HEX = '0x' + CFG.chainId.toString(16);
+const ZERO_ADDR = '0x' + '0'.repeat(40);
+const rpc = createRpc(CFG.rpc);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// TapeKit kernel/src/config.js L2_CONTRACTS at the pinned commit (shared by Base and X Layer)
+const FACTORY = '0x1f09daefa827f02cbb40967cc91b259763760761';
+const BINDING = '0x68809fd2fb343aa57d0aeb7f33defe477c9666f9';
+
+const S = { providers: [], provider: null, account: null, busy: false, target: null, minPostage: null, ready: null };
+
+function setStatus(state, text) {
+  const el = $('status');
+  el.dataset.state = state;
+  el.textContent = text;
+  document.body.dataset.state = state;
+}
+const setText = (id, text) => {
+  $(id).textContent = text;
+};
+function row(id, v, text) {
+  const dd = $(id);
+  dd.dataset.v = v;
+  dd.textContent = text;
+}
+const call = (to, data, from) => rpc.call('eth_call', [from ? { from, to, data } : { to, data }, 'latest']);
+
+function readFailure(e) {
+  if (e instanceof RevertError) return `could not read: the contract refused (${decodeRevert(e.data).name})`;
+  if (e instanceof RpcDownError) return `could not read: no X Layer node answered (tried ${e.tried.join(' and ')})`;
+  if (e instanceof RpcError) return `could not read: the node refused (${e.message})`;
+  return `could not read: ${e && e.message ? e.message : String(e)}`;
+}
+
+function buttons() {
+  $('check').disabled = S.busy;
+  $('switch-check').disabled = S.busy || !S.target;
+  $('switch-send').disabled = S.busy || !S.ready;
+}
+
+// ------------------------------------------------------------------ the check
+
+const MISSING = {
+  container: "Open the site's container in TapeOut. The hub reports it as not opened.",
+  key: 'Publish a TapeSend key for this site in the TapeSend app. This checker does not publish keys.',
+  live: 'Bind the name in DomainBinding with bind(name, container, months), so the gateway serves the site. This checker does not send it.',
+  desk: 'Switch the desk on below, as the holder, with a postage floor.',
+};
+
+async function check(nameText) {
+  const parsed = parseSiteName(nameText);
+  if (!parsed.ok) {
+    setStatus('bad-name', parsed.error);
+    return;
+  }
+  S.target = null;
+  S.ready = null;
+  $('result').hidden = false;
+  $('holder').hidden = true;
+  $('form-block').hidden = true;
+  $('switch-tx').hidden = true;
+  for (const id of ['r-circuits', 'r-holder', 'r-container', 'r-key', 'r-live', 'r-desk']) row(id, '', 'not read yet');
+  $('missing').replaceChildren();
+  setText('r-name', `${parsed.name} (token ${parsed.token} on processor ${parsed.cpu}, X Layer)`);
+  setStatus('checking', `Reading ${parsed.name} on X Layer.`);
+
+  // processor
+  let circuits;
+  try {
+    circuits = decode.address(await call(FACTORY, calldata('cpuAt', parsed.cpu)));
+  } catch (e) {
+    if (e instanceof RevertError) circuits = ZERO_ADDR; // the factory has no processor at this index
+    else {
+      row('r-circuits', 'unknown', readFailure(e));
+      setStatus('rpc-down', `The processor for ${parsed.name} could not be read. ${readFailure(e)}. Try again in a moment.`);
+      return;
+    }
+  }
+  if (circuits === ZERO_ADDR) {
+    row('r-circuits', 'no', `no processor at index ${parsed.cpu}`);
+    setStatus('no-processor', `X Layer has no TapeOut processor at index ${parsed.cpu}. Check the name.`);
+    return;
+  }
+  row('r-circuits', 'yes', circuits);
+
+  // container, holder and key from the hub
+  let kf;
+  try {
+    kf = decode.keyFor(await call(CFG.hub, calldata('keyFor', circuits, parsed.token)));
+  } catch (e) {
+    const why = readFailure(e);
+    for (const id of ['r-holder', 'r-container', 'r-key', 'r-live', 'r-desk']) row(id, 'unknown', why);
+    setStatus(e instanceof RevertError ? 'hub-refused' : 'rpc-down', `The TapeSend hub did not report token ${parsed.token} on this processor: ${why}. The token may not exist.`);
+    return;
+  }
+  row('r-holder', kf.current === ZERO_ADDR ? 'no' : 'yes', kf.current === ZERO_ADDR ? 'no holder' : kf.current);
+  row('r-container', kf.opened ? 'yes' : 'no', kf.opened ? `opened: ${kf.container}` : `not opened (${kf.container})`);
+  row('r-key', kf.usable ? 'yes' : 'no', kf.usable ? `usable, key ${kf.key}` : 'no usable TapeSend key');
+
+  const missing = [];
+  if (!kf.opened) missing.push('container');
+  if (!kf.usable) missing.push('key');
+  let unknown = 0;
+
+  // gateway
+  if (kf.container === ZERO_ADDR) {
+    row('r-live', 'no', 'no container');
+    missing.push('live');
+  } else {
+    try {
+      const live = decode.bool(await call(BINDING, calldata('isContainerLive', kf.container)));
+      row('r-live', live ? 'yes' : 'no', live ? 'live' : 'not live: the name is not bound for this container');
+      if (!live) missing.push('live');
+    } catch (e) {
+      row('r-live', 'unknown', readFailure(e));
+      unknown++;
+    }
+  }
+
+  // desk
+  if (!CFG.desk) {
+    row('r-desk', 'unknown', 'desk not deployed yet');
+    unknown++;
+  } else {
+    try {
+      const [site, acc] = await Promise.all([
+        call(CFG.desk, calldata('siteOf', kf.endpoint)).then(decode.siteOf),
+        call(CFG.desk, calldata('accepting', kf.endpoint)).then(decode.accepting),
+      ]);
+      if (site.circuits === ZERO_ADDR) {
+        row('r-desk', 'no', 'not switched on');
+        missing.push('desk');
+      } else if (lower(site.circuits) !== lower(circuits) || site.tokenId !== parsed.token) {
+        row('r-desk', 'no', `this endpoint is bound to token ${site.tokenId} on ${site.circuits}`);
+      } else if (!site.on) {
+        row('r-desk', 'no', 'switched off by the holder');
+        missing.push('desk');
+      } else if (lower(site.holder) !== lower(kf.current)) {
+        row('r-desk', 'no', `switched on by ${site.holder}, who no longer holds the site`);
+        missing.push('desk');
+      } else if (!acc.ok) {
+        row('r-desk', 'no', `switched on, floor ${formatOkb(site.floor)} OKB, but not accepting notes now`);
+      } else {
+        row('r-desk', 'yes', `switched on, floor ${formatOkb(acc.floor)} OKB`);
+      }
+    } catch (e) {
+      row('r-desk', 'unknown', readFailure(e));
+      unknown++;
+    }
+  }
+
+  for (const k of missing) {
+    const li = document.createElement('li');
+    li.dataset.item = k;
+    li.textContent = MISSING[k];
+    $('missing').append(li);
+  }
+  if (!missing.length) {
+    const li = document.createElement('li');
+    li.textContent = unknown ? 'Nothing is missing among the parts that could be read.' : 'Nothing is missing.';
+    $('missing').append(li);
+  }
+
+  S.target = { name: parsed.name, circuits, token: parsed.token, holder: kf.current, endpoint: kf.endpoint };
+  if (CFG.desk) {
+    $('holder').hidden = false;
+    $('form-block').hidden = false;
+    setText('config-block', configBlock(circuits, parsed.token));
+  }
+  const tail = [missing.length ? `${missing.length} missing` : 'nothing missing', unknown ? `${unknown} could not be read` : ''].filter(Boolean).join(', ');
+  setStatus('checked', `Checked ${parsed.name}: ${tail}.`);
+}
+
+// the note page's config block for this site: the same shape the build writes, no demo key, not a test build
+function configBlock(circuits, token) {
+  const cfg = {
+    chainId: CFG.chainId, hub: CFG.hub, hubImplementation: CFG.hubImplementation, rpc: CFG.rpc, desk: CFG.desk,
+    site: { circuits: lower(circuits), tokenId: token.toString() }, demoKeyLabel: '', explorerTx: 'https://www.oklink.com/x-layer/evm/tx/',
+    test: false, testSenders: [],
+  };
+  return `<script type="application/json" id="fd-config">${JSON.stringify(cfg).replace(/</g, '\\u003c')}</script>`;
+}
+
+async function onCheck(ev) {
+  if (ev) ev.preventDefault();
+  if (S.busy) return;
+  S.busy = true;
+  buttons();
+  try {
+    await check($('name').value);
+  } catch (e) {
+    setStatus('failed', `The check stopped: ${e && e.message ? e.message : String(e)}`);
+  } finally {
+    S.busy = false;
+    buttons();
+  }
+}
+
+// ------------------------------------------------------------------ wallet (EIP-6963, then window.ethereum)
+
+function discoverWallets() {
+  window.addEventListener('eip6963:announceProvider', (ev) => {
+    const d = ev.detail;
+    if (d && d.provider && typeof d.provider.request === 'function' && !S.providers.some((p) => p.provider === d.provider)) S.providers.push(d);
+  });
+  window.dispatchEvent(new Event('eip6963:requestProvider'));
+}
+
+async function connect() {
+  const chosen = S.providers[0] ? S.providers[0].provider : window.ethereum && typeof window.ethereum.request === 'function' ? window.ethereum : null;
+  if (!chosen) {
+    setStatus('no-wallet', "No wallet found in this browser. Switching on needs the holder's wallet on X Layer.");
+    return false;
+  }
+  try {
+    const accounts = await chosen.request({ method: 'eth_requestAccounts' });
+    if (!Array.isArray(accounts) || !/^0x[0-9a-fA-F]{40}$/.test(accounts[0] || '')) throw new Error('the wallet gave no account');
+    S.provider = chosen;
+    S.account = lower(accounts[0]);
+    document.body.dataset.wallet = 'connected';
+    setText('wallet-line', `Connected: ${S.account}`);
+  } catch (e) {
+    if (e && e.code === 4001) setStatus('rejected', 'The wallet request was rejected. Nothing was sent.');
+    else setStatus('wallet-error', `The wallet did not connect: ${e && e.message ? e.message : String(e)}`);
+    return false;
+  }
+  let id = lower(await S.provider.request({ method: 'eth_chainId' }));
+  if (id !== CHAIN_HEX) {
+    try {
+      await S.provider.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: CHAIN_HEX }] });
+      id = lower(await S.provider.request({ method: 'eth_chainId' }));
+    } catch {}
+  }
+  if (id !== CHAIN_HEX) {
+    setStatus('wrong-network', 'The wallet is on another network. Switch it to X Layer (chain 196). Nothing was sent.');
+    return false;
+  }
+  return true;
+}
+
+// ------------------------------------------------------------------ switch-on (holder)
+
+async function onSwitchCheck() {
+  if (S.busy || !S.target) return;
+  S.busy = true;
+  S.ready = null;
+  buttons();
+  try {
+    let floor;
+    try {
+      floor = parseOkb($('floor').value);
+    } catch (e) {
+      setStatus('bad-floor', e.message);
+      return;
+    }
+    if (!(await connect())) return;
+    const data = calldata('switchOn', S.target.circuits, S.target.token, floor);
+    try {
+      await call(CFG.desk, data, S.account);
+    } catch (e) {
+      if (e instanceof RevertError) {
+        const x = explainSwitchOn(decodeRevert(e.data), { account: S.account, holder: S.target.holder });
+        setStatus(x.state, x.text);
+      } else setStatus('rpc-down', `The desk check could not run: ${readFailure(e)}.`);
+      return;
+    }
+    S.ready = { data, floor, account: S.account, target: S.target };
+    setStatus('switch-ok', `The desk would accept this switch-on from ${S.account} with a floor of ${formatOkb(floor)} OKB. Send it from your wallet.`);
+  } finally {
+    S.busy = false;
+    buttons();
+  }
+}
+
+async function onSwitchSend() {
+  if (S.busy || !S.ready) return;
+  const ready = S.ready;
+  S.busy = true;
+  buttons();
+  let hash = null;
+  try {
+    setStatus('confirm', 'Confirm the switch-on in your wallet.');
+    try {
+      hash = await S.provider.request({ method: 'eth_sendTransaction', params: [{ from: ready.account, to: CFG.desk, data: ready.data, value: '0x0', chainId: CHAIN_HEX }] });
+    } catch (e) {
+      if (e && e.code === 4001) setStatus('rejected', 'You rejected the switch-on in the wallet. Nothing was sent.');
+      else {
+        const data = revertDataOf(e);
+        if (data) {
+          const x = explainSwitchOn(decodeRevert(data), { account: ready.account, holder: ready.target.holder });
+          setStatus(x.state, x.text);
+        } else setStatus('wallet-error', `The wallet did not send: ${e && e.message ? e.message : String(e)}`);
+      }
+      return;
+    }
+    if (typeof hash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(hash)) throw new Error('the wallet returned no transaction hash');
+    hash = lower(hash);
+    $('switch-tx').hidden = false;
+    setText('switch-tx', `Switch-on transaction: ${hash}`);
+    setStatus('switch-pending', `Sent. Waiting for X Layer to include ${hash}.`);
+    let receipt = null;
+    for (let i = 0; i < 60 && !receipt; i++) {
+      try {
+        const r = await rpc.call('eth_getTransactionReceipt', [hash]);
+        if (r && r.blockNumber) receipt = r;
+      } catch {}
+      if (!receipt) await sleep(2000);
+    }
+    if (!receipt) {
+      setStatus('switch-unknown', `Transaction ${hash} is not included yet, or the node could not tell. Look it up on the explorer before sending again.`);
+      return;
+    }
+    if (receipt.status !== '0x1') {
+      setStatus('switch-failed', `Transaction ${hash} failed. The desk was not switched on.`);
+      return;
+    }
+    S.busy = false;
+    await check(ready.target.name);
+    $('switch-tx').hidden = false;
+    setStatus('switched-on', `Switched on in transaction ${hash}, floor ${formatOkb(ready.floor)} OKB. The rows above are read again.`);
+  } catch (e) {
+    if (hash) setStatus('switch-unknown', `Transaction ${hash} was sent. Its result could not be read: ${e && e.message ? e.message : String(e)}`);
+    else setStatus('failed', `The switch-on stopped: ${e && e.message ? e.message : String(e)}`);
+  } finally {
+    S.busy = false;
+    S.ready = null;
+    buttons();
+  }
+}
+
+// ------------------------------------------------------------------ start
+
+async function start() {
+  if (CFG.test) {
+    $('test-label').textContent = CFG.test;
+    $('test-label').hidden = false;
+  }
+  setText('foot-addresses', `Factory ${FACTORY}. Hub ${CFG.hub}. DomainBinding ${BINDING}. Desk ${CFG.desk || 'not deployed yet'}. Chain ${CFG.chainId}.`);
+  $('ask').addEventListener('submit', onCheck);
+  $('switch-check').addEventListener('click', onSwitchCheck);
+  $('switch-send').addEventListener('click', onSwitchSend);
+  $('floor').addEventListener('input', () => {
+    S.ready = null;
+    buttons();
+  });
+  discoverWallets();
+  buttons();
+  try {
+    const chain = await rpc.call('eth_chainId');
+    if (lower(chain) !== CHAIN_HEX) {
+      setStatus('rpc-wrong-chain', `The node answered for chain ${parseInt(chain, 16)}, not X Layer (${CFG.chainId}). Nothing is read from it.`);
+      $('check').disabled = true;
+      return;
+    }
+    if (CFG.desk) {
+      try {
+        S.minPostage = decode.uint(await call(CFG.desk, calldata('minPostage')));
+        setText('min-postage', `${formatOkb(S.minPostage)} OKB`);
+        if (!$('floor').value) $('floor').value = formatOkb(S.minPostage);
+      } catch (e) {
+        setText('min-postage', readFailure(e));
+      }
+    } else setText('min-postage', 'not set, desk not deployed yet');
+    setStatus('ready', CFG.desk ? 'Paste a site name and check it.' : 'Paste a site name and check it. The desk is not deployed yet, so its row stays unknown.');
+  } catch (e) {
+    setStatus('rpc-down', `Could not reach X Layer: ${readFailure(e)}. Reload to try again.`);
+  } finally {
+    document.body.dataset.ready = '1';
+  }
+}
+
+start();

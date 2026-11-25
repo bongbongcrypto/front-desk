@@ -24,11 +24,15 @@ export const FN = {
   lastSentAt: ['0x8826ff30', 'lastSentAt(address)'],
   delivered: ['0xd9680412', 'delivered(bytes32,bytes32)'],
   hub: ['0x365a86fc', 'hub()'],
+  switchOn: ['0xfa9cfa3b', 'switchOn(address,uint256,uint256)'],
   // hub
   keyFor: ['0x3145c6cb', 'keyFor(address,uint256)'],
   inboxCount: ['0x9343ecd9', 'inboxCount(bytes32)'],
   inboxAt: ['0x3e605450', 'inboxAt(bytes32,uint256)'],
   endpointOf: ['0x4b893642', 'endpointOf(address)'],
+  // TapeOut factory and DomainBinding (site checker), TapeKit kernel at the pinned commit
+  cpuAt: ['0x4bc7cbbd', 'cpuAt(uint256)'],
+  isContainerLive: ['0xdcca979e', 'isContainerLive(address)'],
 };
 
 export const TOPIC = {
@@ -159,7 +163,7 @@ export function decodeSent(log) {
 
 // ------------------------------------------------------------------ reverts
 
-// selector -> [name, argument types]. Desk errors raised by submit, the desk's switch-on error, the hub errors that
+// selector -> [name, argument types]. Desk errors raised by submit and switchOn, the hub errors that
 // pass through submit unchanged, and the two generic Solidity errors.
 export const ERRORS = {
   '0xab143c06': ['Reentrancy', []],
@@ -173,6 +177,9 @@ export const ERRORS = {
   '0xf37eca5d': ['PostageTooHigh', ['uint256', 'uint256']],
   '0xf015865e': ['RateLimited', ['uint256']],
   '0xddbcca0a': ['DuplicateNote', []],
+  '0x59dde7f0': ['NotSiteHolder', []],
+  '0x3cafa764': ['PostageBelowMinimum', ['uint256', 'uint256']],
+  '0x24052e5e': ['SiteBound', []],
   '0x43bc5782': ['NoUsableKey', []],
   '0xd98d0ab4': ['BadEndpoint', []],
   '0x2e3f1f34': ['EmptyPayload', []],
@@ -264,4 +271,16 @@ export function digestMatches(sealed, stored) {
 
 export function toQuantity(n) {
   return '0x' + BigInt(n).toString(16);
+}
+
+/** Parse a TapeOut site name `token.area.processor`, with or without `.tape`. X Layer is area 2. */
+export function parseSiteName(text) {
+  const t = String(text ?? '').trim().toLowerCase();
+  const m = /^(\d{1,20})\.(\d{1,6})\.(\d{1,9})(?:\.tape)?$/.exec(t);
+  if (!m) return { ok: false, error: 'Write the site name as token.area.processor, for example 4.2.12 or 4.2.12.tape.' };
+  const area = Number(m[2]);
+  if (area !== 2) return { ok: false, error: `Area ${area} is not X Layer. This checker reads X Layer, area 2.` };
+  const token = BigInt(m[1]);
+  const cpu = BigInt(m[3]);
+  return { ok: true, token, cpu, name: `${token}.2.${cpu}` };
 }
