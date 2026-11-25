@@ -11,8 +11,9 @@ import { createRpc, RevertError, RpcDownError, RpcError, revertDataOf } from './
 import {
   SEL, TOPICS, callData, deskArgs, consentPayload, checksummedOrNull, expectedDrop, FeeUnknown, mintedTokenIds,
   withdrawnAmount, chunksOf, CHUNK, CHUNKS_MAX, SEGMENT, decodeFileInfo, dynAt, bytesOf, sha256Hex, keccakHex, siteName,
-  NETLIST, XLAYER_CHAIN_BIT, utf8,
+  NETLIST, XLAYER_CHAIN_BIT, utf8, createAddress,
 } from './console-abi.js';
+import { classifyTx, fundedTo, historyComplete, lostToForget } from './console-recognise.js';
 
 const CFG = JSON.parse(document.getElementById('fd-config').textContent);
 const $ = (id) => document.getElementById(id);
@@ -123,6 +124,7 @@ const S = {
   txs: [], // saved transactions with a receipt, body and receipt confirmed on every node: { hash, kind, to, tid, desk, receipt, ok, block, index }
   pending: [], // saved transactions not included yet: { hash, kind }
   unknown: [], // saved hashes no node knows, or that are not this console's
+  lost: [], // the saved hashes no node knows that are not set aside yet (their nonce is not used yet)
   keys: {}, // the confirmed key (body and receipt) of each saved transaction with a receipt
   tapeIds: [], // circuits minted by the saved tape-out receipts, in chain order; they name no role by themselves
   ids: [], // circuit roles [desk, site], each from a fact that fixes it (recovery)
@@ -132,6 +134,8 @@ const S = {
   deskEp: null, // the deskEndpoint that desk reads back on every node
   deskUnread: null, // { address, text } of a saved deploy whose read-back the nodes did not settle: every step is locked
   deskFailed: null, // { address, text } of a deployed desk whose read-back failed
+  deskUntied: null, // { hash, address, nonce } of a saved deploy whose receipt names another address than its creation
+  deskNonce: null, // the nonce of the saved deploy that made S.desk, from its body confirmed on every node
   chain: {},
   lock: null, // the account-wide lock text: holdings or facts not explained, or a history this browser does not hold in full
   sticky: {}, // the last result of a click, per step: { state, text }
@@ -150,54 +154,57 @@ function savedHashes() {
     return [];
   }
 }
-function saveHash(h) {
+// the nonce kept next to each saved hash (public facts, nothing secret): the account nonce every answering node
+// confirmed just before the send, which is the nonce the wallet uses while the owner keeps to one console tab and sends
+// nothing else (brief section 9 item 4), then the nonce of the body once a node shows it
+const nonceKey = () => `${storeKey()}/nonces`;
+const asideKey = () => `${storeKey()}/set-aside`;
+function savedNonces() {
+  try {
+    const v = JSON.parse(localStorage.getItem(nonceKey()) || '{}');
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+    return Object.fromEntries(Object.entries(v).filter(([h, n]) => /^0x[0-9a-f]{64}$/.test(h) && typeof n === 'string' && /^[0-9]{1,20}$/.test(n)));
+  } catch {
+    return {};
+  }
+}
+function saveHash(h, nonce) {
+  if (nonce !== undefined && nonce !== null) {
+    const ns = savedNonces();
+    ns[h] = String(nonce);
+    localStorage.setItem(nonceKey(), JSON.stringify(ns));
+  }
   const all = savedHashes();
   if (!all.includes(h)) all.push(h);
   localStorage.setItem(storeKey(), JSON.stringify(all));
 }
+// a saved hash whose nonce is used by another transaction moves to its own list: it is kept, and it no longer blocks
+function setAside(hs) {
+  let aside = [];
+  try {
+    aside = JSON.parse(localStorage.getItem(asideKey()) || '[]');
+  } catch {}
+  if (!Array.isArray(aside)) aside = [];
+  localStorage.setItem(asideKey(), JSON.stringify([...aside, ...hs.filter((h) => !aside.includes(h))]));
+  localStorage.setItem(storeKey(), JSON.stringify(savedHashes().filter((h) => !hs.includes(h))));
+}
 
 const okTxs = (kind) => S.txs.filter((t) => t.ok && t.kind === kind);
+const visitorNow = () => checksummedOrNull($('visitor').value);
 
-/** What a saved transaction of this account did, from its body: the target, the whole calldata (selector and every
- *  argument) and the value, matched against what this console sends. Null when it is not a step of this console. The
- *  caller passes a body every answering node confirmed. */
+/** What a saved transaction of this account did, from a body every answering node confirmed, or null when it is not a
+ *  step of this console. `classifyTx` (console-recognise.js) matches the facts fixed for the session: the account,
+ *  the configured contracts, the creation code with the ten constructor words, the floor and the consent payload,
+ *  with the target and the selector. It does not compare paid values (mint, tape-out, opening, bind), takes a plain
+ *  transfer to any recipient as a funding (step 12 counts the one to the visitor, `fundedTo`), a self-transfer of 0
+ *  as a wallet cancel, file chunks by selector, and a withdraw-site to any endpoint. The circuit roles and the desk
+ *  are compared later, by `verifiedOf` and `historyComplete`. */
 function classify(tx) {
-  const A = S.account;
-  const P = CFG.processor;
-  const to = tx.to ? lower(tx.to) : null;
-  const input = lower(tx.input ?? tx.data ?? '0x');
-  let value;
-  try {
-    value = hexQty(tx.value);
-  } catch {
-    return null;
-  }
-  const n = (input.length - 10) / 64;
-  const w = (i) => input.slice(10 + 64 * i, 74 + 64 * i);
-  const uintAt = (i) => BigInt('0x' + w(i));
-  const addrAt = (i) => '0x' + w(i).slice(24);
-  const out = (kind, more = {}) => ({ kind, to, ...more });
-  if (to === null) {
-    const code = CFG.creationCode ? lower(CFG.creationCode) : null;
-    return code && input.startsWith(code) && input.length === code.length + 640 && value === 0n ? out('deploy') : null;
-  }
-  if (input === '0x') return to !== A && value === 3n * FLOOR ? out('fund') : null;
-  if (!Number.isInteger(n) || n < 1) return null;
-  const s = input.slice(0, 10);
-  if (S.transistors && S.nandId !== null && to === S.transistors && input === callData('mint', S.nandId, 1n)) return out('mint');
-  if (to === P && input === callData('tapeout', NETLIST, 0n, 1n)) return out('tapeout');
-  if (to === CFG.opener && n === 2 && input === callData('open', P, uintAt(1))) return out('open', { tid: uintAt(1) });
-  if (value !== 0n) return null; // the later steps send no value
-  if (to === CFG.hub && n === 6 && input === callData('publishKey', P, uintAt(1), 1n, 0n, '0x' + w(4), XLAYER_CHAIN_BIT)) return out('key', { tid: uintAt(1) });
-  if (to === P && n === 3 && input === callData('safeTransferFrom', A, addrAt(1), uintAt(2))) return out('handover', { desk: addrAt(1), tid: uintAt(2) });
-  if (to === CFG.hub && s === SEL.hubSend && n >= 5 && input === callData('hubSend', P, uintAt(1), '0x' + w(2), ZERO32, consentPayload(CFG.consent))) return out('consent', { tid: uintAt(1), ep: '0x' + w(2) });
-  if (n === 3 && input === callData('switchOn', P, uintAt(1), FLOOR)) return out('switch-on', { tid: uintAt(1) });
-  if (n === 2 && input === callData('withdrawSite', '0x' + w(0), A)) return out('withdraw-site');
-  if (input === callData('withdrawDesk', A)) return out('withdraw-desk');
-  if (to === CFG.binding && s === SEL.bind) return out('bind');
-  if (to === CFG.registry && (s === SEL.putFile || s === SEL.appendChunk)) return out('file');
-  return null;
+  return classifyTx(tx, { ...CFG, account: S.account, transistors: S.transistors, nandId: S.nandId });
 }
+
+// guard: the desk is tied to the account and the confirmed deploy nonce, the last 20 bytes of keccak(rlp([account, nonce]))
+const deskTied = (account, nonce, address) => typeof nonce === 'bigint' && lower(address) === createAddress(account, nonce);
 
 // the body and the receipt of a saved transaction in one string, so the nodes can be compared: the target, the value,
 // the nonce and a keccak of the calldata, then the receipt fields. A node that answers null for the transaction or its
@@ -220,19 +227,28 @@ async function loadSaved() {
   const found = [];
   const pending = [];
   const unknown = [];
+  const lost = [];
   const confirm = [];
   const keys = {};
   for (const h of savedHashes()) {
     const tx = await rpc.call('eth_getTransactionByHash', [h]);
-    if (!tx || lower(tx.hash) !== h || lower(tx.from) !== S.account) {
+    if (tx === null || tx === undefined) {
+      lost.push(h);
+      continue;
+    }
+    if (lower(tx.hash) !== h || lower(tx.from) !== S.account) {
       unknown.push(h);
       continue;
     }
     const r = tx.blockNumber ? await rpc.call('eth_getTransactionReceipt', [h]) : null;
     if (!r || !r.blockNumber) {
-      // a pending hash blocks every send, whatever it is; its kind is shown and decides nothing
+      // a pending hash blocks every send, whatever it is; its kind is shown and decides nothing. Its nonce is kept.
       const c = classify(tx);
       pending.push({ hash: h, kind: c ? c.kind : 'unknown' });
+      try {
+        const n = hexQty(tx.nonce).toString();
+        if (savedNonces()[h] !== n) saveHash(h, n);
+      } catch {}
       continue;
     }
     if (lower(r.transactionHash) !== h || lower(r.from) !== S.account) {
@@ -253,8 +269,29 @@ async function loadSaved() {
       unknown.push(f.hash);
       continue;
     }
-    txs.push({ ...c, hash: f.hash, receipt: f.receipt, ok: f.receipt.status === '0x1', block: BigInt(f.receipt.blockNumber), index: BigInt(f.receipt.transactionIndex || '0x0') });
+    txs.push({ ...c, hash: f.hash, receipt: f.receipt, ok: f.receipt.status === '0x1', block: BigInt(f.receipt.blockNumber), index: BigInt(f.receipt.transactionIndex || '0x0'), nonce: hexQty(f.tx.nonce) });
   }
+  // a saved hash no node knows (a cancel or a speed-up in the wallet, a dropped transaction) can still be mined while
+  // its nonce is unused, so it blocks every send; it is set aside when every answering node answers null for it and
+  // reports this account's nonce above the nonce kept with it (brief section 3, round 3)
+  const nonces = savedNonces();
+  const proof = lost.filter((h) => nonces[h] !== undefined);
+  let aside = [];
+  if (proof.length) {
+    const A = S.account;
+    try {
+      const { values } = await onNodes([
+        ['accountNonce', async (r) => hexQty(await r.call('eth_getTransactionCount', [A, 'latest'])).toString()],
+        ...proof.map((h) => [h, async (r) => String((await r.call('eth_getTransactionByHash', [h])) === null)]),
+      ], null);
+      aside = lostToForget(proof, values, values.accountNonce, nonces);
+      if (aside.length) setAside(aside);
+    } catch {
+      aside = []; // a disagreement, no answer or a storage refusal keeps every lost hash blocking
+    }
+  }
+  const still = lost.filter((h) => !aside.includes(h));
+  unknown.push(...still);
   txs.sort((a, b) => (a.block === b.block ? (a.index < b.index ? -1 : 1) : a.block < b.block ? -1 : 1));
   const ids = [];
   for (const t of txs) {
@@ -268,6 +305,7 @@ async function loadSaved() {
   S.txs = txs;
   S.pending = pending;
   S.unknown = unknown;
+  S.lost = still;
   S.keys = keys;
   S.tapeIds = ids; // the circuits of this account's tape-outs; a role comes from recovery(), never from this order alone
 }
@@ -318,13 +356,22 @@ async function refresh() {
     S.deskEp = null;
     S.deskFailed = null;
     S.deskUnread = null;
-    const deployed = okTxs('deploy').map((t) => lower(t.receipt.contractAddress || '')).filter((a) => /^0x[0-9a-f]{40}$/.test(a)).reverse();
-    for (const a of deployed) {
+    S.deskUntied = null;
+    S.deskNonce = null;
+    for (const t of okTxs('deploy').slice().reverse()) {
+      const a = lower(t.receipt.contractAddress || '');
+      // the desk of a saved deploy is the address this account's creation at the confirmed nonce makes; a receipt that
+      // names another address locks every step, hand-over included
+      if (!deskTied(A, t.nonce, a)) {
+        S.deskUntied = { hash: t.hash, address: a, nonce: t.nonce };
+        break;
+      }
       try {
         const v = await deskReadBack(a, A, null);
         S.desk = a;
         S.deskTokenId = BigInt(v.deskTokenId);
         S.deskEp = v.deskEndpoint;
+        S.deskNonce = t.nonce;
         break;
       } catch (e) {
         if (e instanceof Stop && e.state === 'readback-failed') {
@@ -382,6 +429,7 @@ async function refresh() {
 function holdingsLock(c) {
   if (c.savedRead === false) return `The saved transactions could not be confirmed on every node (${c.savedError}), so every step is locked. Read the chain again.`;
   if (S.deskUnread) return `The desk ${S.deskUnread.address} of a saved deploy could not be read back on every node (${S.deskUnread.text}), so every step is locked, deploy included. Read the chain again.`; // guard: an unresolved desk read-back locks every step
+  if (S.deskUntied) return `The saved deploy ${S.deskUntied.hash} names the contract ${S.deskUntied.address || 'none'}, but this account's creation at nonce ${S.deskUntied.nonce} makes ${createAddress(S.account, S.deskUntied.nonce)}. Every step is locked, hand-over included. Read the chain again.`;
   if (c.nonce === null || c.circuitsHeld === null || c.nand === null || c.holders.some((h) => h === null)) {
     return 'The transactions, circuits and transistors of this account could not be read, so every step is locked. Read the chain again.';
   }
@@ -419,15 +467,16 @@ function verifiedOf(ids, complete) {
     'switch-on': Boolean(D) && siteId !== undefined && okTxs('switch-on').some((t) => t.to === D && t.tid === siteId),
     // a consent counts when it went to the endpoint of the desk read back on every node, and never to another endpoint
     consent: siteId !== undefined && Boolean(D) && okTxs('consent').some((t) => t.tid === siteId && t.ep === S.deskEp), // guard: consent verified to the desk endpoint
-    fund: okTxs('fund').length > 0,
+    fund: fundedTo(S.txs, visitorNow()),
     'withdraw-site': Boolean(D) && okTxs('withdraw-site').some((t) => t.to === D),
     'withdraw-desk': Boolean(D) && okTxs('withdraw-desk').some((t) => t.to === D),
   };
 }
 
-// Recovery after lost storage (brief section 3, widened 11-26):
-// - the history is complete when the account's nonce equals the saved transactions with a receipt, so this browser
-//   knows every transaction the account sent;
+// Recovery after lost storage (brief section 3, widened 11-26, round 3):
+// - the history is complete when the confirmed saved transactions are the account's nonces 0 to nonce - 1, each
+//   recognised, standing in the console's step order (`historyComplete`), so this browser knows every transaction
+//   the account sent and they are the console's own;
 // - a circuit's role comes from a fact that fixes it: both tape-out receipts (desk, then site, the console's order), the
 //   one tape-out of a complete history, or a read-back desk whose deskTokenId is that circuit; never from paste order;
 // - every step is locked while the holdings are not explained or the roles disagree;
@@ -436,7 +485,7 @@ function verifiedOf(ids, complete) {
 //   hash is pasted and verified.
 function recovery(c) {
   const held = holdingsLock(c);
-  const complete = typeof c.nonce === 'bigint' && c.nonce === BigInt(S.txs.length);
+  const complete = historyComplete(S.txs, c.nonce, S.account);
   const t = S.tapeIds;
   let ids = [];
   let roleLock = null;
@@ -453,6 +502,7 @@ function recovery(c) {
     if (held) return held;
     if (roleLock) return roleLock;
     for (const p of PRE[id] || []) {
+      if (!V[p] && p === 'fund' && okTxs('fund').length) return 'Step 12 is checked against the visitor account in its field: write the visitor account this session funded, then read the chain again.';
       if (!V[p]) return `Step ${NO[p]} is not verified from a saved transaction confirmed on every node, so this step is locked. Paste the transaction hash of step ${NO[p]} below.`; // guard: every step before this one is verified
     }
     if (!complete && !SHOWN.has(id) && !V[id]) return `This account has sent ${sent} transactions and this browser knows ${S.txs.length}. The chain cannot show whether step ${NO[id]} was sent, so it stays locked until its transaction hash is pasted below.`; // guard: a step the chain cannot show stays locked
@@ -531,8 +581,9 @@ const NO = { 'desk-mint': 1, 'desk-tapeout': 2, 'desk-open': 3, 'site-mint': 4, 
 const CORE = SESSION1.slice(0, 12);
 const PRE = Object.fromEntries(CORE.map((id, i) => [id, CORE.slice(0, i)]));
 for (const id of ['withdraw-site', 'withdraw-desk', 'bind', 'file']) PRE[id] = CORE;
-// steps whose done state the chain shows (opened, key, holder, site on, balances, name, file); the others (purchases,
-// tape-outs, deploy, consent, funding) are known from their own transaction alone
+// steps whose done state the chain shows, each read inside that step's own plan before any send: opened, the key, the
+// holder, the site's whole entry in siteOf (on, holder, floor, circuits, token id), the balances, the name, the file.
+// The others (purchases, tape-outs, deploy, consent, funding) are known from their own transaction alone
 const SHOWN = new Set(['desk-open', 'site-open', 'site-key', 'handover', 'switch-on', 'withdraw-site', 'withdraw-desk', 'bind', 'file']);
 
 /** The step's state from the chain reads and the saved transactions, with the recovery lock: { state, text, amount }. */
@@ -593,7 +644,7 @@ function baseState(id) {
       return st('ready', 'Undone by the desk owner\'s retire(to) alone, which ends that desk.', 0n);
     case 'switch-on':
       if (!S.desk || c.siteOpened !== true || !(c.siteKey && c.siteKey.usable)) return st('not-yet', 'Steps 7 and 8 come before this one.', 0n);
-      if (c.siteOf && c.siteOf.on && lower(c.siteOf.holder) === S.account) return st('done', `Site ${c.siteEp} is on, floor ${okb(c.siteOf.floor)}.`, 0n);
+      if (c.siteOf && c.siteOf.on && lower(c.siteOf.holder) === S.account && c.siteOf.floor === FLOOR && lower(c.siteOf.circuits) === CFG.processor && c.siteOf.tokenId === siteId) return st('done', `Site ${c.siteEp} is on, floor ${okb(c.siteOf.floor)}.`, 0n);
       return st('ready', `Floor ${okb(FLOOR)}.`, 0n);
     case 'consent':
       if (!S.desk || c.siteOpened !== true) return st('not-yet', 'Step 8 comes before this one.', 0n);
@@ -601,7 +652,7 @@ function baseState(id) {
       return st('ready', '', 0n);
     case 'fund': {
       const v = c.accepting ? 3n * c.accepting.floor : null;
-      if (V.fund) return st('done', `Sent in ${okTxs('fund')[0].hash}.`, v);
+      if (V.fund) return st('done', `Sent in ${(okTxs('fund').find((t) => t.to === visitorNow()) || okTxs('fund')[0]).hash}.`, v);
       if (!(c.siteOf && c.siteOf.on)) return st('not-yet', 'The site is switched on in step 10.', v);
       return st('ready', '', v);
     }
@@ -776,9 +827,16 @@ async function planFor(id, snap) {
             rateInterval: CFG.desk.rateInterval, codeLength: CFG.codeRule.length, prefixLength: CFG.codeRule.prefixLength, prefix: CFG.codeRule.prefix,
           }),
         }),
-        after: async (rc) => {
+        // the nonce of the sent creation, from its body on every answering node; a node without it yet is silent
+        verifyReads: (bn, hash) => [['txNonce', async (r) => {
+          const t = await r.call('eth_getTransactionByHash', [hash]);
+          if (t === null || t === undefined) throw new RpcError(0, 'no transaction yet');
+          return hexQty(t.nonce).toString();
+        }]],
+        after: async (rc, vv) => {
           const a = lower(rc.contractAddress || '');
           if (!/^0x[0-9a-f]{40}$/.test(a)) halt('receipt-odd', 'The deploy receipt names no contract address.');
+          if (!deskTied(A, BigInt(vv.txNonce), a)) halt('receipt-odd', `The deploy receipt names ${a}, but this account's creation at nonce ${vv.txNonce} makes ${createAddress(A, BigInt(vv.txNonce))}. The flow stops here.`);
           try {
             await deskReadBack(a, A, deskId);
           } catch (e) {
@@ -790,12 +848,16 @@ async function planFor(id, snap) {
           }
           S.desk = a;
           S.deskTokenId = deskId;
+          S.deskNonce = BigInt(vv.txNonce);
           return `Desk ${a}, read back as deployed.`;
         },
       };
     }
     case 'handover': {
       if (!D) return { notYet: 'The desk is deployed and read back in step 8.' };
+      // the hand-over tie: the desk is the address the frozen snapshot's account creates at the saved deploy's nonce
+      // (its body confirmed on every node), never a contract a receipt alone names
+      if (!deskTied(A, snap.deskNonce, D)) throw new Stop('desk-untied', `The desk ${D} is not the contract this account's deploy at nonce ${snap.deskNonce} creates. Nothing was sent.`);
       await deskReadBack(D, A, deskId); // the read-back again, right before the circuit leaves the account
       const reads = [['holder', rAddr(P, callData('ownerOf', deskId))], ['deskCode', rCodeHash(D)], ['deskTokenId', rUint(D, SEL.deskTokenId)]];
       const pre = await readVia(rpc, reads);
@@ -819,8 +881,17 @@ async function planFor(id, snap) {
         ['holder', rAddr(P, callData('ownerOf', siteId))],
         ['minPostage', rUint(D, SEL.minPostage)],
         ['siteEp', siteEpRead],
+        ['siteOf', async (r) => { const x = decode.siteOf(await ec(r, D, callData('siteOf', await siteEpRead(r)))); return `${x.on} ${lower(x.holder)} ${x.floor} ${lower(x.circuits)} ${x.tokenId}`; }],
       ];
       const pre = await readVia(rpc, reads);
+      // done when the desk's entry for the site is the whole target on every answering node: on, held by this account,
+      // the session floor, this processor, the site circuit
+      const target = `true ${A} ${FLOOR} ${P} ${siteId}`;
+      if (pre.siteOf === target) { // guard: switch-on is done from siteOf
+        const { line } = await onNodes(reads, pre);
+        return { done: `Site ${pre.siteEp} is on for this account at the floor ${okbWei(FLOOR)} with circuit #${siteId} (${line}). Nothing was sent.` };
+      }
+      if (pre.siteOf !== target && pre.siteOf.startsWith('true ')) throw new Stop('switch-refused', `The desk reads the site as on with another entry (${pre.siteOf}), not on for this account at the floor ${okbWei(FLOOR)} with circuit #${siteId}. It is not switched again from here. Nothing was sent.`);
       if (pre.site !== `true ${A} true`) return { notYet: `The site must be opened, held by this account and have a usable key (reads ${pre.site}).` };
       if (pre.holder !== A) return { notYet: `Site circuit #${siteId} is held by ${pre.holder}.` };
       if (FLOOR < BigInt(pre.minPostage)) throw new Stop('switch-refused', `The floor ${okb(FLOOR)} is below the desk minimum ${okb(BigInt(pre.minPostage))}. Nothing was sent.`);
@@ -862,8 +933,8 @@ async function planFor(id, snap) {
     }
     case 'fund': {
       if (!D || siteId === undefined) return { notYet: 'The site is switched on in step 10.' };
-      if (snap.V.fund) return { done: `The visitor was funded in ${okTxs('fund')[0].hash}. It is not paid again. Nothing was sent.` };
       const visitor = checksummedOrNull($('visitor').value);
+      if (snap.V.fund) return { done: `The visitor was funded in ${(okTxs('fund').find((t) => t.to === visitor) || okTxs('fund')[0]).hash}. It is not paid again. Nothing was sent.` };
       if (!visitor) return { notYet: 'Paste the visitor account in its checksummed form (mixed case, EIP-55).' };
       if (visitor === A) return { notYet: 'The visitor account must be another account than this one.' };
       const reads = [
@@ -1214,10 +1285,10 @@ async function sendStep(id, plan, snap) {
   hash = lower(hash);
   S.pending.push({ hash, kind: step.kind });
   // the wallet has sent: a hash this browser cannot store stops the page, so no later click can send the step again
-  try { saveHash(hash); } catch (e) { halt('stopped', `Transaction ${hash} was sent, but this browser could not store its hash (${msgOf(e)}). Nothing more is sent from this page. Keep the hash, and paste it after a reload.`); } // guard: a hash that cannot be stored stops the page
+  try { saveHash(hash, cv.accountNonce); } catch (e) { halt('stopped', `Transaction ${hash} was sent, but this browser could not store its hash (${msgOf(e)}). Nothing more is sent from this page. Keep the hash, and paste it after a reload.`); } // guard: a hash that cannot be stored stops the page
   setRow(id, 'pending', `Sent ${hash}. Waiting for X Layer to include it. It is not sent again.`);
   const receipt = await waitForReceipt(hash);
-  if (!receipt) throw new Stop('pending', `Transaction ${hash} is not included yet, or the node could not tell. It is not sent again. Read the chain again later.`);
+  if (!receipt) throw new Stop('pending', `Transaction ${hash} is not included yet, or the node could not tell. It is not sent again. Press "Read the chain again" in a minute: the step then reads as done from its saved hash, or as pending.`);
   try {
     return await verify(plan, tx, cv, hash, receipt, snap);
   } catch (e) {
@@ -1234,7 +1305,7 @@ async function verify(plan, tx, cv, hash, receipt, snap) {
     ['receipt', async (r) => receiptKey(await r.call('eth_getTransactionReceipt', [hash]))],
     ['before', rBalance(snap.account, q(bn - 1n))],
     ['after', rBalance(snap.account, q(bn))],
-    ...(plan.verifyReads ? plan.verifyReads(bn) : []),
+    ...(plan.verifyReads ? plan.verifyReads(bn, hash) : []),
   ];
   const { values, line } = await onNodes(reads, null);
   // the receipt the callbacks read (logs, contract address) is the one every answering node reported
@@ -1274,13 +1345,20 @@ async function runStep(id) {
     if (S.stopped) throw new Stop('stopped', `A check after an earlier send failed: ${S.stopped} Nothing more is sent from this page. Reload it to read the chain again.`);
     if (!S.account) throw new Stop('no-wallet', 'Connect the wallet before any step.');
     await refresh();
-    if (S.unknown.length) throw new Stop('pending-blocks', `Saved transaction ${S.unknown[0]} is not known to the node, or is not a step of this console. Nothing is sent until it is looked up on the explorer.`);
+    if (S.unknown.length) {
+      const u = S.unknown[0];
+      const kept = savedNonces()[u];
+      // a lost hash: set aside once its nonce is used (loadSaved); a hash of another build: the session's console file
+      throw new Stop('pending-blocks', S.lost.includes(u)
+        ? `Saved transaction ${u}${kept === undefined ? ' (no nonce kept with it)' : ` (nonce ${kept})`} is not known to any node that answered. A transaction that is not mined can still be, so nothing is sent while its nonce is unused. If your wallet still shows it, cancel it there, or send 0 OKB from this account to itself; once that is mined, read the chain again: the hash is set aside, and the new transaction's hash can be pasted below.`
+        : `Saved transaction ${u} is known to the node but is not a step this console build recognises. Open the console file this session started with (its build fingerprint is at the foot of the page) and read the chain again. Nothing is sent until then.`);
+    }
     if (S.pending.length) throw new Stop('pending-blocks', `Transaction ${S.pending[0].hash} is still pending. No step is sent while a saved transaction is pending. Wait for it, then read the chain again.`); // guard: a pending saved hash blocks a resend
     const lk = S.gate ? S.gate.lock(id) : 'The account has not been read yet, so every step is locked.';
     if (lk) throw new Stop('locked', lk); // guard: the recovery lock holds every send
     // the snapshot this click works from, taken inside the step lock (S.busy): no read, refresh or paste changes it
     const snap = Object.freeze({
-      account: S.account, provider: S.provider, chain: S.chain, ids: S.ids.slice(), tapeIds: S.tapeIds.slice(), desk: S.desk, V: S.gate.V,
+      account: S.account, provider: S.provider, chain: S.chain, ids: S.ids.slice(), tapeIds: S.tapeIds.slice(), desk: S.desk, deskNonce: S.deskNonce, V: S.gate.V,
     });
     const plan = await planFor(id, snap);
     if (plan.done) throw new Stop('already-done', plan.done);
@@ -1324,7 +1402,7 @@ async function onPaste() {
     await onNodes([[h, savedKeyOn(h)]], { [h]: savedKey(tx, r) }); // guard: a pasted hash is confirmed on every node
     const c = classify(tx);
     if (!c) throw new Stop('paste-bad', `Transaction ${h} is not a step of this console sent from ${S.account}.`);
-    saveHash(h);
+    saveHash(h, hexQty(tx.nonce).toString());
     await refresh();
     setStatus('paste-ok', `Transaction ${h} (${c.kind}) is saved and read on every node that answered.${S.lock ? ` ${S.lock}` : ''}`);
   } catch (e) {
@@ -1435,6 +1513,20 @@ async function onFile() {
 
 // ------------------------------------------------------------------ start
 
+// Sessions 2 and 3 open the session 1 console file, because recognition depends on its creation code and
+// configuration. A file cannot hold its own sha256 (that is in the build log), so the page shows the sha256 of the two
+// blocks it is made of, computed here from its own bytes: the configuration (with the creation code) and the code.
+function buildFingerprint() {
+  try {
+    const conf = sha256Hex(utf8($('fd-config').textContent));
+    const el = document.getElementById('fd-code');
+    const code = el ? sha256Hex(Uint8Array.from(atob(el.textContent.trim()), (ch) => ch.charCodeAt(0))) : 'none';
+    return `Build fingerprint: configuration sha256 ${conf}, code block sha256 ${code}. Sessions 2 and 3 open the file whose fingerprint session 1 recorded.`;
+  } catch (e) {
+    return `Build fingerprint unknown (${msgOf(e)}).`;
+  }
+}
+
 window.addEventListener('eip6963:announceProvider', (ev) => addProvider(ev.detail && ev.detail.info, ev.detail && ev.detail.provider));
 window.dispatchEvent(new Event('eip6963:requestProvider'));
 for (const s of STEPS) {
@@ -1462,7 +1554,7 @@ $('paste-use').addEventListener('click', onPaste);
 $('file-pick').addEventListener('change', onFile);
 $('file-sha').addEventListener('input', render);
 $('months').addEventListener('input', render);
-$('foot-addresses').textContent = `Processor ${CFG.processor}. Opener ${CFG.opener}. Hub ${CFG.hub}. Factory ${CFG.factory}. DomainBinding ${CFG.binding}. SiteRegistry ${CFG.registry}. Chain ${CFG.chainId}. Desk creation code keccak256 ${CFG.creationKeccak || 'none in this build'}.`;
+$('foot-addresses').textContent = `Processor ${CFG.processor}. Opener ${CFG.opener}. Hub ${CFG.hub}. Factory ${CFG.factory}. DomainBinding ${CFG.binding}. SiteRegistry ${CFG.registry}. Chain ${CFG.chainId}. Desk creation code keccak256 ${CFG.creationKeccak || 'none in this build'}. ${buildFingerprint()}`;
 if (CFG.test) {
   $('test-label').textContent = CFG.test;
   $('test-label').hidden = false;

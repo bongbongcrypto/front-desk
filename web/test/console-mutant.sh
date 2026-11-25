@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Mutant builds of the owner console. Each mutant takes out one guard of web/src/console.js (one substitution that must
-# match exactly once) and is built with the same config and artifact as the real console into
+# Mutant builds of the owner console. Each mutant takes out one guard of web/src/console.js or of the file named as its
+# fifth argument (one substitution that must match exactly once) and is built with the same config and artifact as the real console into
 # web/dist/console-mutants/<id>.html. web/test/console-journey.mjs runs each one at its probe's point, inside an anvil
-# snapshot, before the real console, and fails unless the probe catches it with its own message. The l1Fee mutant
-# takes the l1Fee term out of the expected balance drop, and its unit test in console.test.mjs must fail with its own
-# assertion message. Every file is restored after every mutant. GitHub Actions only.
+# snapshot, before the real console, and fails unless the probe catches it with its own message. The unit mutants (the
+# l1Fee term of the expected balance drop, and the round 3 recognition rules) each take out one guard, and the named
+# unit test in console.test.mjs must fail with its own assertion message. Every file is restored after every mutant.
+# GitHub Actions only.
 #   ARTIFACT=out/FrontDesk.sol/FrontDesk.json bash web/test/console-mutant.sh
 set -euo pipefail
 
@@ -13,7 +14,7 @@ CFG=web/console.config.json
 DIR=web/dist/console-mutants
 OUT=web/test/out/console-mutant
 mkdir -p "$DIR" "$OUT"
-FILES=(web/src/console.js web/src/console-abi.js)
+FILES=(web/src/console.js web/src/console-abi.js web/src/console-recognise.js)
 keep() { echo "$RUNNER_TEMP/console-mutant-orig.$(echo "$1" | tr / _)"; }
 for f in "${FILES[@]}"; do cp "$f" "$(keep "$f")"; done
 restore() { for f in "${FILES[@]}"; do cp "$(keep "$f")" "$f"; done; }
@@ -39,10 +40,10 @@ PY
 
 real_sha=$(node -e 'const fs=require("fs");console.log(require("crypto").createHash("sha256").update(fs.readFileSync("web/dist/console.html")).digest("hex"))')
 
-# build ID PROBE OLD NEW: a console build with one guard taken out, caught in the journey by PROBE
+# build ID PROBE OLD NEW [FILE]: a console build with one guard taken out, caught in the journey by PROBE
 build() {
   local id=$1 probe=$2
-  mutate web/src/console.js "$3" "$4"
+  mutate "${5:-web/src/console.js}" "$3" "$4"
   node web/build.mjs --page console --config "$CFG" --artifact "$ART" --out "$DIR/$id.html" > /dev/null
   restore
   local sha
@@ -86,7 +87,7 @@ build node-nand node-nand-forged \
 build connect-busy click-during-connect \
   "document.body.dataset.wallet = 'connected'; // guard" "document.body.dataset.wallet = 'connected'; S.busy = false; // mutant"
 build store-fails storage-write-fails \
-  "try { saveHash(hash); } catch (e) { halt('stopped'" "saveHash(hash); if (false) { halt('stopped'"
+  "try { saveHash(hash, cv.accountNonce); } catch (e) { halt('stopped'" "saveHash(hash, cv.accountNonce); if (false) { halt('stopped'"
 build receipt-key receipt-forged-once \
   'if (receiptKey(receipt) !== values.receipt) halt(' 'if (false) halt('
 build receipt-nodes deploy-receipt-forged \
@@ -124,22 +125,38 @@ build desk-unread desk-readback-disagrees \
   '  if (S.deskUnread) return' '  if (false) return'
 build consent-endpoint consent-elsewhere \
   't.tid === siteId && t.ep === S.deskEp' 't.tid === siteId'
+# review round 3: switch-on done from siteOf, the funding recipient, the hand-over tie (the honest node silent in its
+# probe, so the node rule gives no credit)
+build switch-done switch-on-again \
+  'if (pre.siteOf === target) { // guard: switch-on is done from siteOf' 'if (false) { // mutant'
+build fund-recipient fund-elsewhere \
+  "Boolean(visitor) && txs.some((t) => t.ok && t.kind === 'fund' && t.to === lower(visitor))" "txs.some((t) => t.ok && t.kind === 'fund')" \
+  web/src/console-recognise.js
+build desk-tie desk-twin-silent \
+  "typeof nonce === 'bigint' && lower(address) === createAddress(account, nonce)" 'true'
 note "console mutants: $BUILT built into $DIR"
 
-# the l1Fee term of the expected balance drop: its unit test must fail with its own assertion message
-echo "::group::mutant l1-fee (unit test)"
-python3 -I - web/src/console-abi.js 'BigInt(value) + gas + l1 - BigInt(received)' 'BigInt(value) + gas - BigInt(received)' <<'PY'
-import pathlib, sys
-p = pathlib.Path(sys.argv[1]); s = p.read_text()
-if s.count(sys.argv[2]) != 1: sys.exit('l1-fee mutant: substitution did not match exactly once')
-p.write_text(s.replace(sys.argv[2], sys.argv[3])); print('mutated', p)
-PY
-if node --test --test-reporter=tap --test-name-pattern='l1Fee above 0 is in the expected drop' web/test/console.test.mjs > "$OUT/l1-fee.log" 2>&1; then
-  cat "$OUT/l1-fee.log"; echo "mutant l1-fee: the unit test passed with the l1Fee term taken out: the check does not bite"; exit 1
-fi
-SAYS='the l1Fee of a fake receipt is part of the expected balance drop'
-grep -q 'not ok .*l1Fee above 0 is in the expected drop' "$OUT/l1-fee.log" || { cat "$OUT/l1-fee.log"; echo "mutant l1-fee: the run failed, but not on the named test"; exit 1; }
-grep -F -q -- "$SAYS" "$OUT/l1-fee.log" || { cat "$OUT/l1-fee.log"; echo "mutant l1-fee: the named test failed, but not with: $SAYS"; exit 1; }
-restore
-note "console mutant l1-fee caught by the unit test 'l1Fee above 0 is in the expected drop': $(grep -F -m1 -- "$SAYS" "$OUT/l1-fee.log" | sed 's/^ *//')"
-echo "::endgroup::"
+# unit ID FILE TEST OLD NEW SAYS: one guard taken out of FILE; the unit test named TEST must fail with SAYS
+unit() {
+  local id=$1 file=$2 name=$3 says=$6
+  echo "::group::mutant $id (unit test)"
+  mutate "$file" "$4" "$5"
+  if node --test --test-reporter=tap --test-name-pattern="$name" web/test/console.test.mjs > "$OUT/$id.log" 2>&1; then
+    cat "$OUT/$id.log"; echo "mutant $id: the unit test passed with its guard taken out: the check does not bite"; exit 1
+  fi
+  grep -q "not ok .*$name" "$OUT/$id.log" || { cat "$OUT/$id.log"; echo "mutant $id: the run failed, but not on the named test"; exit 1; }
+  grep -F -q -- "$says" "$OUT/$id.log" || { cat "$OUT/$id.log"; echo "mutant $id: the named test failed, but not with: $says"; exit 1; }
+  restore
+  note "console mutant $id caught by the unit test '$name': $(grep -F -m1 -- "$says" "$OUT/$id.log" | sed 's/^ *//')"
+  echo "::endgroup::"
+}
+
+# the l1Fee term of the expected balance drop
+unit l1-fee web/src/console-abi.js 'l1Fee above 0 is in the expected drop' 'BigInt(value) + gas + l1 - BigInt(received)' 'BigInt(value) + gas - BigInt(received)' 'the l1Fee of a fake receipt is part of the expected balance drop'
+# review round 3: the recognition rules
+unit bind-valued web/src/console-recognise.js 'a bind with a fee above 0 is recognised' 'if (to === lower(f.binding) && s === SEL.bind) {' 'if (to === lower(f.binding) && s === SEL.bind && value === 0n) {' 'a bind that paid a fee is the console bind'
+unit history-order web/src/console-recognise.js 'a history out of order or with an unrecognised transaction fixes no role' "if (!later) return false; // guard: the steps stand in the console's order" 'if (!later) continue; // mutant' 'a history out of order is not complete'
+unit history-nonces web/src/console-recognise.js 'a history out of order or with an unrecognised transaction fixes no role' 'if (BigInt(byNonce.length) !== nonce || byNonce.some((t, i) => t.nonce !== BigInt(i))) return false; // guard: every nonce once' '// mutant: the nonces are not counted' 'a transaction outside the saved list leaves the history incomplete'
+unit cancel-noop web/src/console-recognise.js 'a wallet cancel closes the history' "if (to === A) return value === 0n ? out('cancel') : null; // guard: a wallet cancel is a no-op" 'if (to === A) return null; // mutant' 'a self-transfer of 0 with empty calldata is a wallet cancel'
+unit lost-forget web/src/console-recognise.js 'a lost hash is set aside once its nonce is used' "known[h] === 'true' && nonces[h] !== undefined && BigInt(accountNonce) > BigInt(nonces[h])" "known[h] === 'true'" 'a hash whose nonce is not used yet is kept'
+note "console unit mutants: 6 caught"

@@ -10,8 +10,9 @@ import { fileURLToPath } from 'node:url';
 import {
   SEL, TOPICS, callData, encodeArgs, deskArgs, consentPayload, checksum, checksummedOrNull, expectedDrop, FeeUnknown,
   mintedTokenIds, withdrawnAmount, chunksOf, CHUNK, decodeFileInfo, dynAt, bytesOf, hexOf, utf8, siteName, NETLIST,
-  XLAYER_CHAIN_BIT, sha256Hex,
+  XLAYER_CHAIN_BIT, sha256Hex, createAddress,
 } from '../src/console-abi.js';
+import { classifyTx, fundedTo, historyComplete, lostToForget } from '../src/console-recognise.js';
 import { word } from '../src/abi.js';
 import { copyProblems } from '../build.mjs';
 
@@ -150,7 +151,118 @@ test('file chunks and the registry answers', () => {
 });
 
 test('console sources and config pass the copy rules', () => {
-  for (const f of ['web/src/console.js', 'web/src/console-abi.js', 'web/src/console.html', 'web/console.config.json']) {
+  for (const f of ['web/src/console.js', 'web/src/console-abi.js', 'web/src/console-recognise.js', 'web/src/console.html', 'web/console.config.json']) {
     assert.deepEqual(copyProblems(fs.readFileSync(path.join(ROOT, f), 'utf8')), [], f);
   }
+});
+
+// ------------------------------------------------------------------ round 3: recognition by the session facts
+
+// the CREATE address keccak(rlp([sender, nonce]))[12:]: the four published vectors of this sender (nonces 0 to 3) and
+// the RLP length edges, computed by a separate keccak reference; CI also checks it against cast compute-address
+test('desk creation address vectors at the nonce length edges', () => {
+  const S0 = '0x6ac7ea33f8831ea9dcc53393aaa88b25a785dbf0';
+  const want = {
+    0: '0xcd234a471b72ba2f1ccf0a70fcaba648a5eecd8d', 1: '0x343c43a37d37dff08ae8c4a11544c718abb4fcf8',
+    2: '0xf778b86fa74e846c4f0a1fbd1335fe81c00a0c91', 3: '0xfffd933a0bc612844eaf0c6fe3e5b8e9b6c1d19c',
+    127: '0x06d9a77f5e4b311bae8d559db9cdb4df94104aa0', 128: '0x08e190dcb7b73f5fcdabb43e102215c83659a76d',
+    255: '0x3ef7c1a519e4b4431e317d7839340e3139b03c65', 256: '0x3837c1ae70354f670550c746580199ac6a73cb0a',
+    65536: '0xf666a819b370d38f44f2573464da3fba8479b917',
+  };
+  for (const [n, a] of Object.entries(want)) {
+    assert.equal(createAddress(S0, BigInt(n)), a, `nonce ${n}`);
+    assert.equal(createAddress('0x' + S0.slice(2).toUpperCase(), Number(n)), a, `nonce ${n}, upper case sender`);
+  }
+  assert.throws(() => createAddress('0x1234', 0n), /not an address/);
+  assert.throws(() => createAddress(S0, -1n), /nonce out of range/);
+});
+
+const OP = '0x' + 'a1'.repeat(20);
+const HUB = '0x' + 'a2'.repeat(20);
+const BD = '0x' + 'a3'.repeat(20);
+const RG = '0x' + 'a4'.repeat(20);
+const TR = '0x' + 'a5'.repeat(20);
+const P = '0x' + 'a6'.repeat(20);
+const VIS = '0x' + 'b7'.repeat(20);
+const F = {
+  account: A, processor: P, opener: OP, hub: HUB, binding: BD, registry: RG, transistors: TR, nandId: 0n,
+  creationCode: '0x6080604052', consent: '{"v":1}', floorWei: '500000000000000', cpuIndex: 12,
+  desk: { shareBps: 2000, minPostageWei: '500000000000000', rateInterval: 60 },
+  codeRule: { length: 295, prefixLength: 242, prefix: '0x' + 'f5'.repeat(32) },
+};
+const tx = (to, input, value = 0n) => ({ to, input, value: '0x' + value.toString(16) });
+const DESK_ID = 41n;
+const SITE_ID = 42n;
+
+test('a bind with a fee above 0 is recognised', () => {
+  const data = callData('bind', utf8(siteName(SITE_ID, 12)), B, 3n);
+  const c = classifyTx(tx(BD, data, 10n ** 15n), F);
+  assert.equal(c && c.kind, 'bind', 'a bind that paid a fee is the console bind');
+  assert.equal(c.tid, SITE_ID);
+  assert.equal(c.container, B);
+  assert.equal(classifyTx(tx(BD, data, 0n), F).kind, 'bind', 'a bind with a fee of 0 too');
+  assert.equal(classifyTx(tx(BD, callData('bind', utf8(siteName(SITE_ID, 13)), B, 3n), 0n), F), null, 'a name of another processor index is not');
+  assert.equal(classifyTx(tx(OP, data, 0n), F), null, 'a bind to another contract is not');
+});
+
+test('the funding counts when it went to the visitor', () => {
+  const c = classifyTx(tx(VIS, '0x', 1500000000000000n), F);
+  assert.equal(c && c.kind, 'fund');
+  assert.equal(classifyTx(tx(B, '0x', 7n), F).kind, 'fund', 'the paid value is not compared');
+  const txs = [{ ...c, ok: true }];
+  assert.equal(fundedTo(txs, VIS), true, 'a funding to the visitor is step 12');
+  assert.equal(fundedTo(txs, '0x' + 'c3'.repeat(20)), false, 'a funding to another address is not step 12');
+  assert.equal(fundedTo(txs, null), false, 'no visitor in the field, no step 12');
+  assert.equal(fundedTo([{ ...c, ok: false }], VIS), false, 'a failed funding is not step 12');
+});
+
+test('the deploy is recognised with its desk circuit and refused for another owner', () => {
+  const args = (owner) => deskArgs({ hub: HUB, owner, circuits: P, tokenId: DESK_ID, shareBps: 2000, minPostage: '500000000000000', rateInterval: 60, codeLength: 295, prefixLength: 242, prefix: F.codeRule.prefix });
+  const c = classifyTx({ to: null, input: F.creationCode + args(A), value: '0x0' }, F);
+  assert.equal(c && c.kind, 'deploy');
+  assert.equal(c.tid, DESK_ID, 'the desk circuit is word 3 of the constructor');
+  assert.equal(classifyTx({ to: null, input: F.creationCode + args(B), value: '0x0' }, F), null, 'a desk for another owner is not this console deploy');
+  assert.equal(classifyTx({ to: null, input: '0x6080604053' + args(A), value: '0x0' }, F), null, 'another creation code is not');
+});
+
+// a history of the console's steps 1 to 12 and two later ones, nonces 0 to 13; `cancelAt` puts a wallet cancel at
+// that place; the desk is the creation address of the deploy's nonce
+function history({ cancelAt = -1 } = {}) {
+  const k = [['mint'], ['tapeout', DESK_ID], ['open', DESK_ID], ['mint'], ['tapeout', SITE_ID], ['open', SITE_ID], ['key', SITE_ID], ['deploy', DESK_ID], ['handover', DESK_ID], ['switch-on', SITE_ID], ['consent', SITE_ID], ['fund'], ['withdraw-site'], ['bind', SITE_ID]];
+  if (cancelAt >= 0) k.splice(cancelAt, 0, ['cancel']);
+  const txs = k.map(([kind, tid], i) => ({ kind, ok: true, nonce: BigInt(i), ...(tid === undefined ? {} : { tid }) }));
+  const desk = createAddress(A, txs.find((t) => t.kind === 'deploy').nonce);
+  for (const t of txs) {
+    if (t.kind === 'handover') t.desk = desk;
+    if (t.kind === 'switch-on' || t.kind === 'withdraw-site') t.to = desk;
+    if (t.kind === 'fund') t.to = VIS;
+  }
+  return txs;
+}
+
+test('a history out of order or with an unrecognised transaction fixes no role', () => {
+  const h = history();
+  assert.equal(historyComplete(h, 14n, A), true, 'the console history in its order is complete');
+  const swapped = h.map((t) => (t.kind === 'key' ? { ...t, nonce: 7n } : t.kind === 'deploy' ? { ...t, nonce: 6n } : t));
+  assert.equal(historyComplete(swapped, 14n, A), false, 'a history out of order is not complete');
+  const gap = h.map((t) => (t.nonce >= 5n ? { ...t, nonce: t.nonce + 1n } : t));
+  assert.equal(historyComplete(gap, 15n, A), false, 'an unrecognised transaction between the steps leaves the history incomplete');
+  assert.equal(historyComplete(h, 15n, A), false, 'a transaction outside the saved list leaves the history incomplete');
+  const twin = h.map((t) => (t.kind === 'handover' ? { ...t, desk: '0x' + 'c3'.repeat(20) } : t));
+  assert.equal(historyComplete(twin, 14n, A), false, 'a hand-over to another address than the deploy creates is not the console history');
+  assert.equal(historyComplete(h, null, A), false, 'an unknown nonce is not complete');
+});
+
+test('a wallet cancel closes the history', () => {
+  const c = classifyTx(tx(A, '0x', 0n), F);
+  assert.equal(c && c.kind, 'cancel', 'a self-transfer of 0 with empty calldata is a wallet cancel');
+  assert.equal(classifyTx(tx(A, '0x', 1n), F), null, 'a self-transfer with a value is not a step');
+  const h = history({ cancelAt: 5 });
+  assert.equal(historyComplete(h, BigInt(h.length), A), true, 'a history with a wallet cancel in it is complete');
+});
+
+test('a lost hash is set aside once its nonce is used', () => {
+  const [h1, h2, h3, h4] = ['01', '02', '03', '04'].map((b) => '0x' + b.repeat(32));
+  const got = lostToForget([h1, h2, h3, h4], { [h1]: 'true', [h2]: 'true', [h3]: 'false', [h4]: 'true' }, '5', { [h1]: '4', [h2]: '5', [h3]: '1' });
+  assert.deepEqual(got, [h1], 'a hash whose nonce is not used yet is kept');
 });

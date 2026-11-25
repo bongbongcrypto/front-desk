@@ -168,6 +168,24 @@ export function checksummedOrNull(text) {
   return checksum(t) === t ? t.toLowerCase() : null;
 }
 
+/** The address a contract creation sent by `account` at `nonce` makes: the last 20 bytes of keccak256(rlp([account,
+ *  nonce])). The nonce in rlp: 0 is the empty string (0x80), 1 to 127 is that one byte, a larger one is its big-endian
+ *  bytes after the prefix 0x80 plus their count. The list is always under 56 bytes, so its prefix is 0xc0 plus its
+ *  length. The CI cross-check compares this with cast compute-address. */
+export function createAddress(account, nonce) {
+  if (typeof account !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(account)) throw new Error('not an address');
+  let n = BigInt(nonce);
+  if (n < 0n || n >= 1n << 64n) throw new Error('nonce out of range');
+  const nb = [];
+  while (n > 0n) {
+    nb.unshift(Number(n & 0xffn));
+    n >>= 8n;
+  }
+  const nonceRlp = nb.length === 0 ? [0x80] : nb.length === 1 && nb[0] < 0x80 ? nb : [0x80 + nb.length, ...nb];
+  const body = [0x94, ...bytesOf(account.toLowerCase()), ...nonceRlp];
+  return '0x' + hexOf(keccak_256(Uint8Array.from([0xc0 + body.length, ...body])).subarray(12));
+}
+
 // ------------------------------------------------------------------ receipts
 
 const isHex = (v) => typeof v === 'string' && /^0x[0-9a-fA-F]+$/.test(v);

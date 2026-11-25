@@ -58,13 +58,13 @@ jobs:
       - name: Parse (JavaScript, shell, JSON)
         run: |
           set -euo pipefail
-          for f in web/src/console.js web/src/console-abi.js web/src/abi.js web/src/rpc.js web/build.mjs web/test/console.test.mjs web/test/console-crosscheck.test.mjs web/test/console-journey.mjs; do
+          for f in web/src/console.js web/src/console-abi.js web/src/console-recognise.js web/src/abi.js web/src/rpc.js web/build.mjs web/test/console.test.mjs web/test/console-crosscheck.test.mjs web/test/console-journey.mjs; do
             node --check "$f"
           done
           bash -n web/test/console-mutant.sh
           bash -n web/test/anvil-start.sh
           node -e 'for (const f of ["web/console.config.json", "k1/config.json"]) JSON.parse(require("fs").readFileSync(f, "utf8")); console.log("JSON parses")'
-      - name: Unit tests (console helpers, l1Fee term, copy rules)
+      - name: Unit tests (console helpers, l1Fee term, recognition rules, desk address, copy rules)
         run: node --test web/test/console.test.mjs
       - name: Page builds are byte-identical to main 47c7ead
         run: |
@@ -102,7 +102,7 @@ jobs:
             --fork-retries 5 --fork-retry-backoff 2000 -vv
           test -s k1/out/session1.json
           cat k1/out/session1.json | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Cross-check console selectors, topics and calldata against forge inspect and cast
+      - name: Cross-check console selectors, topics, calldata and the desk address against forge inspect and cast
         env:
           REQUIRE_FOUNDRY: '1'
         run: node --test web/test/console-crosscheck.test.mjs
@@ -121,7 +121,7 @@ jobs:
             fs.writeFileSync("web/test/out/replace.config.json", JSON.stringify(c, null, 2));
           '
           node web/build.mjs --config web/test/out/replace.config.json --out web/dist/test-replace/index.html | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Mutant builds (one guard out each) and the l1Fee unit mutant
+      - name: Mutant builds (one guard out each) and the unit mutants
         env:
           ARTIFACT: out/FrontDesk.sol/FrontDesk.json
         run: bash web/test/console-mutant.sh

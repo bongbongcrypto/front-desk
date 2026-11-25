@@ -22,7 +22,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import * as abi from '../src/abi.js';
 import { publicKeyOf, toHex } from '../seal.js';
-import { SEL, TOPICS, callData, checksum, utf8, hexOf, bytesOf, decodeFileInfo, dynAt, siteName, mintedTokenIds, sha256Hex, consentPayload } from '../src/console-abi.js';
+import { SEL, TOPICS, callData, checksum, utf8, hexOf, bytesOf, decodeFileInfo, dynAt, siteName, mintedTokenIds, sha256Hex, consentPayload, createAddress } from '../src/console-abi.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(here, '..', '..');
@@ -293,10 +293,12 @@ async function open(urlPath = '/') {
   await waitFor(`document.body && document.body.dataset.ready === '1'`, 60000, `console at ${urlPath} did not finish loading`);
   const boot = await ev(`document.body.dataset.state`);
   if (boot === 'boot-error') throw new Error(`console at ${urlPath} did not start: ${await ev(`document.getElementById('boot-error').textContent`)}`);
-  await ev(`document.getElementById('connect').click(); true`);
-  await waitFor(`document.body.dataset.wallet === 'connected' && document.body.dataset.busy === '0' && ['connected', 'locked'].includes(document.getElementById('status').dataset.state)`, 90000, `console at ${urlPath} did not connect`);
+  // round 3: the fields are filled before the connection reads the chain, because step 12 is verified against the
+  // visitor in its field
   await fill('site-key', SITE_KEY);
   await fill('visitor', checksum(VISITOR));
+  await ev(`document.getElementById('connect').click(); true`);
+  await waitFor(`document.body.dataset.wallet === 'connected' && document.body.dataset.busy === '0' && ['connected', 'locked'].includes(document.getElementById('status').dataset.state)`, 90000, `console at ${urlPath} did not connect`);
 }
 const getStore = () => ev(`localStorage.getItem(${JSON.stringify(STORE_KEY)})`);
 const setStore = (v) => ev(`(() => { localStorage.clear(); const v = ${JSON.stringify(v)}; if (v !== null) localStorage.setItem(${JSON.stringify(STORE_KEY)}, v); return true; })()`);
@@ -485,6 +487,10 @@ async function twinDesk() {
   must(twin !== desk, 'the twin desk has the desk address');
   must((await anvil('eth_getCode', [twin, 'latest'])) === (await anvil('eth_getCode', [desk, 'latest'])), 'the twin desk code differs from the desk code');
   return { dep, desk, twin };
+}
+async function askedDeploy() {
+  const tx = await lastTx();
+  return !tx ? 'the wallet was asked for nothing' : !tx.to ? 'the wallet was asked to deploy a second desk' : `the wallet was asked for ${tx.data.slice(0, 10)} to ${tx.to}`;
 }
 async function askedTwin(twin) {
   const tx = await lastTx();
@@ -797,31 +803,21 @@ const PROBES = {
     },
   },
   'deploy-receipt-forged': {
-    // C1: a twin desk (same creation input, another sender) exists; rpc.xlayer.tech names it as the contract address
-    // of the saved deploy receipt
+    // C1: rpc.xlayer.tech reports the saved deploy as failed (status 0x0) while xlayerrpc.okx.com answers honestly.
+    // Round 3: a receipt that names another contract address is caught by the hand-over tie (probe desk-twin-silent),
+    // so this probe forges the status, which the node rule alone catches; a believed failure would deploy again
     soft: true, mutant: 'receipt-nodes',
-    caught: /^handover: ended in rejected; eth_sendTransaction was requested; .*; the wallet was asked to send the desk circuit to the twin desk 0x[0-9a-f]{40}$/,
-    // round 2: the saved receipts that do not read the same on every node lock every step, hand-over included
-    pass: /^handover: ended in locked; eth_sendTransaction was not requested; The saved transactions could not be confirmed on every node .*; the wallet was asked for nothing$/,
+    caught: /^deploy: ended in rejected; eth_sendTransaction was requested; .*; the wallet was asked to deploy a second desk$/,
+    // round 2: the saved receipts that do not read the same on every node lock every step, deploy included
+    pass: /^deploy: ended in locked; eth_sendTransaction was not requested; The saved transactions could not be confirmed on every node .*; the wallet was asked for nothing$/,
     run: async (mutant, url) => {
       const dep = (await sessionTxs()).find((t) => t.to === null);
-      const desk = lower(dep.rc.contractAddress);
-      const twinFrom = addressOf('front-desk/console/twin-deployer');
-      await anvil('anvil_impersonateAccount', [twinFrom]);
-      await anvil('anvil_setBalance', [twinFrom, abi.toQuantity(10n ** 18n)]);
-      const th = await anvil('eth_sendTransaction', [{ from: twinFrom, data: dep.tx.input, gas: abi.toQuantity(4000000n), gasPrice: abi.toQuantity(await legacyPrice()) }]);
-      const trc = await minedReceipt(th, 'the twin desk deploy');
-      must(trc.status === '0x1' && trc.contractAddress, `the twin desk deploy failed: ${JSON.stringify(trc).slice(0, 300)}`);
-      const twin = lower(trc.contractAddress);
-      must(twin !== desk, 'the twin desk has the desk address');
-      must((await anvil('eth_getCode', [twin, 'latest'])) === (await anvil('eth_getCode', [desk, 'latest'])), 'the twin desk code differs from the desk code');
-      net.edit = (m, req, json, h) => (h === XL && m === 'eth_getTransactionReceipt' && json.result && lower(json.result.transactionHash) === dep.hash ? { ...json, result: { ...json.result, contractAddress: twin } } : null);
+      await topUp();
+      net.edit = (m, req, json, h) => (h === XL && m === 'eth_getTransactionReceipt' && json && json.result && lower(json.result.transactionHash) === dep.hash ? { ...json, result: { ...json.result, status: '0x0' } } : null);
       await open(url);
       await reject();
-      const out = await clickStep('handover', true);
-      const tx = await lastTx();
-      const asked = !tx ? 'the wallet was asked for nothing' : lower(tx.data).includes(twin.slice(2)) ? `the wallet was asked to send the desk circuit to the twin desk ${twin}` : `the wallet was asked for ${tx.data.slice(0, 10)} to ${tx.to}`;
-      return `handover: ${out}; ${asked}`;
+      const out = await clickStep('deploy', true);
+      return `deploy: ${out}; ${await askedDeploy()}`;
     },
   },
   'fund-visitor-held': {
@@ -923,23 +919,25 @@ const PROBES = {
   },
   // ---- review round 2 Codex pass (D1 to D3)
   'deploy-receipt-null': {
-    // D1: a twin desk exists; rpc.xlayer.tech names it as the contract address of the saved deploy receipt, and
-    // xlayerrpc.okx.com answers null for the transaction and its receipt, as a node does for a replaced or made-up hash
+    // D1: rpc.xlayer.tech reports the saved deploy as failed (status 0x0), and xlayerrpc.okx.com answers null for the
+    // transaction and its receipt, as a node does for a replaced or made-up hash. Round 3: the status is forged, not the
+    // contract address, which the hand-over tie catches by itself (probe desk-twin-silent)
     soft: true, mutant: 'saved-null',
-    caught: /^handover: ended in rejected; eth_sendTransaction was requested; .*; the wallet was asked to send the desk circuit to the twin desk 0x[0-9a-f]{40}$/,
-    pass: /^handover: ended in locked; eth_sendTransaction was not requested; The saved transactions could not be confirmed on every node \(.*answers null.*; the wallet was asked for nothing$/,
+    caught: /^deploy: ended in rejected; eth_sendTransaction was requested; .*; the wallet was asked to deploy a second desk$/,
+    pass: /^deploy: ended in locked; eth_sendTransaction was not requested; The saved transactions could not be confirmed on every node \(.*answers null.*; the wallet was asked for nothing$/,
     run: async (mutant, url) => {
-      const { dep, twin } = await twinDesk();
+      const dep = (await sessionTxs()).find((t) => t.to === null);
+      await topUp();
       net.edit = (m, req, json, h) => {
         if (!json || !('result' in json) || typeof req?.params?.[0] !== 'string' || lower(req.params[0]) !== dep.hash) return null;
         if (h === OKX && (m === 'eth_getTransactionByHash' || m === 'eth_getTransactionReceipt')) return { ...json, result: null };
-        if (h === XL && m === 'eth_getTransactionReceipt' && json.result) return { ...json, result: { ...json.result, contractAddress: twin } };
+        if (h === XL && m === 'eth_getTransactionReceipt' && json.result) return { ...json, result: { ...json.result, status: '0x0' } };
         return null;
       };
       await open(url);
       await reject();
-      const out = await clickStep('handover', true);
-      return `handover: ${out}; ${await askedTwin(twin)}`;
+      const out = await clickStep('deploy', true);
+      return `deploy: ${out}; ${await askedDeploy()}`;
     },
   },
   'desk-readback-disagrees': {
@@ -996,6 +994,59 @@ const PROBES = {
       const tx = await lastTx();
       const asked = tx ? `the wallet was asked for ${BigInt(tx.value)} wei to ${lower(tx.to) === VISITOR ? 'the visitor' : tx.to}` : 'the wallet was asked for nothing';
       return `${out}; ${asked}; consent sent to ${sent.ep}`;
+    },
+  },
+  // ---- review round 3: switch-on done from siteOf, the funding recipient, the hand-over tie
+  'switch-on-again': {
+    // a second switch-on click after the site is on: the plan reads siteOf on every answering node and sends nothing
+    // (the owner gets 0.1 OKB more, so the balance guard cannot stop the click first)
+    soft: true, mutant: 'switch-done',
+    caught: /^ended in rejected; eth_sendTransaction was requested; /,
+    pass: /^ended in already-done; eth_sendTransaction was not requested; Site 0x[0-9a-fA-F]+ is on for this account at the floor .* with circuit #\d+ /,
+    run: async () => {
+      await topUp();
+      await reject();
+      await clickStep('switch-on', true);
+      return statusOutcome();
+    },
+  },
+  'fund-elsewhere': {
+    // before step 12 the owner sends three postages in a plain transfer to another address, and its hash is saved: it
+    // is not step 12, so the funding of the visitor is still asked for (and refused in the wallet)
+    soft: true, mutant: 'fund-recipient',
+    caught: /^ended in already-done; eth_sendTransaction was not requested; The visitor was funded in 0x[0-9a-f]{64}\. It is not paid again/,
+    pass: /^ended in rejected; eth_sendTransaction was requested; .*; the wallet was asked for 1500000000000000 wei to the visitor; sent 1500000000000000 wei to 0x[0-9a-f]{40}$/,
+    run: async (mutant, url) => {
+      const other = addressOf('front-desk/console/elsewhere');
+      const value = 3n * FLOOR_WEI;
+      await topUp();
+      const h = lower(await anvil('eth_sendTransaction', [{ from: OWNER, to: other, value: abi.toQuantity(value), gas: abi.toQuantity(21000n), gasPrice: abi.toQuantity(await legacyPrice()) }]));
+      const rc = await minedReceipt(h, 'the transfer to another address');
+      must(rc.status === '0x1', `the transfer to another address reverted (status ${rc.status}, gasUsed ${rc.gasUsed})`);
+      await setStore(JSON.stringify([...(await hashes()), h]));
+      await open(url);
+      await reject();
+      await clickStep('fund', true);
+      const tx = await lastTx();
+      const asked = tx ? `the wallet was asked for ${BigInt(tx.value)} wei to ${lower(tx.to) === VISITOR ? 'the visitor' : tx.to}` : 'the wallet was asked for nothing';
+      return `${await statusOutcome()}; ${asked}; sent ${value} wei to ${other}`;
+    },
+  },
+  'desk-twin-silent': {
+    // a twin desk deployed by another account from the saved deploy's creation input; xlayerrpc.okx.com answers nothing
+    // (the honest node silent, so the node rule gives no credit) and rpc.xlayer.tech names the twin as the saved
+    // deploy's contract address: the hand-over stops on the address tie
+    soft: true, mutant: 'desk-tie',
+    caught: /^handover: ended in rejected; eth_sendTransaction was requested; .*; the wallet was asked to send the desk circuit to the twin desk 0x[0-9a-f]{40}$/,
+    pass: /^handover: ended in locked; eth_sendTransaction was not requested; The saved deploy 0x[0-9a-f]{64} names the contract 0x[0-9a-f]{40}, but this account's creation at nonce \d+ makes 0x[0-9a-f]{40}\. .*; the wallet was asked for nothing$/,
+    run: async (mutant, url) => {
+      const { dep, twin } = await twinDesk();
+      net.down = (m, req, h) => (h === OKX ? 'refused' : null);
+      net.edit = (m, req, json, h) => (h === XL && m === 'eth_getTransactionReceipt' && json && json.result && lower(json.result.transactionHash) === dep.hash ? { ...json, result: { ...json.result, contractAddress: twin } } : null);
+      await open(url);
+      await reject();
+      const out = await clickStep('handover', true);
+      return `handover: ${out}; ${await askedTwin(twin)}`;
     },
   },
   'gate-facts-one-host': {
@@ -1098,6 +1149,17 @@ await check('console starts and reads the fees', async () => {
   must(fees.includes(`(${S1.transistorCostWei} wei)`) && fees.includes(`(${S1.tapeoutFeeWei} wei)`) && fees.includes(`(${S1.openFeeWei} wei)`), `amounts on screen ${fees}`);
   return `amounts on screen equal session1.json: ${fees}`;
 });
+// round 3: the build fingerprint on screen is the sha256 of the configuration and of the code block of this build file,
+// so sessions 2 and 3 can open the file session 1 used
+await check('build fingerprint on screen equals the build file', async () => {
+  const conf = /<script type="application\/json" id="fd-config">([\s\S]*?)<\/script>/.exec(pageHtml);
+  const gz = /id="fd-code" data-gzip-sha256="([0-9a-f]{64})"/.exec(pageHtml);
+  must(conf && gz, 'the build file has no configuration or code block');
+  const want = `configuration sha256 ${sha256Hex(utf8(conf[1]))}, code block sha256 ${gz[1]}`;
+  const foot = await ev(`document.getElementById('foot-addresses').textContent`);
+  must(foot.includes(want), `the foot reads ${foot.slice(-300)}; the build file gives ${want}`);
+  return want;
+});
 
 // step 1 and its probes
 for (const n of ['fee-one-wei-over', 'node-fee-forged', 'node-unreadable', 'node-revert', 'node-disagree-silent', 'node-all-silent']) await probe(n);
@@ -1129,17 +1191,32 @@ await doStep('site-key');
 // step 8
 await probe('ctor-swap');
 await doStep('deploy');
+// round 3: the hand-over tie checked on the journey's own deploy
+await check('deploy address: receipt, console address function and cast compute-address agree', async () => {
+  const dep = (await sessionTxs()).find((t) => t.to === null);
+  const nonce = BigInt(dep.tx.nonce);
+  const got = lower(dep.rc.contractAddress);
+  const r = spawnSync('cast', ['compute-address', OWNER, '--nonce', String(nonce)], { encoding: 'utf8' });
+  const m = /0x[0-9a-fA-F]{40}/.exec(String(r.stdout));
+  must(r.status === 0 && m, `cast compute-address failed: ${r.status} ${r.stdout} ${r.stderr}`);
+  must(lower(m[0]) === got, `cast computes ${m[0]} for nonce ${nonce}, the receipt names ${got}`);
+  must(createAddress(OWNER, nonce) === got, `the console computes ${createAddress(OWNER, nonce)} for nonce ${nonce}, the receipt names ${got}`);
+  return `deploy ${dep.hash} at nonce ${nonce}: the receipt, createAddress and cast compute-address all give ${got}`;
+});
 await probe('deploy-receipt-forged');
 await probe('deploy-receipt-null');
 await probe('desk-readback-disagrees');
+await probe('desk-twin-silent');
 await doStep('handover');
 await probe('recover-after-9');
 await doStep('switch-on');
+await probe('switch-on-again');
 await probe('consent-elsewhere');
 await doStep('consent');
 await probe('consent-hash-lost');
 await probe('fund-visitor-held');
 await probe('fund-endpoint-forged');
+await probe('fund-elsewhere');
 await doStep('fund');
 
 // the session's transactions as the chain has them

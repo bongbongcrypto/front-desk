@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { SEL, SIG, TOPICS, callData, deskArgs, consentPayload, utf8, hexOf, NETLIST, XLAYER_CHAIN_BIT } from '../src/console-abi.js';
+import { SEL, SIG, TOPICS, callData, deskArgs, consentPayload, utf8, hexOf, NETLIST, XLAYER_CHAIN_BIT, createAddress } from '../src/console-abi.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const run = (cmd, args) => execFileSync(cmd, args, { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
@@ -91,4 +91,17 @@ test('console transaction calldata matches cast calldata', { skip }, () => {
     [callData('isLive', utf8('42.2.12.tape'), B), ['isLive(string,address)', '42.2.12.tape', B]],
   ];
   for (const [got, args] of cases) assert.equal(got, run('cast', ['calldata', ...args]).trim(), args[0]);
+});
+
+// the hand-over tie (round 3): the desk address the console expects for a deploy at a nonce is the one cast computes,
+// at the RLP length edges of the nonce
+test('desk creation address matches cast compute-address', { skip }, () => {
+  for (const owner of [A, B]) {
+    for (const nonce of [0, 127, 128, 255, 256]) {
+      const out = run('cast', ['compute-address', owner, '--nonce', String(nonce)]);
+      const m = /0x[0-9a-fA-F]{40}/.exec(out);
+      assert.ok(m, `cast compute-address printed no address: ${out}`);
+      assert.equal(createAddress(owner, nonce), m[0].toLowerCase(), `nonce ${nonce} of ${owner}`);
+    }
+  }
 });
