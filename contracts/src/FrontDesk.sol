@@ -23,7 +23,11 @@ interface ITapeSendHub {
     function accountOf(address circuits, uint256 tokenId) external view returns (address);
     function endpointOf(address container) external view returns (bytes32);
     function factory() external view returns (address);
-    function circuitCodehash() external view returns (bytes32);
+    /// The hub's rule for a genuine processor: exact runtime code length, and keccak256 of the code's first
+    /// `circuitCodePrefixLength()` bytes (the part before the compiler metadata) equal to `circuitCodePrefix()`.
+    function circuitCodeLength() external view returns (uint256);
+    function circuitCodePrefixLength() external view returns (uint256);
+    function circuitCodePrefix() external view returns (bytes32);
 }
 
 interface IProcessorFactory {
@@ -69,6 +73,10 @@ contract FrontDesk {
     uint256 public immutable deskShareBps;
     uint256 public immutable minPostage;
     uint256 public immutable rateInterval;
+    /// The processor code rule, fixed at deploy and checked against the hub's own getters then.
+    uint256 public immutable circuitCodeLength;
+    uint256 public immutable circuitCodePrefixLength;
+    bytes32 public immutable circuitCodePrefix;
 
     bool public retired;
     uint256 public deskBalance;
@@ -105,6 +113,8 @@ contract FrontDesk {
     error BadMinPostage(uint256 minPostage);
     error IntervalTooLong(uint256 interval, uint256 max);
     error NotCPU();
+    error BadCodeRule();
+    error CodeRuleMismatch();
     error NotOpened();
     error NotSiteHolder();
     error NotOwner();
@@ -145,14 +155,24 @@ contract FrontDesk {
         uint256 deskTokenId_,
         uint256 deskShareBps_,
         uint256 minPostage_,
-        uint256 rateInterval_
+        uint256 rateInterval_,
+        uint256 codeLength_,
+        uint256 prefixLength_,
+        bytes32 prefixHash_
     ) {
         if (hub_ == address(0) || owner_ == address(0) || deskCircuits_ == address(0)) revert ZeroAddress();
         if (hub_.code.length == 0) revert NotAContract();
         if (deskShareBps_ > MAX_DESK_SHARE_BPS) revert ShareTooHigh(deskShareBps_, MAX_DESK_SHARE_BPS);
         if (minPostage_ == 0 || minPostage_ > MAX_POSTAGE) revert BadMinPostage(minPostage_);
         if (rateInterval_ > MAX_RATE_INTERVAL) revert IntervalTooLong(rateInterval_, MAX_RATE_INTERVAL);
+        if (prefixLength_ == 0 || prefixLength_ > codeLength_) revert BadCodeRule();
         hub = ITapeSendHub(hub_);
+        if (ITapeSendHub(hub_).circuitCodeLength() != codeLength_) revert CodeRuleMismatch();
+        if (ITapeSendHub(hub_).circuitCodePrefixLength() != prefixLength_) revert CodeRuleMismatch();
+        if (ITapeSendHub(hub_).circuitCodePrefix() != prefixHash_) revert CodeRuleMismatch();
+        circuitCodeLength = codeLength_;
+        circuitCodePrefixLength = prefixLength_;
+        circuitCodePrefix = prefixHash_;
         if (!_genuine(deskCircuits_)) revert NotCPU();
         owner = owner_;
         deskCircuits = deskCircuits_;
@@ -326,10 +346,24 @@ contract FrontDesk {
         if (s.circuits == address(0)) revert UnknownSite();
     }
 
-    /// @dev A genuine TapeOut processor: the hub's pinned proxy code hash and registered with the factory.
+    /// @dev A genuine TapeOut processor, by the hub's rule fixed at deploy: runtime code of exactly
+    ///      `circuitCodeLength` bytes whose first `circuitCodePrefixLength` bytes hash to `circuitCodePrefix` (the
+    ///      trailing compiler metadata may differ), and registered with the hub's factory. Any failed read reverts.
     function _genuine(address circuits) private view returns (bool) {
-        if (circuits.code.length == 0 || circuits.codehash != hub.circuitCodehash()) return false;
+        if (circuits.code.length != circuitCodeLength) return false;
+        if (_codePrefixHash(circuits) != circuitCodePrefix) return false;
         return IProcessorFactory(hub.factory()).isCPU(circuits);
+    }
+
+    /// @dev keccak256 of the first `circuitCodePrefixLength` bytes of `a`'s runtime code, copied to scratch memory
+    ///      past the free memory pointer (not allocated, so nothing else is overwritten).
+    function _codePrefixHash(address a) private view returns (bytes32 h) {
+        uint256 n = circuitCodePrefixLength;
+        assembly ("memory-safe") {
+            let p := mload(0x40)
+            extcodecopy(a, p, 0, n)
+            h := keccak256(p, n)
+        }
     }
 
     /// @dev Current holder, or zero if the read fails (fail closed).

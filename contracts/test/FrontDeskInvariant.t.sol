@@ -199,11 +199,27 @@ contract FrontDeskInvariantTest is Test {
         MockFactory factory = new MockFactory();
         MockCircuits deskCpu = new MockCircuits();
         MockCircuits siteCpu = new MockCircuits();
+        // processor code: MockCircuits runtime code, then a trailer that stands in for the compiler metadata
+        bytes memory base = type(MockCircuits).runtimeCode;
+        bytes memory trailer = hex"a2646970667358221220aabbccddeeff0011";
+        vm.etch(address(deskCpu), bytes.concat(base, trailer));
+        vm.etch(address(siteCpu), bytes.concat(base, trailer));
         factory.register(address(deskCpu));
         factory.register(address(siteCpu));
-        hub = new MockHub(address(factory), address(deskCpu).codehash);
+        hub = new MockHub(address(factory), base.length + trailer.length, base.length, keccak256(base));
         address owner = makeAddr("owner");
-        desk = new FrontDesk(address(hub), owner, address(deskCpu), 1, 3_333, 1e14, 30);
+        desk = new FrontDesk(
+            address(hub),
+            owner,
+            address(deskCpu),
+            1,
+            3_333,
+            1e14,
+            30,
+            base.length + trailer.length,
+            base.length,
+            keccak256(base)
+        );
         deskCpu.mint(owner, 1);
         hub.setOpened(hub.accountOf(address(deskCpu), 1), true);
         vm.prank(owner);

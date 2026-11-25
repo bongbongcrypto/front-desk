@@ -5,7 +5,8 @@ interface IERC721ReceiverMin {
     function onERC721Received(address, address, uint256, bytes calldata) external returns (bytes4);
 }
 
-/// @dev Minimal circuit NFT. Every instance has the same runtime code, so all share one code hash.
+/// @dev Minimal circuit NFT. Every instance has the same runtime code; the tests append a trailer to it with
+///      `vm.etch` to stand in for a processor's compiler metadata (foundry.toml strips the real metadata).
 ///      An optional hook is called during transferFrom to test re-entry through the NFT.
 contract MockCircuits {
     mapping(uint256 => address) private _owners;
@@ -102,7 +103,10 @@ contract MockHub {
 
     uint256 public constant MAX_PAYLOAD = 16_000;
     address public immutable factory;
-    bytes32 public immutable circuitCodehash;
+    // the hub's processor code rule (exact code length, keccak256 of the code's first prefix-length bytes)
+    uint256 public immutable circuitCodeLength;
+    uint256 public immutable circuitCodePrefixLength;
+    bytes32 public immutable circuitCodePrefix;
     mapping(address => bool) public opened;
     mapping(bytes32 => uint256) public inboxCount;
     mapping(bytes32 => mapping(uint256 => Entry)) private _inbox;
@@ -116,9 +120,11 @@ contract MockHub {
     address public reenterTarget;
     bytes public reenterData;
 
-    constructor(address factory_, bytes32 codehash_) {
+    constructor(address factory_, uint256 codeLength_, uint256 prefixLength_, bytes32 prefix_) {
         factory = factory_;
-        circuitCodehash = codehash_;
+        circuitCodeLength = codeLength_;
+        circuitCodePrefixLength = prefixLength_;
+        circuitCodePrefix = prefix_;
     }
 
     function setOpened(address container, bool v) external {
@@ -157,7 +163,15 @@ contract MockHub {
     }
 
     function _genuine(address circuits) internal view returns (bool) {
-        return circuits.codehash == circuitCodehash && MockFactory(factory).isCPU(circuits);
+        if (circuits.code.length != circuitCodeLength) return false;
+        uint256 n = circuitCodePrefixLength;
+        bytes32 h;
+        assembly ("memory-safe") {
+            let p := mload(0x40)
+            extcodecopy(circuits, p, 0, n)
+            h := keccak256(p, n)
+        }
+        return h == circuitCodePrefix && MockFactory(factory).isCPU(circuits);
     }
 
     /// Same rule as the real hub: the caller is the current holder and a plain account; a new publish replaces the
@@ -203,7 +217,7 @@ contract MockHub {
         if (v >> 224 != 0 || (v >> 160) == 0 || uint160(v) == 0) revert BadEndpoint();
         if (payload.length == 0) revert EmptyPayload();
         if (payload.length > MAX_PAYLOAD) revert PayloadTooLarge(payload.length, MAX_PAYLOAD);
-        if (circuits.codehash != circuitCodehash || !MockFactory(factory).isCPU(circuits)) revert NotCPU();
+        if (!_genuine(circuits)) revert NotCPU();
         if (MockCircuits(circuits).ownerOf(tokenId) != msg.sender) revert NotHolder();
         address from = accountOf(circuits, tokenId);
         if (!opened[from]) revert NotOpened();

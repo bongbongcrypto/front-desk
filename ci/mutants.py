@@ -106,6 +106,22 @@ MUTANTS = [
     ("constructor: share cap", [(
         "        if (deskShareBps_ > MAX_DESK_SHARE_BPS) revert ShareTooHigh(deskShareBps_, MAX_DESK_SHARE_BPS);\n", "")]),
     ("constructor: genuine desk circuit", [("        if (!_genuine(deskCircuits_)) revert NotCPU();\n", "")]),
+    ("constructor: empty code prefix refused", [(
+        "prefixLength_ == 0 || prefixLength_ > codeLength_", "prefixLength_ > codeLength_")]),
+    ("constructor: code prefix within the code", [(
+        "prefixLength_ == 0 || prefixLength_ > codeLength_", "prefixLength_ == 0")]),
+    ("constructor: code length agrees with the hub", [(
+        "        if (ITapeSendHub(hub_).circuitCodeLength() != codeLength_) revert CodeRuleMismatch();\n", "")]),
+    ("constructor: prefix length agrees with the hub", [(
+        "        if (ITapeSendHub(hub_).circuitCodePrefixLength() != prefixLength_) revert CodeRuleMismatch();\n", "")]),
+    ("constructor: prefix hash agrees with the hub", [(
+        "        if (ITapeSendHub(hub_).circuitCodePrefix() != prefixHash_) revert CodeRuleMismatch();\n", "")]),
+    ("genuine: code length", [("        if (circuits.code.length != circuitCodeLength) return false;\n", "")]),
+    ("genuine: code prefix hash", [("        if (_codePrefixHash(circuits) != circuitCodePrefix) return false;\n", "")]),
+    ("genuine: whole code hashed instead of the prefix", [(
+        "        uint256 n = circuitCodePrefixLength;\n", "        uint256 n = circuitCodeLength;\n")]),
+    ("genuine: factory registration", [(
+        "        return IProcessorFactory(hub.factory()).isCPU(circuits);", "        return true;")]),
 ]
 
 TEST = ["forge", "test", "--no-match-path", "contracts/test/fork/*", "--fail-fast"]

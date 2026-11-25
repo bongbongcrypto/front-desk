@@ -25,6 +25,12 @@ contract DeskBase is Test {
     bytes32 site;
 
     bytes constant NOTE = hex"5453020100112233";
+    /// Stands in for the compiler metadata at the end of a processor's code: outside the hashed prefix.
+    bytes constant TRAILER = hex"a2646970667358221220aabbccddeeff0011";
+    /// The processor code rule of the mock hub: code = MockCircuits runtime code, then a trailer of TRAILER's length.
+    uint256 CODE_LEN;
+    uint256 PREFIX_LEN;
+    bytes32 PREFIX_HASH;
     bytes32 constant SITE_KEY = bytes32(uint256(0x5173));
     uint256 private _nonce;
 
@@ -33,16 +39,32 @@ contract DeskBase is Test {
         return abi.encodePacked(NOTE, ++_nonce);
     }
 
+    /// A circuits contract with processor code: MockCircuits runtime code followed by `trailer`.
+    function _processor(bytes memory trailer) internal returns (MockCircuits c) {
+        c = new MockCircuits();
+        vm.etch(address(c), bytes.concat(type(MockCircuits).runtimeCode, trailer));
+    }
+
+    function _newDesk(uint256 tokenId, uint256 bps, uint256 min, uint256 interval) internal returns (FrontDesk) {
+        return new FrontDesk(
+            address(hub), owner, address(deskCpu), tokenId, bps, min, interval, CODE_LEN, PREFIX_LEN, PREFIX_HASH
+        );
+    }
+
     function setUp() public virtual {
         vm.warp(1_800_000_000);
+        bytes memory base = type(MockCircuits).runtimeCode;
+        PREFIX_LEN = base.length;
+        CODE_LEN = base.length + TRAILER.length;
+        PREFIX_HASH = keccak256(base);
         factory = new MockFactory();
-        deskCpu = new MockCircuits();
-        siteCpu = new MockCircuits();
+        deskCpu = _processor(TRAILER);
+        siteCpu = _processor(TRAILER);
         factory.register(address(deskCpu));
         factory.register(address(siteCpu));
-        hub = new MockHub(address(factory), address(deskCpu).codehash);
+        hub = new MockHub(address(factory), CODE_LEN, PREFIX_LEN, PREFIX_HASH);
 
-        desk = new FrontDesk(address(hub), owner, address(deskCpu), DESK_ID, BPS, MIN, INTERVAL);
+        desk = _newDesk(DESK_ID, BPS, MIN, INTERVAL);
 
         deskCpu.mint(owner, DESK_ID);
         hub.setOpened(hub.accountOf(address(deskCpu), DESK_ID), true);
@@ -71,7 +93,7 @@ contract FrontDeskConstructorTest is DeskBase {
         internal
         returns (FrontDesk)
     {
-        return new FrontDesk(h, o, c, DESK_ID, bps, min, interval);
+        return new FrontDesk(h, o, c, DESK_ID, bps, min, interval, CODE_LEN, PREFIX_LEN, PREFIX_HASH);
     }
 
     function test_constructor_acceptsLimits() public {
@@ -81,6 +103,9 @@ contract FrontDeskConstructorTest is DeskBase {
         assertEq(d.rateInterval(), 1 days);
         assertEq(d.owner(), owner);
         assertEq(address(d.hub()), address(hub));
+        assertEq(d.circuitCodeLength(), CODE_LEN);
+        assertEq(d.circuitCodePrefixLength(), PREFIX_LEN);
+        assertEq(d.circuitCodePrefix(), PREFIX_HASH);
         FrontDesk d2 = _deploy(address(hub), owner, address(deskCpu), 0, 1, 0);
         assertEq(d2.deskShareBps(), 0);
     }
@@ -117,7 +142,7 @@ contract FrontDeskConstructorTest is DeskBase {
     }
 
     function test_constructor_refusesFakeCircuits() public {
-        MockCircuits unregistered = new MockCircuits(); // same code hash, not registered with the factory
+        MockCircuits unregistered = _processor(TRAILER); // processor code, not registered with the factory
         vm.expectRevert(FrontDesk.NotCPU.selector);
         _deploy(address(hub), owner, address(unregistered), BPS, MIN, INTERVAL);
         // registered but different code
@@ -159,7 +184,7 @@ contract FrontDeskSiteTest is DeskBase {
     }
 
     function test_switchOn_refusesFakeCircuits() public {
-        MockCircuits fake = new MockCircuits();
+        MockCircuits fake = _processor(TRAILER); // processor code, not registered with the factory
         fake.mint(siteHolder, SITE_ID);
         hub.setOpened(hub.accountOf(address(fake), SITE_ID), true);
         vm.prank(siteHolder);
@@ -288,7 +313,7 @@ contract FrontDeskSubmitTest is DeskBase {
     }
 
     function test_submit_refusesBeforeDeskHoldsCircuit() public {
-        FrontDesk fresh = new FrontDesk(address(hub), owner, address(deskCpu), 2, BPS, MIN, INTERVAL);
+        FrontDesk fresh = _newDesk(2, BPS, MIN, INTERVAL);
         vm.prank(siteHolder);
         bytes32 s = fresh.switchOn(address(siteCpu), SITE_ID, MIN);
         vm.prank(alice);
@@ -453,7 +478,7 @@ contract FrontDeskMoneyTest is DeskBase {
         vm.prank(owner);
         vm.expectRevert(FrontDesk.ZeroAddress.selector);
         desk.retire(address(0));
-        FrontDesk fresh = new FrontDesk(address(hub), owner, address(deskCpu), 2, BPS, MIN, INTERVAL);
+        FrontDesk fresh = _newDesk(2, BPS, MIN, INTERVAL);
         vm.prank(owner);
         vm.expectRevert(FrontDesk.DeskNotReady.selector);
         fresh.retire(owner);
@@ -549,7 +574,7 @@ contract FrontDeskFuzzTest is DeskBase {
     function testFuzz_splitAddsUpAndRoundsForSite(uint256 postage, uint256 bps) public {
         postage = bound(postage, 1, 1 ether);
         bps = bound(bps, 0, 5_000);
-        FrontDesk d = new FrontDesk(address(hub), owner, address(deskCpu), 3, bps, 1, 0);
+        FrontDesk d = _newDesk(3, bps, 1, 0);
         deskCpu.mint(owner, 3);
         hub.setOpened(hub.accountOf(address(deskCpu), 3), true);
         vm.prank(owner);
@@ -827,7 +852,9 @@ contract FrontDeskGuardTest is DeskBase {
     /// An owner that is a contract and re-enters withdrawDesk when paid: paid once, stopped by the lock.
     function test_reentry_contractOwnerPaidOnce() public {
         Reenterer r = new Reenterer();
-        FrontDesk d = new FrontDesk(address(hub), address(r), address(deskCpu), 4, BPS, MIN, INTERVAL);
+        FrontDesk d = new FrontDesk(
+            address(hub), address(r), address(deskCpu), 4, BPS, MIN, INTERVAL, CODE_LEN, PREFIX_LEN, PREFIX_HASH
+        );
         deskCpu.mint(owner, 4);
         hub.setOpened(hub.accountOf(address(deskCpu), 4), true);
         vm.prank(owner);
@@ -843,5 +870,110 @@ contract FrontDeskGuardTest is DeskBase {
         assertEq(r.received(), share, "paid once");
         assertEq(bytes4(r.lastError()), FrontDesk.Reentrancy.selector);
         assertEq(d.deskBalance(), 0);
+    }
+}
+
+/// The processor code rule (hub upgrade of 2026-11-18): exact code length, the hash of the code before the compiler
+/// metadata, and the factory. Each fixture differs from a genuine processor in one respect only.
+contract FrontDeskCodeRuleTest is DeskBase {
+    function _deployWith(address h, address c, uint256 len, uint256 plen, bytes32 ph) internal returns (FrontDesk) {
+        return new FrontDesk(h, owner, c, DESK_ID, BPS, MIN, INTERVAL, len, plen, ph);
+    }
+
+    /// Same prefix, other metadata of the same length: accepted at deploy, and as a site through publishKey,
+    /// switchOn and submit.
+    function test_genuine_acceptsMetadataVariant() public {
+        MockCircuits v = _processor(hex"a26469706673582212201122334455667788");
+        factory.register(address(v));
+        assertTrue(address(v).codehash != address(deskCpu).codehash, "full code hash differs");
+        assertEq(address(v).code.length, CODE_LEN);
+        FrontDesk d = _deployWith(address(hub), address(v), CODE_LEN, PREFIX_LEN, PREFIX_HASH);
+        assertEq(d.deskCircuits(), address(v));
+
+        v.mint(siteHolder, 3);
+        hub.setOpened(hub.accountOf(address(v), 3), true);
+        vm.prank(siteHolder);
+        hub.publishKey(address(v), 3, SITE_KEY);
+        vm.prank(siteHolder);
+        bytes32 s = desk.switchOn(address(v), 3, MIN);
+        vm.prank(alice);
+        uint256 idx = desk.submit{value: MIN}(s, bytes32(0), _note(), SITE_KEY);
+        assertEq(hub.inboxCount(s), idx + 1);
+    }
+
+    /// Same prefix, code one byte longer or one byte shorter, registered: refused at deploy and at switch-on.
+    function test_genuine_refusesWrongLength() public {
+        MockCircuits longer = _processor(bytes.concat(TRAILER, hex"00"));
+        MockCircuits shorter = _processor(hex"a2646970667358221220aabbccddeeff00");
+        factory.register(address(longer));
+        factory.register(address(shorter));
+        assertEq(address(longer).code.length, CODE_LEN + 1);
+        assertEq(address(shorter).code.length, CODE_LEN - 1);
+        MockCircuits[2] memory fakes = [longer, shorter];
+        for (uint256 i = 0; i < 2; i++) {
+            vm.expectRevert(FrontDesk.NotCPU.selector);
+            _deployWith(address(hub), address(fakes[i]), CODE_LEN, PREFIX_LEN, PREFIX_HASH);
+            fakes[i].mint(siteHolder, SITE_ID);
+            vm.prank(siteHolder);
+            vm.expectRevert(FrontDesk.NotCPU.selector);
+            desk.switchOn(address(fakes[i]), SITE_ID, MIN);
+        }
+    }
+
+    /// Same length, one byte of the prefix changed (its last byte, then its first), registered: refused.
+    function test_genuine_refusesWrongPrefix() public {
+        uint256[2] memory at = [PREFIX_LEN - 1, 0];
+        for (uint256 i = 0; i < 2; i++) {
+            bytes memory code = bytes.concat(type(MockCircuits).runtimeCode, TRAILER);
+            code[at[i]] = bytes1(uint8(code[at[i]]) ^ 0x01);
+            MockCircuits f = new MockCircuits();
+            vm.etch(address(f), code);
+            factory.register(address(f));
+            assertEq(address(f).code.length, CODE_LEN);
+            vm.expectRevert(FrontDesk.NotCPU.selector);
+            _deployWith(address(hub), address(f), CODE_LEN, PREFIX_LEN, PREFIX_HASH);
+            vm.prank(siteHolder);
+            vm.expectRevert(FrontDesk.NotCPU.selector);
+            desk.switchOn(address(f), SITE_ID, MIN);
+        }
+    }
+
+    /// A deploy whose rule differs from the hub's in any one value is refused.
+    function test_constructor_refusesRuleThatDisagreesWithHub() public {
+        vm.expectRevert(FrontDesk.CodeRuleMismatch.selector);
+        _deployWith(address(hub), address(deskCpu), CODE_LEN + 1, PREFIX_LEN, PREFIX_HASH);
+        vm.expectRevert(FrontDesk.CodeRuleMismatch.selector);
+        _deployWith(address(hub), address(deskCpu), CODE_LEN, PREFIX_LEN - 1, PREFIX_HASH);
+        vm.expectRevert(FrontDesk.CodeRuleMismatch.selector);
+        _deployWith(address(hub), address(deskCpu), CODE_LEN, PREFIX_LEN, PREFIX_HASH ^ bytes32(uint256(1)));
+        // a hub with a shorter prefix also accepts the desk circuit; the desk's rule still has to be the hub's
+        bytes memory base = type(MockCircuits).runtimeCode;
+        bytes32 shortHash;
+        uint256 shortLen = PREFIX_LEN - 1;
+        assembly ("memory-safe") {
+            shortHash := keccak256(add(base, 0x20), shortLen)
+        }
+        MockHub other = new MockHub(address(factory), CODE_LEN, shortLen, shortHash);
+        vm.expectRevert(FrontDesk.CodeRuleMismatch.selector);
+        _deployWith(address(other), address(deskCpu), CODE_LEN, PREFIX_LEN, PREFIX_HASH);
+        _deployWith(address(other), address(deskCpu), CODE_LEN, shortLen, shortHash); // sibling success
+    }
+
+    /// An empty prefix, or a prefix longer than the code, is refused even when the hub reports the same rule.
+    function test_constructor_refusesDegenerateRule() public {
+        MockHub empty = new MockHub(address(factory), CODE_LEN, 0, keccak256(""));
+        vm.expectRevert(FrontDesk.BadCodeRule.selector);
+        _deployWith(address(empty), address(deskCpu), CODE_LEN, 0, keccak256(""));
+        // past the end of the code the copy is zero-padded, so the hash of code then 0x00 would match
+        bytes32 padded = keccak256(bytes.concat(type(MockCircuits).runtimeCode, TRAILER, hex"00"));
+        MockHub over = new MockHub(address(factory), CODE_LEN, CODE_LEN + 1, padded);
+        vm.expectRevert(FrontDesk.BadCodeRule.selector);
+        _deployWith(address(over), address(deskCpu), CODE_LEN, CODE_LEN + 1, padded);
+    }
+
+    /// A hub without the rule getters (for example the implementation before the upgrade): the deploy reverts.
+    function test_constructor_refusesHubWithoutRuleGetters() public {
+        vm.expectRevert();
+        _deployWith(address(factory), address(deskCpu), CODE_LEN, PREFIX_LEN, PREFIX_HASH);
     }
 }
