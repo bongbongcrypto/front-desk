@@ -669,9 +669,9 @@ async function planFor(id) {
         after: async () => {
           const { values } = await onNodes([
             ['count', countRead],
-            ['from', async (r) => lower(decode.inboxAt(await ec(r, CFG.hub, callData('inboxAt', pre.deskEp, count0))).from)],
+            ['sender', async (r) => lower(decode.inboxAt(await ec(r, CFG.hub, callData('inboxAt', pre.deskEp, count0))).from)],
           ], null);
-          if (values.count !== String(count0 + 1n) || values.from !== pre.siteContainer) halt('receipt-odd', `The desk inbox reads ${values.count} entries, entry ${count0} from ${values.from}; expected ${count0 + 1n} entries and the site container ${pre.siteContainer}.`);
+          if (values.count !== String(count0 + 1n) || values.sender !== pre.siteContainer) halt('receipt-odd', `The desk inbox reads ${values.count} entries, entry ${count0} from ${values.sender}; expected ${count0 + 1n} entries and the site container ${pre.siteContainer}.`);
           return `In the desk inbox as entry ${count0}, from the site container.`;
         },
       };
@@ -939,7 +939,7 @@ function receiptKey(r) {
   if (r === null) throw new RpcError(0, 'no receipt yet');
   if (typeof r !== 'object' || !r.blockNumber) throw new Error('receipt answer is not a receipt');
   const pick = {};
-  for (const k of ['transactionHash', 'from', 'to', 'contractAddress', 'status', 'blockNumber', 'gasUsed', 'effectiveGasPrice', 'l1Fee', 'operatorFeeScalar', 'operatorFeeConstant']) {
+  for (const k of 'transactionHash from to contractAddress status blockNumber gasUsed effectiveGasPrice l1Fee operatorFeeScalar operatorFeeConstant'.split(' ')) {
     if (r[k] !== undefined && r[k] !== null) pick[k] = lower(r[k]);
   }
   const logs = (Array.isArray(r.logs) ? r.logs : []).map((l) => [lower(l.address), (l.topics || []).map(lower), lower(l.data)]);

@@ -550,6 +550,10 @@ const PROBES = {
     },
   },
 };
+// the impersonation is node state, not chain state; it is set again after every revert in case a revert drops it
+const reimpersonate = async () => {
+  for (const a of [OWNER, VISITOR]) await anvil('anvil_impersonateAccount', [a]);
+};
 const probeLog = [];
 async function probe(name) {
   const p = PROBES[name];
@@ -566,6 +570,7 @@ async function probe(name) {
       resetNet();
       await anvil('evm_setAutomine', [true]);
       await anvil('evm_revert', [snap]);
+      await reimpersonate();
       await ev(`document.body && (document.body.dataset.ready = "old"); true`).catch(() => {});
       await s('Page.navigate', { url: `http://127.0.0.1:${PORT}/` });
       await waitFor(`document.body && document.body.dataset.ready === '1'`, 60000, 'console did not reload');
@@ -586,6 +591,7 @@ async function probe(name) {
       await ev(`window.__fdRejectSend = false; window.__fdAddWei = 0; window.__fdSwapCtor = false; true`).catch(() => {});
       if (!p.keep) {
         await anvil('evm_revert', [snap2]);
+        await reimpersonate();
         await setStore(store);
       }
       await open('/');
