@@ -12,7 +12,8 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import * as abi from '../src/abi.js';
 import { explainRevert, explainSwitchOn } from '../src/explain.js';
 import { createRpc, RevertError, RpcDownError, RpcError, revertDataOf } from '../src/rpc.js';
-import { seal, digestOf, fromHex, toHex, publicKeyOf, encodeNote } from '../seal.js';
+import { seal, digestOf, fromHex, toHex, publicKeyOf, encodeNote, MAX_PAYLOAD, endpoint as sealEndpoint } from '../seal.js';
+import { copyProblems } from '../build.mjs';
 
 const utf8 = (s) => new TextEncoder().encode(s);
 const kec = (s) => toHex(keccak_256(utf8(s)));
@@ -345,4 +346,86 @@ test('switchOn calldata and refusals for the checker', () => {
   assert.equal(explainSwitchOn(err('PostageTooHigh', 2n * 10n ** 18n, 10n ** 18n)).state, 'floor-high');
   for (const [n, st] of [['NotOpened', 'not-opened'], ['NoUsableKey', 'no-key'], ['NotCPU', 'not-cpu'], ['SiteBound', 'site-bound'], ['DeskRetired', 'desk-retired']]) assert.equal(explainSwitchOn(err(n)).state, st, n);
   assert.equal(explainSwitchOn(abi.decodeRevert('0xdeadbeef')).state, 'switch-failed');
+});
+
+// ------------------------------------------------------------------ review round 2
+
+test('a Sent log over the hub limit of 16,000 payload bytes is refused before it is decoded', () => {
+  assert.equal(abi.MAX_SENT_PAYLOAD, MAX_PAYLOAD, 'the page limit for a logged payload differs from the sealing limit');
+  const topics = [abi.TOPIC.Sent[0], SITE, '0x' + w('0xd09abd74ca548c7a0de26e20125f35605ff35517'), abi.ZERO32];
+  const body = (n) => 'ab'.repeat(n).padEnd(Math.ceil(n / 32) * 64, '0');
+  const sent = (len, n) => ({ topics, data: '0x' + w(1n) + w(2n) + w(96n) + w(BigInt(len)) + body(n) });
+  assert.equal(abi.decodeSent(sent(16000, 16000)).payload.length, 16000, 'a payload at the limit no longer decodes');
+  assert.throws(() => abi.decodeSent(sent(16001, 16001)), /limit/, 'a 16,001-byte payload was decoded');
+  // a real 2 MiB answer: refused on its size, before its words are split or a buffer is built
+  const t0 = Date.now();
+  assert.throws(() => abi.decodeSent(sent(1, 2 * 1024 * 1024)), /limit/, 'a Sent log with 2 MiB of data was decoded');
+  assert.ok(Date.now() - t0 < 1000, `took ${Date.now() - t0} ms`);
+});
+
+test('a Sent log with a bad payload offset or length is refused', () => {
+  const topics = [abi.TOPIC.Sent[0], SITE, '0x' + w('0xd09abd74ca548c7a0de26e20125f35605ff35517'), abi.ZERO32];
+  const mk = (off, len, words) => ({ topics, data: '0x' + w(1n) + w(2n) + w(off) + w(len) + '00'.repeat(32 * words) });
+  assert.throws(() => abi.decodeSent(mk(33n, 1n, 1)), /offset/, 'an offset off the word grid was accepted');
+  assert.throws(() => abi.decodeSent(mk(32n * 40n, 1n, 1)), /offset/, 'an offset past the data was accepted');
+  assert.throws(() => abi.decodeSent(mk(96n, 33n, 1)), /past the data/, 'a length past the data was accepted');
+  assert.equal(abi.decodeSent(mk(96n, 32n, 1)).payload.length, 32);
+});
+
+test('demo inbox copy speaks for notes sent from this page, not every note to the site', () => {
+  const html = fs.readFileSync(fileURLToPath(new URL('../src/index.html', import.meta.url)), 'utf8');
+  assert.ok(!/Every note to this demo site/.test(html), 'the page says every note to the demo site is sealed to the demo key');
+  assert.match(html, /Notes sent from this page to this demo site are also sealed to a published demo key/);
+});
+
+test('copy rules catch an en dash, and a test label with banned words is refused', () => {
+  assert.equal(copyProblems('a \u2013 b').length, 1, 'an en dash passed the copy rules');
+  const r = buildWith((c) => { c.test = 'Official client only.'; });
+  assert.notEqual(r.status, 0, 'a test label with banned words was accepted; it is shown as the page banner');
+  assert.match(r.stderr, /test/);
+  assert.equal(buildWith((c) => { c.test = 'Test build.'; }).status, 0, 'a plain test label was refused');
+});
+
+test('site endpoint from a container equals the sealing module endpoint', () => {
+  for (const c of ['0xc96d31100fb12ff4a24630ea157053ae537eb79a', '0x7e4c8b3341e285c20f699e2d65212ac95a447ab5']) {
+    assert.equal(abi.endpointFor(c, 196), toHex(sealEndpoint(c)), c);
+  }
+  // read on X Layer 2026-11-25: keyFor(0x10af..3c24, 4) and keyFor(0x10af..3c24, 999999) on both RPC hosts
+  assert.equal(abi.endpointFor('0xC96D31100FB12FF4A24630EA157053AE537EB79A', 196), '0x0000000000000000000000c4c96d31100fb12ff4a24630ea157053ae537eb79a');
+});
+
+const okAnswer = (result) => ({ ok: true, status: 200, text: async () => JSON.stringify({ jsonrpc: '2.0', id: 1, result }) });
+
+test('rpc: a node the call fails over to is asked its chain again, even one checked before', async () => {
+  const A = 'https://a.example', B = 'https://b.example';
+  const st = { aDown: true, bDown: false, bChain: '0xc4' };
+  const f = async (url, init) => {
+    const m = JSON.parse(init.body).method;
+    if ((url === A && st.aDown) || (url === B && st.bDown)) throw new TypeError('down');
+    if (m === 'eth_chainId') return okAnswer(url === A ? '0xc4' : st.bChain);
+    return okAnswer('0x2a');
+  };
+  const rpc = createRpc([A, B], { fetchImpl: f, chainId: '0xc4' });
+  assert.equal(await rpc.call('eth_call', []), '0x2a'); // A down: B is checked and read
+  st.aDown = false;
+  st.bDown = true;
+  assert.equal(await rpc.call('eth_call', []), '0x2a'); // B down: A is checked and read; both are now checked
+  st.aDown = true;
+  st.bDown = false;
+  st.bChain = '0x1'; // B comes back on another chain
+  await assert.rejects(rpc.call('eth_call', []), (e) => e instanceof RpcDownError && /b\.example answers for chain 0x1/.test(e.message), 'node B was read without asking its chain again');
+});
+
+test('rpc: a node that times out or answers bad JSON moves on to the next', async () => {
+  const A = 'https://a.example', B = 'https://b.example';
+  const hang = async (url, init) => {
+    if (url === A) return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError'))));
+    return okAnswer('0xc4');
+  };
+  const t0 = Date.now();
+  assert.equal(await createRpc([A, B], { fetchImpl: hang, timeoutMs: 50 }).call('eth_chainId'), '0xc4');
+  assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
+  const bad = async (url) => (url === A ? { ok: true, status: 200, text: async () => '{"jsonrpc":' } : okAnswer('0xc4'));
+  assert.equal(await createRpc([A, B], { fetchImpl: bad }).call('eth_chainId'), '0xc4');
+  await assert.rejects(createRpc([A], { fetchImpl: bad }).call('eth_chainId'), RpcDownError);
 });

@@ -14,6 +14,7 @@ for f in "${FILES[@]}"; do cp "$f" "$(keep "$f")"; done
 restore() { for f in "${FILES[@]}"; do cp "$(keep "$f")" "$f"; done; }
 trap restore EXIT
 note() { echo "$1" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"; }
+CAUGHT=0
 
 # mutate FILE OLD NEW [OLD NEW ...]: each OLD must occur exactly once in FILE
 mutate() {
@@ -54,7 +55,27 @@ page_mutant() {
   fi
   CHECK="$check" RUN_ONE="$run" EXPECT="fail-at:$probe" EXPECT_DETAIL="$detail" SHOTS=0 OUT="$OUT/$id" PAGE="$html" node web/test/journey.mjs
   restore
+  CAUGHT=$((CAUGHT + 1))
   note "page mutant $id: caught by $probe"
+  echo "::endgroup::"
+}
+
+# unit_mutant ID FILE TEST_PATTERN OLD NEW: the unit test named by TEST_PATTERN in page.test.mjs must fail on the mutant
+unit_mutant() {
+  local id=$1 file=$2 pattern=$3
+  shift 3
+  echo "::group::mutant $id (unit test)"
+  mutate "$file" "$@"
+  if node --test --test-reporter=tap --test-name-pattern="$pattern" web/test/page.test.mjs > "$OUT/$id.log" 2>&1; then
+    cat "$OUT/$id.log"
+    echo "mutant $id: the unit test passed with the guard taken out: the check does not bite"
+    exit 1
+  fi
+  grep -q "not ok .*$pattern" "$OUT/$id.log" || { cat "$OUT/$id.log"; echo "mutant $id: the run failed, but not on the named test"; exit 1; }
+  grep -E 'not ok|Missing expected rejection|AssertionError' "$OUT/$id.log" | head -5
+  restore
+  CAUGHT=$((CAUGHT + 1))
+  note "page mutant $id: caught by the unit test '$pattern'"
   echo "::endgroup::"
 }
 
@@ -73,9 +94,11 @@ page_mutant name-send checker "$CFG" checker checker-name-set-before-send checke
 page_mutant name-edit checker "$CFG" checker checker-name-edit-clears-switch checker-name-edit-clears-switch 'could still be sent' web/src/checker.js \
   "  \$('name').addEventListener('input', () => { S.target = S.ready = null; buttons(); }); // guard: a name edit clears the old site" '  // mutant: a name edit keeps the old site'
 
-# item 7 (T10): a node that answers another chain at load (the page's own check; the rpc layer still refuses the node,
-# so the mutated page ends in another state than rpc-wrong-chain)
-page_mutant load-chain index "$CFG" '' rpc-wrong-chain-at-load rpc-wrong-chain-at-load '^ended in (?!rpc-wrong-chain)' web/src/app.js \
+# item 7 (T10): a node that answers another chain at load (the page's own check). The rpc layer still refuses the node:
+# the page's eth_chainId gets the forged 0x1, then each of the two nodes is asked its chain before the next read and
+# answers 0x1 too, so the mutated page ends in rpc-down after exactly 3 forged answers, having read nothing else. A
+# plain network failure gives fewer forged answers, so it does not count as caught.
+page_mutant load-chain index "$CFG" '' rpc-wrong-chain-at-load rpc-wrong-chain-at-load '^ended in rpc-down; forged chain-id answers 3; methods read after the chain id: none;' web/src/app.js \
   '    if (lower(chain) !== CHAIN_HEX) {' '    if (false) { // mutant'
 
 # item 2: a new wallet choice keeps the old connection
@@ -104,18 +127,33 @@ page_mutant account-send index "$CFG" '' account-changed-before-send account-cha
   "  if (!Array.isArray(accounts) || lower(accounts[0] || '') !== lower(sealed.from)) {" '  if (false) { // mutant'
 
 # item 7: rpc.js reads from a node on another chain after a failover (unit test)
-echo "::group::mutant rpc-chain (unit test)"
-mutate web/src/rpc.js 'const wrong = String(id).toLowerCase() !== expect; // guard: a node on another chain is not read from' 'const wrong = false; // mutant'
-if node --test --test-reporter=tap --test-name-pattern='fails over to must answer chain' web/test/page.test.mjs > "$OUT/rpc-chain.log" 2>&1; then
-  cat "$OUT/rpc-chain.log"
-  echo "mutant rpc-chain: the unit test passed with the chain check taken out: the check does not bite"
-  exit 1
-fi
-grep -q 'not ok .*fails over to must answer chain' "$OUT/rpc-chain.log" || { cat "$OUT/rpc-chain.log"; echo "mutant rpc-chain: the run failed, but not on the chain test"; exit 1; }
-grep -E 'not ok|Missing expected rejection|AssertionError' "$OUT/rpc-chain.log" | head -5
-restore
-note "page mutant rpc-chain: caught by the unit test 'rpc: a node the call fails over to must answer chain 0xc4 before it is read'"
-echo "::endgroup::"
+unit_mutant rpc-chain web/src/rpc.js 'fails over to must answer chain' \
+  'const wrong = String(id).toLowerCase() !== expect; // guard: a node on another chain is not read from' 'const wrong = false; // mutant'
+
+# review round 2, test strength: guards that had no probe that fails without them
+unit_mutant rpc-recheck web/src/rpc.js 'asked its chain again' \
+  "        if (expect && method !== 'eth_chainId' && (k > 0 || !checked.has(i))) await chainOk(i, url);" \
+  "        if (expect && method !== 'eth_chainId' && !checked.has(i)) await chainOk(i, url); // mutant"
+page_mutant site-token index "$CFG" '' site-token-forged site-token-forged '^ended in ready with seal enabled' web/src/app.js \
+  '    else if (lower(site.circuits) !== lower(CFG.site.circuits) || site.tokenId !== BigInt(CFG.site.tokenId)) {' '    else if (false) { // mutant'
+page_mutant wallet-lock index "$CFG" '' inputs-locked-while-sending inputs-locked-while-sending 'while the wallet was asked to send: wallet-pick$' web/src/app.js \
+  "  for (const id of ['note', 'reply', 'postage', 'wallet-pick']) \$(id).disabled = S.busy;" "  for (const id of ['note', 'reply', 'postage']) \$(id).disabled = S.busy; // mutant"
+page_mutant receipt-to index "$CFG" '' receipt-to-another-contract receipt-to-another-contract '^ended in included on a receipt to another contract' web/src/app.js \
+  "  if (lower(r.to || '') !== lower(CFG.desk)) return 'the receipt names another contract than the desk.';" '  // mutant: the receipt to is not compared'
+page_mutant receipt-from index "$CFG" '' receipt-from-another-sender receipt-from-another-sender '^ended in included on a receipt from another sender' web/src/app.js \
+  "  if (lower(r.from || '') !== lower(send.sealed.from)) return 'the receipt names another sender than this wallet.';" '  // mutant: the receipt from is not compared'
+page_mutant delivered-payer index "$CFG" '' delivered-payer-forged delivered-payer-forged '^ended in included with match "yes" while the Delivered record names payer' web/src/app.js \
+  '  const sameDelivery = d.postage === sealed.value && lower(d.sender) === lower(sealed.from);' '  const sameDelivery = true; // mutant'
+page_mutant delivered-emitter index "$CFG" '' delivered-emitter-forged delivered-emitter-forged '^ended in included with match "yes" while the Delivered record came from' web/src/app.js \
+  '    if (lower(l.address) !== lower(CFG.desk)) continue;' '    // mutant: a Delivered log from any contract'
+page_mutant inbox-sender index "$CFG" '' inbox-sender-forged inbox-sender-forged '^ended in included with match "yes" while the inbox entry names sender' web/src/app.js \
+  '  const fromDesk = entry && lower(entry.from) === lower(S.deskContainer);' '  const fromDesk = !!entry; // mutant'
+page_mutant inbox-payer index "$CFG" '' inbox-payer-forged inbox-payer-forged '^the claim line shows payer "matches"' web/src/app.js \
+  '  if (claimed && lower(claimed) === lower(rc.sender)) {' '  if (claimed) { // mutant'
+page_mutant checker-floor-send checker "$CFG" checker checker-floor-set-before-send checker-floor-set-before-send 'eth_sendTransaction was requested for the checked floor' web/src/checker.js \
+  '    if (fieldFloor !== ready.floor) {' '    if (false) { // mutant'
+page_mutant checker-account-send checker "$CFG" checker checker-account-changed-before-send checker-account-changed-before-send 'eth_sendTransaction was requested after the wallet moved' web/src/checker.js \
+  "    if (!Array.isArray(accounts) || lower(accounts[0] || '') !== ready.account) {" '    if (false) { // mutant'
 
 # item 7: a fork started at another block than the pinned one (restarts anvil, so last)
 echo "::group::mutant fork-block (anvil-start.sh)"
@@ -128,6 +166,7 @@ fi
 grep -q 'not the pinned FORK_BLOCK' "$OUT/fork-block.log" || { cat "$OUT/fork-block.log"; echo "mutant fork-block: anvil-start.sh failed, but not on the block check"; exit 1; }
 grep 'not the pinned FORK_BLOCK' "$OUT/fork-block.log"
 restore
+CAUGHT=$((CAUGHT + 1))
 note "page mutant fork-block: caught by the eth_blockNumber check in anvil-start.sh"
 echo "::endgroup::"
-note "page mutants: 13 of 13 caught"
+note "page mutants: $CAUGHT caught, each by its own probe or test (a mutant that is not caught stops this script)"

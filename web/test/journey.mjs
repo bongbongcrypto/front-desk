@@ -15,7 +15,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as abi from '../src/abi.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { keccak_256 } from '@noble/hashes/sha3.js';
-import { digestOf, fromHex, toHex } from '../seal.js';
+import { digestOf, fromHex, toHex, publicKeyOf } from '../seal.js';
 import { revertDataOf } from '../src/rpc.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -151,8 +151,10 @@ on('Runtime.exceptionThrown', (p) => {
 });
 on('Log.entryAdded', (p) => append(files.console, `log.${p.entry.level} [${p.entry.source}] ${p.entry.text} ${p.entry.url ?? ''}`));
 
-// before(method, req): runs before a request is forwarded (a probe acts on the page at that moment); edit(method, req, json):
-// rewrites the node's answer. Both are cleared after every probe.
+// before(method, req, host): runs before a request is forwarded (a probe acts on the page at that moment); edit(method,
+// req, json, host): rewrites the node's answer. host is the RPC host asked (rpc.xlayer.tech or xlayerrpc.okx.com), so a
+// probe can make one node lie while the other tells the truth. The test wallet asks rpc.xlayer.tech. Both are cleared
+// after every probe.
 const net = { primaryDown: false, failInboxAt: false, fakeImpl: false, methods: [], calls: [], before: null, edit: null };
 function resetNet() {
   Object.assign(net, { primaryDown: false, failInboxAt: false, fakeImpl: false, before: null, edit: null });
@@ -197,9 +199,10 @@ on('Fetch.requestPaused', async (p) => {
     return;
   }
   if (method === 'eth_call') net.calls.push(String(req?.params?.[0]?.data ?? ''));
+  const host = new URL(request.url).host;
   if (net.before) {
     try {
-      await net.before(method, req);
+      await net.before(method, req, host);
     } catch (e) {
       append(files.rpc, `before hook error: ${e.message}`);
     }
@@ -208,7 +211,7 @@ on('Fetch.requestPaused', async (p) => {
   let text = await r.text();
   if (net.edit) {
     try {
-      const out = net.edit(method, req, JSON.parse(text));
+      const out = net.edit(method, req, JSON.parse(text), host);
       if (out) {
         text = JSON.stringify(out);
         append(files.rpc, `EDITED (probe hook) ${method} -> ${text.slice(0, 300)}`);
@@ -243,7 +246,8 @@ function shim(mode, account = FORK.visitor) {
   const reject = () => { const e = new Error('User rejected the request.'); e.code = 4001; return e; };
   // window.__fdWallet lists every method asked of any wallet, window.__fdWalletLog names the wallet too ("A eth_accounts").
   // A probe can move the wallet to another account (window.__fdAccount) or network (window.__fdChainId), and can make
-  // the wallet refuse every send (window.__fdRejectSend); window.__fdSendFrom keeps the from of the last send asked.
+  // the wallet refuse every send (window.__fdRejectSend); window.__fdSendFrom and __fdSendValue keep the from and the
+  // value of the last send asked.
   const make = (tag) => ({
     isFrontDeskTest: true,
     async request({ method, params }) {
@@ -257,6 +261,7 @@ function shim(mode, account = FORK.visitor) {
       }
       if (method === 'eth_sendTransaction') {
         window.__fdSendFrom = String((params && params[0] && params[0].from) || '').toLowerCase();
+        window.__fdSendValue = String((params && params[0] && params[0].value) || '');
         if (MODE === 'reject' || MODE === 'two-wallets' || window.__fdRejectSend) throw reject();
         if (MODE === 'slow-reject') {
           // holds the confirm step open until the probe sets window.__fdRelease, then rejects: nothing is sent
@@ -433,7 +438,7 @@ const ctx = { sealed: null, count0: null, idx: null, hash: null };
 // the demo key derived from the published label, used to show a note on a page without a demo key does not open with it
 const DEMO_LABEL_SECRET = sha256(new TextEncoder().encode('front-desk/demo-inbox-key/v1'));
 // a send has ended in one of these states
-const SEND_ENDED = `(() => { const s = document.getElementById('status').dataset.state; return ['included', 'digest-mismatch', 'failed', 'pending-unknown', 'hub-refused', 'rejected', 'wallet-error', 'rpc-down'].includes(s) || /^(site-off|unknown-site|no-key|key-changed|postage-low|postage-high|rate-limited|duplicate|desk-)/.test(s) ? s : ''; })()`;
+const SEND_ENDED = `(() => { const s = document.getElementById('status').dataset.state; return ['included', 'digest-mismatch', 'failed', 'pending-unknown', 'receipt-unknown', 'hub-refused', 'rejected', 'wallet-error', 'rpc-down', 'node-disagrees', 'node-unconfirmed'].includes(s) || /^(site-off|unknown-site|no-key|key-changed|postage-low|postage-high|rate-limited|duplicate|desk-)/.test(s) ? s : ''; })()`;
 // the note a send left in the hub: its inbox entry and the payload of its Sent log, read from anvil
 async function sentPayload(idx) {
   const entry = abi.decode.inboxAt(await call(FORK.hub, abi.calldata('inboxAt', FORK.site, idx)));
@@ -709,6 +714,102 @@ if (process.env.CHECK === 'checker' || process.env.CHECK === 'checker-mainnet') 
     must(b === 'switch-on disabled, switch-on check disabled', `after the name was edited to 1.2.999999: ${b}, so the switch-on for ${FORK.siteName} could still be sent`);
     return `name edited, ${b}`;
   });
+
+  // review round 2 probes (checker)
+  const dataOf = (req) => String(req?.params?.[0]?.data ?? '');
+  const SWITCH_ENDED = `(() => { const s = document.getElementById('status').dataset.state; return ['switched-on', 'switch-unknown', 'switch-failed', 'failed', 'rejected', 'wallet-error', 'node-disagrees', 'node-unconfirmed'].includes(s) ? s : ''; })()`;
+  await probe('checker-endpoint-forged', async () => {
+    // the node answers keyFor with the endpoint of another container; the checker must not put it in the config block
+    const forged = '0x' + '00'.repeat(11) + 'c4' + FORK.deskContainer.slice(2).toLowerCase();
+    net.edit = (method, req, j) => {
+      if (method !== 'eth_call' || !dataOf(req).startsWith(abi.FN.keyFor[0]) || typeof j.result !== 'string') return null;
+      j.result = j.result.slice(0, 66) + forged.slice(2) + j.result.slice(130);
+      return j;
+    };
+    await loadPage('wallet', FORK.siteHolder);
+    await waitFor(`document.getElementById('status').dataset.state === 'ready'`, 20000, 'not ready');
+    const end = await runCheck(FORK.siteName);
+    const block = await ev(`document.getElementById('form-block').hidden ? '' : document.getElementById('config-block').textContent`);
+    const pinned = block.includes(forged.slice(2));
+    const sw = !(await ev(`document.getElementById('switch-check').disabled`));
+    must(end === 'endpoint-mismatch' && !pinned && !sw, `ended in ${end}; the config block ${pinned ? `pins the forged endpoint ${forged}` : 'does not pin it'}; switch-on check ${sw ? 'enabled' : 'disabled'}`);
+    return await text('status');
+  });
+  await probe('checker-node-forged-check', async () => {
+    // one node says the desk would accept a switch-on from an account that does not hold the site; the other node
+    // tells the truth
+    net.edit = (method, req, j, host) => {
+      if (host !== 'rpc.xlayer.tech' || method !== 'eth_call' || !dataOf(req).startsWith(abi.FN.switchOn[0]) || !j.error) return null;
+      return { jsonrpc: '2.0', id: j.id, result: '0x' };
+    };
+    await loadPage('wallet');
+    await waitFor(`document.getElementById('status').dataset.state === 'ready'`, 20000, 'not ready');
+    must((await runCheck(FORK.siteName)) === 'checked', 'check failed');
+    await mark();
+    must((await click('switch-check')) === 'clicked', 'switch-check disabled');
+    const end = await settled(20000, 'the switch-on check did not end');
+    const sendOn = !(await ev(`document.getElementById('switch-send').disabled`));
+    must(end === 'not-holder' && !sendOn, `ended in ${end} with switch-on ${sendOn ? 'enabled' : 'disabled'} for ${lower(FORK.visitor)}, who does not hold the site, after rpc.xlayer.tech alone said the desk would accept it`);
+    return await text('status');
+  });
+  await probe('checker-readback-forged', async () => {
+    // after the switch-on is sent, the desk's siteOf names another token; "switched on" must not show
+    await switchReady();
+    let sent = false;
+    net.before = async (method) => {
+      if (method === 'eth_sendTransaction') sent = true;
+    };
+    net.edit = (method, req, j) => {
+      if (!sent || method !== 'eth_call' || !dataOf(req).startsWith(abi.FN.siteOf[0]) || typeof j.result !== 'string') return null;
+      j.result = j.result.slice(0, 130) + abi.word(BigInt('0x' + j.result.slice(130, 194)) + 1n) + j.result.slice(194);
+      return j;
+    };
+    await mark();
+    must((await click('switch-send')) === 'clicked', 'switch-on disabled after a passing check');
+    const end = await waitFor(SWITCH_ENDED, 40000, 'the switch-on did not end');
+    must(sent, `the switch-on was not sent (ended in ${end})`);
+    must(end === 'switch-unknown', `ended in ${end} while the desk read back the site for another token: ${await text('status')}`);
+    return await text('status');
+  });
+  await probe('checker-busy-after-send', async () => {
+    // the check that follows an included switch-on must keep Check and the name field locked until it ends
+    await switchReady();
+    let sent = false;
+    let seen = null;
+    net.before = async (method, req) => {
+      if (method === 'eth_sendTransaction') sent = true;
+      else if (sent && seen === null && method === 'eth_call' && dataOf(req).startsWith(abi.FN.cpuAt[0])) {
+        seen = await ev(`['check', 'name'].filter((id) => !document.getElementById(id).disabled).join(',')`);
+      }
+    };
+    await mark();
+    must((await click('switch-send')) === 'clicked', 'switch-on disabled after a passing check');
+    const end = await waitFor(SWITCH_ENDED, 40000, 'the switch-on did not end');
+    must(seen !== null, `the check after the switch-on was not seen (ended in ${end})`);
+    must(seen === '', `${seen} enabled while the check after the switch-on ran, so a second check could overlap it (ended in ${end})`);
+    return `check and name locked while the check after the switch-on ran (ended in ${end})`;
+  });
+  await probe('checker-floor-set-before-send', async () => {
+    // the floor changes without an input event after the check; the send must compare the field again
+    await switchReady();
+    await ev(`window.__fdWallet = []; window.__fdRejectSend = true; document.getElementById('floor').value = '0.0009'; true`);
+    await mark();
+    must((await click('switch-send')) === 'clicked', 'switch-on disabled after a passing check');
+    const end = await settled(30000, 'the switch-on did not end');
+    const sent = await walletSent();
+    must(end === 'floor-changed' && !sent, `ended in ${end}; eth_sendTransaction ${sent ? 'was requested' : 'was not requested'} for the checked floor while the field shows 0.0009`);
+    return await text('status');
+  });
+  await probe('checker-account-changed-before-send', async () => {
+    await switchReady();
+    await ev(`window.__fdWallet = []; window.__fdAccount = ${JSON.stringify(lower(FORK.visitor))}; window.__fdRejectSend = true; true`);
+    await mark();
+    must((await click('switch-send')) === 'clicked', 'switch-on disabled after a passing check');
+    const end = await settled(30000, 'the switch-on did not end');
+    const sent = await walletSent();
+    must(end === 'account-changed' && !sent, `ended in ${end}; eth_sendTransaction ${sent ? 'was requested' : 'was not requested'} after the wallet moved to another account`);
+    return await text('status');
+  });
   finish();
 }
 
@@ -983,12 +1084,12 @@ await probe('inputs-locked-while-sending', async () => {
   await readyWithNote('slow-reject', NOTE + ' Locked fields probe.');
   must((await click('send')) === 'clicked', 'send disabled');
   await waitFor(`document.getElementById('status').dataset.state === 'confirm'`, 20000, 'the confirm step did not show');
-  const open = await ev(`['note', 'reply', 'postage'].filter((id) => !document.getElementById(id).disabled).join(',')`);
+  const open = await ev(`['note', 'reply', 'postage', 'wallet-pick'].filter((id) => !document.getElementById(id).disabled).join(',')`);
   await ev(`window.__fdRelease = true; true`);
   await waitFor(`document.getElementById('status').dataset.state === 'rejected'`, 20000, 'the held send was not rejected');
   must(open === '', `fields editable while the wallet was asked to send: ${open}`);
-  must(await ev(`['note', 'reply', 'postage'].every((id) => !document.getElementById(id).disabled)`), 'fields stayed locked after the send ended');
-  return 'note, reply and postage locked during the send, unlocked after';
+  must(await ev(`['note', 'reply', 'postage', 'wallet-pick'].every((id) => !document.getElementById(id).disabled)`), 'fields stayed locked after the send ended');
+  return 'note, reply, postage and the wallet picker locked during the send, unlocked after';
 });
 
 await probe('chain-changed-before-send', async () => {
@@ -1059,9 +1160,11 @@ await probe('digest-forged', async () => {
 
 await probe('rpc-wrong-chain-at-load', async () => {
   // every node answers eth_chainId with chain 1: the page names the wrong chain and reads nothing else
+  let forged = 0;
   net.edit = (method, req, j) => {
     if (method !== 'eth_chainId' || typeof j.result !== 'string') return null;
     j.result = '0x1';
+    forged++;
     return j;
   };
   // a request still in flight from the last probe's page must not count as this page's read: park on about:blank
@@ -1072,11 +1175,12 @@ await probe('rpc-wrong-chain-at-load', async () => {
     await new Promise((r) => setTimeout(r, 500));
   }
   const from = net.methods.length;
+  forged = 0; // the forged answers this page got, so a mutant run can tell the chain check from a network failure
   await loadPage('none');
   const end = await settled(20000, 'the page did not settle');
   const after = [...new Set(net.methods.slice(from).filter((m) => m !== 'eth_chainId'))];
   const on = await ev(`['seal', 'send'].filter((id) => !document.getElementById(id).disabled).join(',')`);
-  must(end === 'rpc-wrong-chain' && !after.length && !on, `ended in ${end}; methods read after the chain id: ${after.join(',') || 'none'}; enabled: ${on || 'none'}`);
+  must(end === 'rpc-wrong-chain' && !after.length && !on, `ended in ${end}; forged chain-id answers ${forged}; methods read after the chain id: ${after.join(',') || 'none'}; enabled: ${on || 'none'}`);
   return await text('status');
 });
 
@@ -1172,6 +1276,129 @@ await probe('account-changed-before-send', async () => {
   const sent = await walletSent();
   must(moved, 'the desk check of the send was not seen');
   must(end === 'account-changed' && !sent, `ended in ${end}; eth_sendTransaction ${sent ? 'was requested' : 'was not requested'} after the wallet moved to another account`);
+  return await text('status');
+});
+
+// review round 2 probes (note page). One node lies while the other tells the truth: rpc.xlayer.tech answers with
+// another site key or a higher floor; the page must not send on what that node alone reported.
+const LIAR = 'rpc.xlayer.tech';
+const ATTACKER_KEY = toHex(publicKeyOf(sha256(new TextEncoder().encode('front-desk/test/attacker-key'))));
+const oneNodeProbe = (name, forge, what) => probe(name, async () => {
+  await nextMinute();
+  net.edit = (method, req, j, host) => (host === LIAR ? forge(method, req, j) : null);
+  await readyWithNote('wallet', NOTE + ` ${name} probe.`);
+  await ev(`window.__fdWallet = []; window.__fdRejectSend = true; window.__fdSendValue = ''; true`);
+  must((await click('send')) === 'clicked', 'send disabled');
+  const end = await settled(60000, 'the send did not end');
+  const sent = await walletSent();
+  const value = await ev(`window.__fdSendValue`);
+  must(end === 'node-disagrees' && !sent, `ended in ${end}; eth_sendTransaction ${sent ? `was requested (value ${value})` : 'was not requested'} with ${what} that ${LIAR} alone reported`);
+  return await text('status');
+});
+await oneNodeProbe('node-key-forged', (method, req, j) => {
+  if (method !== 'eth_call') return null;
+  const d = calldataOf(req);
+  if (d.startsWith(abi.FN.accepting[0]) && typeof j.result === 'string') {
+    j.result = j.result.slice(0, 130) + ATTACKER_KEY.slice(2) + j.result.slice(194);
+    return j;
+  }
+  // the desk check of a note sealed to that key: the lying node says the desk would accept it
+  if (d.startsWith(abi.FN.submit[0]) && j.error) return { jsonrpc: '2.0', id: j.id, result: '0x' + abi.word(99n) };
+  return null;
+}, `site key ${ATTACKER_KEY}`);
+await oneNodeProbe('node-floor-forged', (method, req, j) => {
+  if (method !== 'eth_call' || !calldataOf(req).startsWith(abi.FN.accepting[0]) || typeof j.result !== 'string') return null;
+  j.result = j.result.slice(0, 66) + abi.word(BigInt('0x' + j.result.slice(66, 130)) * 10n) + j.result.slice(130);
+  return j;
+}, 'a floor ten times the desk floor');
+
+await probe('desk-receipt-forged', async () => {
+  // the desk receipt read at the receipt block names another payer; the page must not show a match
+  await nextMinute();
+  await readyWithNote('wallet', NOTE + ' Desk receipt probe.');
+  const other = '0x' + '00'.repeat(19) + '0b';
+  net.edit = (method, req, j) => {
+    if (method !== 'eth_call' || !calldataOf(req).startsWith(abi.FN.receiptOf[0]) || req.params[1] === 'latest' || typeof j.result !== 'string') return null;
+    j.result = '0x' + abi.word(other) + j.result.slice(66);
+    return j;
+  };
+  must((await click('send')) === 'clicked', 'send disabled');
+  const end = await settled(60000, 'the send did not end');
+  const m = await ev(`document.getElementById('r-match').dataset.match`);
+  const paid = await text('r-sender');
+  net.edit = null;
+  must(end === 'receipt-unknown' && m !== 'yes', `ended in ${end} with match "${m}" while the desk receipt names payer ${other} (Paid by: ${paid})`);
+  must((await click('receipt-retry')) === 'clicked', 'check again disabled');
+  await waitFor(`document.getElementById('status').dataset.state === 'included'`, 30000, 'check again did not settle the receipt');
+  must((await ev(`document.getElementById('r-match').dataset.match`)) === 'yes', 'no match after check again');
+  return `unknown on a desk receipt that names ${other}, then included after check again`;
+});
+
+await receiptProbe('receipt-to-another-contract', (r) => { r.to = '0x' + '00'.repeat(19) + '0c'; }, 'a receipt to another contract');
+await receiptProbe('receipt-from-another-sender', (r) => { r.from = '0x' + '00'.repeat(19) + '0d'; }, 'a receipt from another sender');
+
+// a send whose receipt, Delivered record or inbox entry the node rewrites; the page must not say "Match"
+const forgedDelivery = (name, edit, want, what) => probe(name, async () => {
+  await nextMinute();
+  await readyWithNote('wallet', NOTE + ` ${name} probe.`);
+  net.edit = edit;
+  must((await click('send')) === 'clicked', 'send disabled');
+  const end = await settled(60000, 'the send did not end');
+  const m = await ev(`document.getElementById('r-match').dataset.match`);
+  const line = await text('r-match');
+  must(end === want && m !== 'yes', `ended in ${end} with match "${m}" while ${what}: ${await text('status')} | ${line}`);
+  return `${end}: ${await text('status')} | ${line}`;
+});
+const OTHER = (n) => '0x' + '00'.repeat(19) + n;
+const deliveredLogs = (change) => (method, req, j) => {
+  if (method !== 'eth_getTransactionReceipt' || !j.result) return null;
+  for (const l of j.result.logs || []) if (lower((l.topics || [])[0] ?? '') === abi.TOPIC.Delivered[0]) change(l);
+  return j;
+};
+await forgedDelivery('delivered-payer-forged', deliveredLogs((l) => { l.topics[3] = '0x' + abi.word(OTHER('0e')); }), 'digest-mismatch', `the Delivered record names payer ${OTHER('0e')}`);
+await forgedDelivery('delivered-emitter-forged', deliveredLogs((l) => { l.address = OTHER('1e'); }), 'failed', `the Delivered record came from ${OTHER('1e')}`);
+await forgedDelivery('inbox-sender-forged', (method, req, j) => {
+  if (method !== 'eth_call' || !calldataOf(req).startsWith(abi.FN.inboxAt[0]) || req.params[1] === 'latest' || typeof j.result !== 'string') return null;
+  j.result = '0x' + abi.word(OTHER('2e')) + j.result.slice(66);
+  return j;
+}, 'digest-mismatch', `the inbox entry names sender ${OTHER('2e')}`);
+
+await probe('inbox-payer-forged', async () => {
+  // the demo inbox's claim line: the desk receipt names another payer than the claim in the opened note
+  await nextMinute();
+  await readyWithNote('wallet', NOTE + ' Inbox payer probe.');
+  must((await click('send')) === 'clicked', 'send disabled');
+  const end = await waitFor(SEND_ENDED, 60000, 'the send did not finish');
+  must(end === 'included', `send ended in ${end}: ${await text('status')}`);
+  const li = `document.querySelector('#inbox-list li[data-index="${await text('r-index')}"]')`;
+  await waitFor(`${li} && ${li}.querySelector('.claim')`, 20000, 'the demo inbox did not open the note');
+  must((await ev(`${li}.querySelector('.claim').dataset.payer`)) === 'matches', 'the real payer did not match');
+  const other = OTHER('3e');
+  net.edit = (method, req, j) => {
+    if (method !== 'eth_call' || !calldataOf(req).startsWith(abi.FN.receiptOf[0]) || req.params[1] !== 'latest' || typeof j.result !== 'string') return null;
+    j.result = '0x' + abi.word(other) + j.result.slice(66);
+    return j;
+  };
+  await ev(`(() => { for (const c of ${li}.querySelectorAll('.claim')) c.remove(); ${li}.querySelector('button').click(); return true; })()`);
+  await waitFor(`${li}.querySelector('.claim')`, 20000, 'the note did not open again');
+  const payer = await ev(`${li}.querySelector('.claim').dataset.payer`);
+  const opened = await ev(`!!${li}.querySelector('.bubble[data-opened="1"]')`);
+  const claim = await ev(`${li}.querySelector('.claim').textContent`);
+  must(opened && payer === 'differs', `the claim line shows payer "${payer}" (opened ${opened}) while the desk receipt names ${other}: ${claim}`);
+  return claim;
+});
+
+await probe('site-token-forged', async () => {
+  // the desk holds the endpoint for another token than the one this page was built for
+  net.edit = (method, req, j) => {
+    if (method !== 'eth_call' || !calldataOf(req).startsWith(abi.FN.siteOf[0]) || typeof j.result !== 'string') return null;
+    j.result = j.result.slice(0, 130) + abi.word(BigInt('0x' + j.result.slice(130, 194)) + 1n) + j.result.slice(194);
+    return j;
+  };
+  await loadPage('none');
+  const end = await state();
+  const sealOn = !(await ev(`document.getElementById('seal').disabled`));
+  must(end === 'site-mismatch' && !sealOn, `ended in ${end} with seal ${sealOn ? 'enabled' : 'disabled'} while the desk holds the endpoint for another token`);
   return await text('status');
 });
 
