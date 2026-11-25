@@ -184,7 +184,9 @@ page_mutant checker-endpoint checker "$CFG" checker checker-endpoint-forged chec
   '  if (lower(kf.endpoint) !== derived) { // guard: the endpoint is derived from the container' '  if (false) { // mutant'
 page_mutant checker-nodes checker "$CFG" checker checker-node-forged-check checker-node-forged-check '^ended in switch-ok with switch-on enabled' web/src/checker.js \
   '    for (const node of NODES) { // guard: the switch-on check runs on every node that answers' '    for (const node of NODES.slice(0, 1)) { // mutant: the lying node alone'
-page_mutant checker-disagree checker "$CFG" checker checker-node-forged-check checker-node-forged-check '^ended in switch-ok with switch-on enabled' web/src/checker.js \
+# without the disagreement check the honest node's refusal still keeps switching on closed, but the screen gives that
+# refusal (not-holder) and does not say the nodes disagree
+page_mutant checker-disagree checker "$CFG" checker checker-node-forged-check checker-node-forged-check '^ended in not-holder with switch-on disabled' web/src/checker.js \
   '    if (split) { // guard: the nodes that answer give the same result' '    if (false) { // mutant'
 page_mutant checker-silent-name checker "$CFG" checker checker-one-silent checker-one-silent 'refused by CORS: .*Checked on 1 of 2 nodes\. Send it' web/src/checker.js \
   '        else silent.push(node.host); // guard: a checker node that does not answer is named and not counted' '        else; // mutant: a silent node is not named'
