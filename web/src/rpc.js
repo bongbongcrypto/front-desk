@@ -86,8 +86,10 @@ export function createRpc(urls, { timeoutMs = 10000, fetchImpl } = {}) {
     const tried = [];
     let last = 'no node configured';
     let refused = null; // a node answered with a JSON-RPC error: the request itself was refused, not the network
+    // the order is fixed when the call starts: another call may move `preferred` while this one waits on a node
+    const start = preferred;
     for (let k = 0; k < urls.length; k++) {
-      const i = (preferred + k) % urls.length;
+      const i = (start + k) % urls.length;
       const url = urls[i];
       tried.push(new URL(url).host);
       try {

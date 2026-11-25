@@ -207,8 +207,13 @@ export function decodeRevert(data) {
   try {
     const w = words('0x' + data.slice(10));
     if (types[0] === 'string') {
-      const off = Number(asUint(w[0])) / 32;
-      const len = Number(asUint(w[off]));
+      // offset and length are checked against the data before anything is built from them
+      const offBytes = asUint(need(w, 1, name)[0]);
+      if (offBytes % 32n !== 0n || offBytes / 32n >= BigInt(w.length)) throw new Error('bad string offset');
+      const off = Number(offBytes / 32n);
+      const lenBig = asUint(w[off]);
+      if (lenBig > BigInt((w.length - off - 1) * 32)) throw new Error('string runs past the data');
+      const len = Number(lenBig);
       const h = w.slice(off + 1).join('').slice(0, len * 2);
       const bytes = new Uint8Array(len);
       for (let i = 0; i < len; i++) bytes[i] = Number.parseInt(h.substr(2 * i, 2), 16);

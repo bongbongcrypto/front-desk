@@ -82,6 +82,9 @@ function showError(e) {
 function updateSendButton() {
   $('send').disabled = !(S.canSend && S.implOk && !S.busy);
   $('seal').disabled = !(S.canSend && !S.busy);
+  // the note, reply and postage are locked while a seal or send runs, so the screen never shows other values than
+  // the ones being sealed and sent
+  for (const id of ['note', 'reply', 'postage', 'wallet-pick']) $(id).disabled = S.busy;
 }
 
 // ------------------------------------------------------------------ load
@@ -126,7 +129,12 @@ async function load() {
       desk('retired').then(decode.bool),
       desk('deliveries').then(decode.uint),
     ]);
-    S.site = kf.endpoint;
+    // the page sends to the endpoint pinned in its config; a node that reports another one for the site is not followed
+    if (lower(kf.endpoint) !== lower(CFG.site.endpoint)) {
+      setStatus('site-mismatch', `The hub reports endpoint ${kf.endpoint} for this site, not ${CFG.site.endpoint} that this page was built for. Nothing is read for it and nothing can be sent.`);
+      return;
+    }
+    S.site = lower(CFG.site.endpoint);
     S.deskEndpoint = dEp;
     S.deskContainer = dCont;
     S.bps = bps;
@@ -146,7 +154,9 @@ async function load() {
     let reason = null;
     if (retired) reason = explainRevert({ name: 'DeskRetired' });
     else if (lower(site.circuits) === '0x' + '0'.repeat(40)) reason = explainRevert({ name: 'UnknownSite' });
-    else if (!site.on) reason = explainRevert({ name: 'SiteOff' });
+    else if (lower(site.circuits) !== lower(CFG.site.circuits) || site.tokenId !== BigInt(CFG.site.tokenId)) {
+      reason = { state: 'site-mismatch', text: 'The desk holds this endpoint for another site than the one this page was built for. Nothing can be sent.' };
+    } else if (!site.on) reason = explainRevert({ name: 'SiteOff' });
     else if (!kf.usable) reason = explainRevert({ name: 'NoUsableKey' });
     else if (lower(kf.current) !== lower(site.holder)) reason = explainRevert({ name: 'SiteHolderChanged' });
     else if (!acc.ok) reason = { state: 'not-accepting', text: 'The desk is not accepting notes for this site right now.' };
@@ -277,6 +287,7 @@ async function sealNote(from) {
     return null;
   }
   const value = postageWei(); // throws with a plain message on bad input
+  const reply = $('reply').value.trim();
   const acc = decode.accepting(await desk('accepting', S.site));
   if (/^0x0{64}$/.test(acc.key)) {
     const x = explainRevert({ name: 'NoUsableKey' });
@@ -286,7 +297,7 @@ async function sealNote(from) {
   const siteKey = fromHex(acc.key, 32);
   const recipients = [siteKey];
   if (DEMO_PUB && toHex(DEMO_PUB) !== lower(acc.key)) recipients.push(DEMO_PUB);
-  const content = encodeNote({ body: deskNoteBody({ visitor: from, reply: $('reply').value.trim(), text }), ts: Date.now() });
+  const content = encodeNote({ body: deskNoteBody({ visitor: from, reply, text }), ts: Date.now() });
   const payload = seal({ content, recipients, to: S.site, from: S.deskEndpoint, hub: CFG.hub, ref: ZERO32, chainId: CFG.chainId });
   const digest = digestOf(fromHex(ZERO32), payload);
   const sealed = { payload, digest, key: acc.key, from, value, data: encodeSubmit(S.site, ZERO32, payload, acc.key), slots: recipients.length };
@@ -383,6 +394,43 @@ async function enoughBalance(sealed) {
   return false;
 }
 
+// right before the wallet is asked to send, the hub implementation, the wallet's network and its account are read
+// again. A change, or a read that fails, stops the send: nothing is sent on a value that could not be confirmed.
+async function confirmBeforeSend(sealed) {
+  let impl;
+  try {
+    impl = decode.address(await rpc.call('eth_getStorageAt', [CFG.hub, IMPL_SLOT, 'latest']));
+  } catch (e) {
+    setStatus('impl-unknown', `The hub implementation could not be read just before sending, so nothing was sent. ${explainError(e).text}`);
+    return false;
+  }
+  setText('impl-read', short(impl));
+  if (lower(impl) !== lower(CFG.hubImplementation)) {
+    S.implOk = false;
+    $('impl-warning').hidden = false;
+    setStatus('impl-differs', 'The hub implementation changed after this page loaded. Nothing was sent. You can read the inbox. Sending is paused.');
+    return false;
+  }
+  let chain;
+  let accounts;
+  try {
+    chain = lower(await S.provider.request({ method: 'eth_chainId' }));
+    accounts = await S.provider.request({ method: 'eth_accounts' });
+  } catch (e) {
+    setStatus('wallet-error', `The wallet could not be read just before sending, so nothing was sent: ${e && e.message ? e.message : String(e)}`);
+    return false;
+  }
+  if (chain !== CHAIN_HEX) {
+    setStatus('wrong-network', 'The wallet moved to another network before sending. Switch it back to X Layer (chain 196) and send again. Nothing was sent.');
+    return false;
+  }
+  if (!Array.isArray(accounts) || lower(accounts[0] || '') !== lower(sealed.from)) {
+    setStatus('account-changed', 'The wallet account changed after the note was sealed. Nothing was sent. Send again to seal it for the new account.');
+    return false;
+  }
+  return true;
+}
+
 async function onSend() {
   if (S.busy || !S.canSend || !S.implOk) return;
   S.busy = true;
@@ -408,6 +456,7 @@ async function onSend() {
     const sim = await simulate(sealed, S.account);
     if (!sim.ok) return;
     await estimateGas(sealed, S.account);
+    if (!(await confirmBeforeSend(sealed))) return;
     setStatus('confirm', 'Confirm the transaction in your wallet.');
     try {
       hash = await S.provider.request({
@@ -458,6 +507,14 @@ function sendUnknown(send, e) {
   $('receipt-retry').hidden = false;
 }
 
+function receiptProblem(r, send) {
+  if (lower(r.transactionHash || '') !== send.hash) return `the node answered with a receipt for ${String(r.transactionHash)}, not for this transaction.`;
+  if (r.status !== '0x1' && r.status !== '0x0') return 'the node answered with a receipt without a clear status.';
+  if (lower(r.to || '') !== lower(CFG.desk)) return 'the receipt names another contract than the desk.';
+  if (lower(r.from || '') !== lower(send.sealed.from)) return 'the receipt names another sender than this wallet.';
+  return null;
+}
+
 async function settle(send) {
   $('receipt-retry').hidden = true;
   if (!send.receipt) {
@@ -468,14 +525,21 @@ async function settle(send) {
       $('receipt-retry').hidden = false;
       return;
     }
+    // a receipt is kept when it is this transaction's, from this wallet to the desk, with a clear status;
+    // anything else is unknown and is read again on "Check again"
+    const bad = receiptProblem(r, send);
+    if (bad) {
+      sendUnknown(send, new Error(bad));
+      return;
+    }
     send.receipt = r;
   }
   const receipt = send.receipt;
   setText('r-block', BigInt(receipt.blockNumber).toString());
-  if (receipt.status !== '0x1') {
+  if (receipt.status === '0x0') {
     let why = 'The reason could not be read.';
     try {
-      await ethCall(CFG.desk, send.sealed.data, { from: S.account, value: send.sealed.value, block: receipt.blockNumber });
+      await ethCall(CFG.desk, send.sealed.data, { from: send.sealed.from, value: send.sealed.value, block: receipt.blockNumber });
     } catch (e) {
       if (e instanceof RevertError) why = `Likely reason: ${explainRevert(decodeRevert(e.data)).text}`;
     }
@@ -518,13 +582,17 @@ async function verifyDelivery(send) {
   }
   const stored = entry ? entry.digest : null;
   const fromDesk = entry && lower(entry.from) === lower(S.deskContainer);
-  const match = digestMatches(sealed.digest, stored) && fromDesk;
+  // the delivery record must also name this wallet and this postage
+  const sameDelivery = d.postage === sealed.value && lower(d.sender) === lower(sealed.from);
+  const match = digestMatches(sealed.digest, stored) && fromDesk && sameDelivery;
   setText('r-digest-hub', stored || 'no inbox entry at this index');
   const m = $('r-match');
   m.dataset.match = match ? 'yes' : 'no';
   m.textContent = match
     ? 'Match. The inbox holds the note this browser sealed, from the desk.'
-    : 'No match. The inbox entry at this index is not the note this browser sealed.';
+    : sameDelivery
+      ? 'No match. The inbox entry at this index is not the note this browser sealed.'
+      : 'No match. The delivery record names another payer or postage than this send.';
   setText('r-sender', TEST_SENDERS.has(lower(rc.sender)) ? `${rc.sender} (test send)` : rc.sender);
   $('receipt-retry').hidden = true;
   const box = $('receipt');

@@ -3,7 +3,7 @@
 // switch for the site. A failed read is shown as "could not read", never as "no". The holder can check the desk's
 // switchOn with eth_call and then send it from their own wallet. The page publishes no key and binds no name.
 // Every chain-supplied or visitor string is rendered with textContent.
-import { calldata, decode, decodeRevert, formatOkb, parseOkb, parseSiteName } from './abi.js';
+import { IMPL_SLOT, calldata, decode, decodeRevert, formatOkb, parseOkb, parseSiteName } from './abi.js';
 import { explainSwitchOn } from './explain.js';
 import { createRpc, RevertError, RpcDownError, RpcError, revertDataOf } from './rpc.js';
 
@@ -47,6 +47,7 @@ function buttons() {
   $('check').disabled = S.busy;
   $('switch-check').disabled = S.busy || !S.target;
   $('switch-send').disabled = S.busy || !S.ready;
+  $('floor').disabled = S.busy; // the floor cannot change while a check or a send runs
 }
 
 // ------------------------------------------------------------------ the check
@@ -187,17 +188,17 @@ async function check(nameText) {
     if (on) setText('floor-note', `The site is switched on with a floor of ${formatOkb(current[0].floor)} OKB. Switching on again replaces it with the floor above.`);
     $('holder').hidden = false;
     $('form-block').hidden = false;
-    setText('config-block', configBlock(circuits, parsed.token));
+    setText('config-block', configBlock(circuits, parsed.token, kf.endpoint));
   }
   const tail = [missing.length ? `${missing.length} missing` : 'nothing missing', unknown ? `${unknown} could not be read` : ''].filter(Boolean).join(', ');
   setStatus('checked', `Checked ${parsed.name}: ${tail}.`);
 }
 
 // the note page's config block for this site: the same shape the build writes, no demo key, not a test build
-function configBlock(circuits, token) {
+function configBlock(circuits, token, endpoint) {
   const cfg = {
     chainId: CFG.chainId, hub: CFG.hub, hubImplementation: CFG.hubImplementation, rpc: CFG.rpc, desk: CFG.desk,
-    site: { circuits: lower(circuits), tokenId: token.toString() }, demoKeyLabel: '', explorerTx: 'https://www.oklink.com/x-layer/evm/tx/',
+    site: { circuits: lower(circuits), tokenId: token.toString(), endpoint: lower(endpoint) }, demoKeyLabel: '', explorerTx: 'https://www.oklink.com/x-layer/evm/tx/',
     test: false, testSenders: [],
   };
   return `<script type="application/json" id="fd-config">${JSON.stringify(cfg).replace(/</g, '\\u003c')}</script>`;
@@ -262,6 +263,23 @@ async function connect() {
 
 // ------------------------------------------------------------------ switch-on (holder)
 
+// the hub implementation is read before a switch-on is checked and again before it is sent. A change, or a read that
+// fails, stops the write; reading the rows continues.
+async function implPinned() {
+  let impl;
+  try {
+    impl = decode.address(await rpc.call('eth_getStorageAt', [CFG.hub, IMPL_SLOT, 'latest']));
+  } catch (e) {
+    setStatus('impl-unknown', `The hub implementation was not confirmed, so nothing was sent (${readFailure(e)}).`);
+    return false;
+  }
+  if (lower(impl) !== lower(CFG.hubImplementation)) {
+    setStatus('impl-differs', `The hub implementation is ${impl}, not the one this checker was built against. Reading continues. Switching on is paused.`);
+    return false;
+  }
+  return true;
+}
+
 async function onSwitchCheck() {
   if (S.busy || !S.target) return;
   S.busy = true;
@@ -269,12 +287,14 @@ async function onSwitchCheck() {
   buttons();
   try {
     let floor;
+    const floorText = $('floor').value;
     try {
-      floor = parseOkb($('floor').value);
+      floor = parseOkb(floorText);
     } catch (e) {
       setStatus('bad-floor', e.message);
       return;
     }
+    if (!(await implPinned())) return;
     if (!(await connect())) return;
     const data = calldata('switchOn', S.target.circuits, S.target.token, floor);
     try {
@@ -284,6 +304,11 @@ async function onSwitchCheck() {
         const x = explainSwitchOn(decodeRevert(e.data), { account: S.account, holder: S.target.holder });
         setStatus(x.state, x.text);
       } else setStatus('rpc-down', `The desk check could not run: ${readFailure(e)}.`);
+      return;
+    }
+    // the check ran for the floor read when it started; a field that changed since then needs a new check
+    if ($('floor').value !== floorText) {
+      setStatus('floor-changed', `The floor changed while the check ran for ${formatOkb(floor)} OKB. Check it again. Nothing was sent.`);
       return;
     }
     S.ready = { data, floor, account: S.account, target: S.target };
@@ -301,6 +326,33 @@ async function onSwitchSend() {
   buttons();
   let hash = null;
   try {
+    // the floor field, the hub implementation, the wallet's network and its account are read again right before sending
+    let fieldFloor = null;
+    try {
+      fieldFloor = parseOkb($('floor').value);
+    } catch {}
+    if (fieldFloor !== ready.floor) {
+      setStatus('floor-changed', `The floor field differs from the checked floor of ${formatOkb(ready.floor)} OKB. Check it again. Nothing was sent.`);
+      return;
+    }
+    if (!(await implPinned())) return;
+    let chain;
+    let accounts;
+    try {
+      chain = lower(await S.provider.request({ method: 'eth_chainId' }));
+      accounts = await S.provider.request({ method: 'eth_accounts' });
+    } catch (e) {
+      setStatus('wallet-error', `The wallet could not be read just before sending, so nothing was sent: ${e && e.message ? e.message : String(e)}`);
+      return;
+    }
+    if (chain !== CHAIN_HEX) {
+      setStatus('wrong-network', 'The wallet moved to another network after the check. Switch it back to X Layer (chain 196) and check again. Nothing was sent.');
+      return;
+    }
+    if (!Array.isArray(accounts) || lower(accounts[0] || '') !== ready.account) {
+      setStatus('account-changed', 'The wallet account changed after the check. Check again from the holder account. Nothing was sent.');
+      return;
+    }
     setStatus('confirm', 'Confirm the switch-on in your wallet.');
     try {
       hash = await S.provider.request({ method: 'eth_sendTransaction', params: [{ from: ready.account, to: CFG.desk, data: ready.data, value: '0x0', chainId: CHAIN_HEX }] });
@@ -332,13 +384,27 @@ async function onSwitchSend() {
       setStatus('switch-unknown', `Transaction ${hash} is not included yet, or the node could not tell. Look it up on the explorer before sending again.`);
       return;
     }
-    if (receipt.status !== '0x1') {
+    // a receipt counts when it is this transaction's and has a clear status; anything else is unknown
+    if (lower(receipt.transactionHash || '') !== hash || (receipt.status !== '0x1' && receipt.status !== '0x0')) {
+      setStatus('switch-unknown', `The node answered for ${hash} with a receipt for another transaction or without a clear status. Look it up on the explorer before sending again.`);
+      return;
+    }
+    if (receipt.status === '0x0') {
       setStatus('switch-failed', `Transaction ${hash} failed. The desk was not switched on.`);
       return;
     }
     S.busy = false;
     await check(ready.target.name);
     $('switch-tx').hidden = false;
+    // "switched on" is shown when the desk itself reads back the site on, with this floor, from this holder
+    let site = null;
+    try {
+      site = decode.siteOf(await call(CFG.desk, calldata('siteOf', ready.target.endpoint)));
+    } catch {}
+    if (!site || !site.on || site.floor !== ready.floor || lower(site.holder) !== ready.account) {
+      setStatus('switch-unknown', `Transaction ${hash} was included, but the desk ${site ? 'does not show' : 'could not be read to confirm'} the site switched on with a floor of ${formatOkb(ready.floor)} OKB from ${ready.account}. Look it up on the explorer.`);
+      return;
+    }
     setStatus('switched-on', `Switched on in transaction ${hash}, floor ${formatOkb(ready.floor)} OKB. The rows above are read again.`);
   } catch (e) {
     if (hash) setStatus('switch-unknown', `Transaction ${hash} was sent. Its result could not be read: ${e && e.message ? e.message : String(e)}`);

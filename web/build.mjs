@@ -174,14 +174,19 @@ function pageConfig(file) {
     if (typeof v !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(v)) die(`${what} must be an address or null`);
     return v.toLowerCase();
   };
-  if (!Array.isArray(site.rpc) || !site.rpc.length || !site.rpc.every((u) => /^https:\/\/[a-z0-9.-]+(\/[\w./-]*)?$/.test(u))) die('rpc must be a list of https URLs');
+  const HTTPS = /^https:\/\/[a-z0-9.-]+(\/[\w./-]*)?$/;
+  if (!Array.isArray(site.rpc) || !site.rpc.length || !site.rpc.every((u) => HTTPS.test(u))) die('rpc must be a list of https URLs');
+  // the receipt link is built from this value, so it must be a plain https URL (never javascript: or data:)
+  if (site.explorerTx !== null && !(typeof site.explorerTx === 'string' && HTTPS.test(site.explorerTx))) die('explorerTx must be an https URL or null');
+  // the page sends to this endpoint and refuses to run when the hub reports another one for the site
+  if (site.site !== null && !(site.site && typeof site.site.endpoint === 'string' && /^0x[0-9a-fA-F]{64}$/.test(site.site.endpoint))) die('site.endpoint must be the site endpoint (bytes32) when site is set');
   const cfg = {
     chainId: k1.chainId,
     hub: addr(k1.hub, 'k1 hub'),
     hubImplementation: addr(k1.hubImplementation, 'k1 hubImplementation'),
     rpc: site.rpc,
     desk: addr(site.desk, 'desk'),
-    site: site.site === null ? null : { circuits: addr(site.site.circuits, 'site.circuits'), tokenId: String(BigInt(site.site.tokenId)) },
+    site: site.site === null ? null : { circuits: addr(site.site.circuits, 'site.circuits'), tokenId: String(BigInt(site.site.tokenId)), endpoint: site.site.endpoint.toLowerCase() },
     demoKeyLabel: String(site.demoKeyLabel || ''),
     explorerTx: site.explorerTx === null ? null : String(site.explorerTx),
     test: site.test ? String(site.test) : false,
