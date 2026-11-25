@@ -1064,6 +1064,13 @@ await probe('rpc-wrong-chain-at-load', async () => {
     j.result = '0x1';
     return j;
   };
+  // a request still in flight from the last probe's page must not count as this page's read: park on about:blank
+  // until no request has arrived for half a second, then count from there
+  await s('Page.navigate', { url: 'about:blank' });
+  for (let n = -1; n !== net.methods.length; ) {
+    n = net.methods.length;
+    await new Promise((r) => setTimeout(r, 500));
+  }
   const from = net.methods.length;
   await loadPage('none');
   const end = await settled(20000, 'the page did not settle');

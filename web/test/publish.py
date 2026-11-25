@@ -8,6 +8,7 @@
 # Standard library only.
 #   GitHub Actions, on the fork after the journeys:  python3 -I web/test/publish.py
 #   read-only (no send path; eth_call only):          python3 -I web/test/publish.py --read-only <rpc url> <file>
+# A second run on the same fork refuses before it sends: the page is there, so it would be a replacement.
 import hashlib
 import json
 import os
@@ -26,7 +27,7 @@ CHUNK = 24000
 SEG = 98304  # the kernel's readRange segment
 DECOY = 'publish-bite-check.txt'
 MAINNET_PRICE = 20_000_000  # 0.02 gwei in wei, the X Layer gas price in the plan (eth_gasPrice read 20,000,001 on 11-25)
-OUT = 'web/test/out/publish.json'
+OUT = os.environ.get('PUBLISH_OUT', 'web/test/out/publish.json')
 
 # ------------------------------------------------------------------ keccak-256 (selectors are recomputed, not trusted)
 

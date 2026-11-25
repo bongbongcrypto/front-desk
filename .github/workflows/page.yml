@@ -120,6 +120,12 @@ jobs:
         run: |
           set -euo pipefail
           python3 -I web/test/publish.py | tee -a "$GITHUB_STEP_SUMMARY"
+          # a second run on the same fork must refuse before it sends (it would replace the page) and exit non-zero
+          if PUBLISH_OUT="$RUNNER_TEMP/publish-again.json" python3 -I web/test/publish.py > "$RUNNER_TEMP/publish-again.log"; then
+            cat "$RUNNER_TEMP/publish-again.log"; echo "a second publish on the same fork was not refused"; exit 1
+          fi
+          grep -q 'site already has files on the fork (pathCount 1)' "$RUNNER_TEMP/publish-again.log" || { cat "$RUNNER_TEMP/publish-again.log"; echo "the second run failed, but not on the pathCount check"; exit 1; }
+          echo "second publish on the same fork refused with exit 1: site already has files (pathCount 1)" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Mutant runs (each guard taken out in turn, its probe must fail with its own message)
         if: ${{ !cancelled() }}
         run: bash web/test/page-mutant.sh
