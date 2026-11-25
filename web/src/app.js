@@ -32,6 +32,7 @@ const S = {
   account: null,
   provider: null,
   sealed: null,
+  lastSend: null, // { hash, sealed, receipt } of the latest send, kept until it is settled
   busy: false,
 };
 
@@ -319,7 +320,7 @@ async function estimateGas(sealed, from, override) {
     ]);
     const gas = BigInt(g);
     const p = BigInt(price);
-    setText('gas', `about ${gas} gas. At ${formatUnits(p, 9)} gwei that is ${formatOkbUp(gas * p, 9)} OKB or less (node estimate, rounded up)`);
+    setText('gas', `about ${gas} gas. At ${formatUnits(p, 9)} gwei that is about ${formatOkbUp(gas * p, 9)} OKB (node estimate, rounded up)`);
   } catch {
     setText('gas', 'estimate unavailable from the node');
   }
@@ -366,24 +367,48 @@ async function waitForReceipt(hash) {
   return null;
 }
 
+async function enoughBalance(sealed) {
+  let bal;
+  try {
+    bal = BigInt(await rpc.call('eth_getBalance', [S.account, 'latest']));
+  } catch {
+    return true; // unknown balance: the desk check that follows still runs and reports what the node says
+  }
+  if (bal >= sealed.value) return true;
+  setStatus('low-balance', `This account holds ${okb(bal)} on X Layer. The postage is ${okb(sealed.value)}, plus gas. Add OKB to send.`);
+  return false;
+}
+
 async function onSend() {
   if (S.busy || !S.canSend || !S.implOk) return;
   S.busy = true;
   updateSendButton();
+  let hash = null;
   try {
     if (!S.account && !(await connect())) return;
     if (!(await ensureChain(S.provider))) return;
+    // seal for the account the wallet will send from right now, so the claim in the note names the payer
+    const now = await S.provider.request({ method: 'eth_accounts' });
+    if (!Array.isArray(now) || !/^0x[0-9a-fA-F]{40}$/.test(now[0] || '')) {
+      S.account = null;
+      setStatus('wallet-error', 'The wallet shows no account now. Connect it again.');
+      return;
+    }
+    if (lower(now[0]) !== S.account) {
+      S.account = lower(now[0]);
+      setText('wallet-line', `Connected: ${S.account}`);
+    }
     const sealed = await sealNote(S.account);
     if (!sealed) return;
+    if (!(await enoughBalance(sealed))) return;
     const sim = await simulate(sealed, S.account);
     if (!sim.ok) return;
     await estimateGas(sealed, S.account);
     setStatus('confirm', 'Confirm the transaction in your wallet.');
-    let hash;
     try {
       hash = await S.provider.request({
         method: 'eth_sendTransaction',
-        params: [{ from: S.account, to: CFG.desk, data: sealed.data, value: toQuantity(sealed.value) }],
+        params: [{ from: S.account, to: CFG.desk, data: sealed.data, value: toQuantity(sealed.value), chainId: CHAIN_HEX }],
       });
     } catch (e) {
       if (e && e.code === 4001) setStatus('rejected', 'You rejected the transaction in the wallet. Nothing was sent or charged.');
@@ -394,25 +419,13 @@ async function onSend() {
       }
       return;
     }
-    setStatus('pending', `Sent. Waiting for X Layer to include transaction ${hash}.`);
-    const receipt = await waitForReceipt(hash);
-    if (!receipt) {
-      setStatus('pending-unknown', `Transaction ${hash} is not included yet, or the node could not tell. Check it on the explorer before sending again.`);
-      return;
-    }
-    if (receipt.status !== '0x1') {
-      let why = 'The reason could not be read.';
-      try {
-        await ethCall(CFG.desk, sealed.data, { from: S.account, value: sealed.value, block: receipt.blockNumber });
-      } catch (e) {
-        if (e instanceof RevertError) why = `Likely reason: ${explainRevert(decodeRevert(e.data)).text}`;
-      }
-      setStatus('failed', `The transaction failed and the postage was not charged. ${why}`);
-      return;
-    }
-    await showReceipt(hash, receipt, sealed);
+    if (typeof hash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(hash)) throw new Error(`the wallet returned no transaction hash (${String(hash).slice(0, 80)})`);
+    S.lastSend = { hash: lower(hash), sealed, receipt: null };
+    startReceipt(S.lastSend);
+    await settle(S.lastSend);
   } catch (e) {
-    if (e instanceof Error && /postage/i.test(e.message) && !(e instanceof RevertError)) setStatus('bad-postage', e.message);
+    if (S.lastSend && hash && S.lastSend.hash === lower(hash)) sendUnknown(S.lastSend, e);
+    else if (e instanceof Error && /postage/i.test(e.message) && !(e instanceof RevertError)) setStatus('bad-postage', e.message);
     else showError(e);
   } finally {
     S.busy = false;
@@ -420,7 +433,56 @@ async function onSend() {
   }
 }
 
-async function showReceipt(hash, receipt, sealed) {
+// the transaction hash goes on screen as soon as the wallet returns it; later reads add to the receipt, never remove it
+function startReceipt(send) {
+  const box = $('receipt');
+  box.classList.remove('show');
+  for (const id of ['r-block', 'r-index', 'r-digest-hub', 'r-match', 'r-postage', 'r-site', 'r-desk', 'r-sender']) setText(id, 'waiting');
+  $('r-match').dataset.match = '';
+  setText('r-digest-sealed', send.sealed.digest);
+  const a = $('r-tx');
+  a.textContent = send.hash;
+  if (CFG.explorerTx) a.href = CFG.explorerTx + send.hash;
+  else a.removeAttribute('href');
+  $('receipt-retry').hidden = true;
+  box.hidden = false;
+}
+
+function sendUnknown(send, e) {
+  const x = explainError(e);
+  setStatus('receipt-unknown', `Transaction ${send.hash} was sent. Its result could not be read yet: ${x.text} Check again, or look it up on the explorer, before sending again.`);
+  $('receipt-retry').hidden = false;
+}
+
+async function settle(send) {
+  $('receipt-retry').hidden = true;
+  if (!send.receipt) {
+    setStatus('pending', `Sent. Waiting for X Layer to include transaction ${send.hash}.`);
+    const r = await waitForReceipt(send.hash);
+    if (!r) {
+      setStatus('pending-unknown', `Transaction ${send.hash} is not included yet, or the node could not tell. Check again, or look it up on the explorer, before sending again.`);
+      $('receipt-retry').hidden = false;
+      return;
+    }
+    send.receipt = r;
+  }
+  const receipt = send.receipt;
+  setText('r-block', BigInt(receipt.blockNumber).toString());
+  if (receipt.status !== '0x1') {
+    let why = 'The reason could not be read.';
+    try {
+      await ethCall(CFG.desk, send.sealed.data, { from: S.account, value: send.sealed.value, block: receipt.blockNumber });
+    } catch (e) {
+      if (e instanceof RevertError) why = `Likely reason: ${explainRevert(decodeRevert(e.data)).text}`;
+    }
+    setStatus('failed', `The transaction failed and the postage was not charged. ${why}`);
+    return;
+  }
+  await verifyDelivery(send);
+}
+
+async function verifyDelivery(send) {
+  const { hash, receipt, sealed } = send;
   const logs = Array.isArray(receipt.logs) ? receipt.logs : [];
   let d = null;
   for (const l of logs) {
@@ -432,41 +494,62 @@ async function showReceipt(hash, receipt, sealed) {
     setStatus('failed', `Transaction ${hash} was included, but it holds no delivery record from the desk.`);
     return;
   }
-  const [entry, rc] = await Promise.all([
-    hub('inboxAt', S.site, d.inboxIndex).then(decode.inboxAt).catch(() => null),
-    desk('receiptOf', S.site, d.inboxIndex).then(decode.receiptOf),
-  ]);
+  setText('r-index', d.inboxIndex.toString());
+  setText('r-postage', okb(d.postage));
+  setText('r-site', okb(d.siteShare));
+  setText('r-desk', okb(d.deskShare));
+  // read the inbox and the desk receipt at the block that included the note
+  const at = { block: receipt.blockNumber };
+  let entry = null;
+  try {
+    entry = decode.inboxAt(await ethCall(CFG.hub, calldata('inboxAt', S.site, d.inboxIndex), at));
+  } catch (e) {
+    if (!(e instanceof RevertError)) return sendUnknown(send, e); // a revert (OutOfRange) means no entry; anything else is unknown
+  }
+  let rc;
+  try {
+    rc = decode.receiptOf(await ethCall(CFG.desk, calldata('receiptOf', S.site, d.inboxIndex), at));
+  } catch (e) {
+    return sendUnknown(send, e);
+  }
   const stored = entry ? entry.digest : null;
   const fromDesk = entry && lower(entry.from) === lower(S.deskContainer);
   const match = digestMatches(sealed.digest, stored) && fromDesk;
-
-  const a = $('r-tx');
-  a.textContent = hash;
-  if (CFG.explorerTx) a.href = CFG.explorerTx + hash;
-  setText('r-block', BigInt(receipt.blockNumber).toString());
-  setText('r-index', d.inboxIndex.toString());
-  setText('r-digest-sealed', sealed.digest);
   setText('r-digest-hub', stored || 'no inbox entry at this index');
   const m = $('r-match');
   m.dataset.match = match ? 'yes' : 'no';
   m.textContent = match
     ? 'Match. The inbox holds the note this browser sealed, from the desk.'
     : 'No match. The inbox entry at this index is not the note this browser sealed.';
-  setText('r-postage', okb(d.postage));
-  setText('r-site', okb(d.siteShare));
-  setText('r-desk', okb(d.deskShare));
   setText('r-sender', TEST_SENDERS.has(lower(rc.sender)) ? `${rc.sender} (test send)` : rc.sender);
-  setText('postmark-date', new Date().toISOString().slice(0, 10));
+  $('receipt-retry').hidden = true;
   const box = $('receipt');
-  box.hidden = false;
-  box.classList.remove('show');
-  void box.offsetWidth; // restart the postmark
-  box.classList.add('show');
   box.scrollIntoView({ block: 'start' });
   desk('deliveries').then(decode.uint).then((n) => setText('count-deliveries', n.toString())).catch(() => setText('count-deliveries', 'could not read'));
-  if (match) setStatus('included', `Delivered. Inbox index ${d.inboxIndex}, digest ${sealed.digest}.`);
-  else setStatus('digest-mismatch', `The transaction was included, but the inbox entry at index ${d.inboxIndex} does not match the sealed note.`);
+  if (match) {
+    setText('postmark-date', new Date().toISOString().slice(0, 10));
+    box.classList.remove('show');
+    void box.offsetWidth; // restart the postmark
+    box.classList.add('show');
+    setStatus('included', `Delivered. Inbox index ${d.inboxIndex}, digest ${sealed.digest}.`);
+  } else {
+    setStatus('digest-mismatch', `The transaction was included, but the inbox entry at index ${d.inboxIndex} does not match the sealed note.`);
+  }
   await loadInbox(d.inboxIndex).catch(inboxError);
+}
+
+async function onRecheck() {
+  if (S.busy || !S.lastSend) return;
+  S.busy = true;
+  updateSendButton();
+  try {
+    await settle(S.lastSend);
+  } catch (e) {
+    sendUnknown(S.lastSend, e);
+  } finally {
+    S.busy = false;
+    updateSendButton();
+  }
 }
 
 // an inbox read that fails is shown in the inbox, so it never hides the receipt's status line
@@ -610,6 +693,7 @@ $('connect').addEventListener('click', async () => {
   }
 });
 $('retry').addEventListener('click', load);
+$('receipt-retry').addEventListener('click', onRecheck);
 $('inbox-refresh').addEventListener('click', () => loadInbox().catch(inboxError));
 discoverWallets();
 load();

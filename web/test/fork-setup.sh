@@ -81,6 +81,7 @@ page.desk = desk;
 page.site = { circuits: cfg.site.circuits, tokenId: cfg.site.tokenId };
 page.test = "Test build. This copy talks to a local fork of X Layer inside CI. Its sends are tests and are not on X Layer.";
 page.testSenders = [visitor];
+page.explorerTx = null; // a fork hash is not on the real explorer
 fs.writeFileSync("web/test/out/page.config.json", JSON.stringify(page, null, 2));
 ' "$DESK" "$SITE" "$DESK_CONTAINER" "$VISITOR" "$SITE_HOLDER" "$SITE_PUB" "$SITE_KEY_LABEL" "$DEMO_KEY_LABEL" "$INBOX"
 echo "fork setup: desk $DESK, site $SITE, desk container $DESK_CONTAINER, inbox count $INBOX, accepting (true, 500000000000000, $SITE_PUB)"

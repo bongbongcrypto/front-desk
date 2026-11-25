@@ -142,7 +142,7 @@ on('Runtime.exceptionThrown', (p) => {
 });
 on('Log.entryAdded', (p) => append(files.console, `log.${p.entry.level} [${p.entry.source}] ${p.entry.text} ${p.entry.url ?? ''}`));
 
-const net = { primaryDown: false, methods: [] };
+const net = { primaryDown: false, failInboxAt: false, fakeImpl: false, methods: [] };
 on('Fetch.requestPaused', async (p) => {
   const { requestId, request } = p;
   const cors = [
@@ -166,6 +166,22 @@ on('Fetch.requestPaused', async (p) => {
     method = JSON.parse(body).method;
   } catch {}
   net.methods.push(method);
+  let req = null;
+  try {
+    req = JSON.parse(body);
+  } catch {}
+  // fault hooks: inbox reads answer 503 on every host (unknown, not zero); the hub implementation slot reads another address
+  if (net.failInboxAt && method === 'eth_call' && String(req?.params?.[0]?.data ?? '').startsWith(abi.FN.inboxAt[0])) {
+    append(files.rpc, `FAILED (inboxAt hook) ${new URL(request.url).host}`);
+    await s('Fetch.fulfillRequest', { requestId, responseCode: 503, responseHeaders: cors, body: '' });
+    return;
+  }
+  if (net.fakeImpl && method === 'eth_getStorageAt') {
+    const fake = JSON.stringify({ jsonrpc: '2.0', id: req.id, result: '0x' + '0'.repeat(24) + 'dead'.repeat(10) });
+    append(files.rpc, `FAKED (implementation hook) ${fake}`);
+    await s('Fetch.fulfillRequest', { requestId, responseCode: 200, responseHeaders: [{ name: 'content-type', value: 'application/json' }, ...cors], body: Buffer.from(fake).toString('base64') });
+    return;
+  }
   const r = await fetch(ANVIL, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
   const text = await r.text();
   append(files.rpc, `${new URL(request.url).host} ${method} -> ${text.slice(0, 300)}`);
@@ -299,6 +315,43 @@ const DEMO_SECRET = sha256(new TextEncoder().encode(FORK.demoKeyLabel));
 const SITE_SECRET = sha256(new TextEncoder().encode(FORK.siteKeyLabel));
 const ctx = { sealed: null, count0: null, idx: null };
 
+function finish() {
+  const summary = { expect: EXPECT, failedAt, results, shots: shotsTaken, pageBytes: pageBytes.length, rpcCalls: net.methods.length };
+  fs.writeFileSync(path.join(OUT, 'journey.json'), JSON.stringify(summary, null, 2));
+  const lines = [`## Page journey (${EXPECT})`, '', ...results.map((r) => `- ${r.step}: ${r.result}${r.detail ? ` (${String(r.detail).slice(0, 300)})` : ''}`), ''];
+  if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n');
+  console.log(lines.join('\n'));
+  ws.close();
+  chrome.kill('SIGKILL');
+  server.close();
+  if (EXPECT === 'pass') process.exit(failedAt ? 1 : 0);
+  if (EXPECT === 'fail-at-inbox') {
+    if (failedAt === 'inbox') {
+      console.log('removal test: the journey fails on the inbox step (caught)');
+      process.exit(0);
+    }
+    console.error(failedAt ? `removal test: the journey failed at "${failedAt}", not at "inbox"` : 'removal test: the journey PASSED with hub.send taken out: the check does not bite');
+    process.exit(1);
+  }
+  console.error(`unknown EXPECT ${EXPECT}`);
+  process.exit(1);
+}
+
+// the published build (mainnet config, no desk yet) must start and say so plainly
+if (process.env.CHECK === 'not-configured') {
+  await step('not-configured', async () => {
+    await loadPage('none');
+    await waitFor(`document.getElementById('status').dataset.state === 'not-configured'`, 20000, 'the not-configured state did not show');
+    must(pageErrors.length === 0, `page errors: ${pageErrors.join(' | ')}`);
+    must((await text('impl-read')).startsWith('0xf6b86f'), `hub implementation shows ${await text('impl-read')}`);
+    must(await ev(`document.getElementById('send').disabled && document.getElementById('seal').disabled`), 'buttons are enabled without a desk');
+    must(await ev(`document.getElementById('test-label').hidden`), 'the mainnet build shows the test label');
+    await shot('00-not-configured');
+    return await text('status');
+  });
+  finish();
+}
+
 await step('load', async () => {
   await loadPage('none');
   await waitFor(`document.getElementById('status').dataset.state === 'ready'`, 20000, 'the page did not reach the ready state');
@@ -428,6 +481,41 @@ await step('wrong-network', async () => {
   return await text('status');
 });
 
+await step('impl-differs', async () => {
+  net.fakeImpl = true;
+  await loadPage('wallet');
+  await waitFor(`document.getElementById('status').dataset.state === 'impl-differs'`, 20000, 'the implementation warning did not show');
+  net.fakeImpl = false;
+  must(!(await ev(`document.getElementById('impl-warning').hidden`)), 'warning hidden');
+  must(await ev(`document.getElementById('send').disabled`), 'send is enabled under another hub implementation');
+  must(!(await ev(`document.getElementById('seal').disabled`)), 'seal and check is disabled; reading should keep working');
+  return await text('status');
+});
+
+await step('receipt-unknown', async () => {
+  // a second note from the same visitor after the rate limit; the inbox read fails on every host, then recovers
+  await anvil('evm_increaseTime', [61]);
+  await anvil('evm_mine', []);
+  await loadPage('wallet');
+  await waitFor(`document.getElementById('status').dataset.state === 'ready'`, 20000, 'not ready');
+  await waitFor(`document.querySelectorAll('#inbox-list li').length > 0`, 20000, 'inbox list did not load');
+  await fill('note', NOTE + ' Second note.');
+  net.failInboxAt = true;
+  must((await click('send')) === 'clicked', 'send disabled');
+  await waitFor(`document.getElementById('status').dataset.state === 'receipt-unknown'`, 30000, 'an unreadable inbox was not shown as unknown');
+  net.failInboxAt = false;
+  const hash = await text('r-tx');
+  must(/^0x[0-9a-f]{64}$/.test(hash), `transaction hash not kept on screen: ${hash}`);
+  must(!(await ev(`document.getElementById('receipt-retry').hidden`)), 'no check-again button');
+  must((await ev(`document.getElementById('r-match').dataset.match`)) === '', 'a match result was shown without reading the inbox');
+  await shot('06-receipt-unknown');
+  must((await click('receipt-retry')) === 'clicked', 'check again disabled');
+  await waitFor(`document.getElementById('status').dataset.state === 'included'`, 30000, 'check again did not settle the receipt');
+  must((await ev(`document.getElementById('r-match').dataset.match`)) === 'yes', 'no match after check again');
+  must((await text('r-tx')) === hash, 'the hash changed');
+  return `kept ${hash}, unknown then matched after check again`;
+});
+
 await step('rpc-fallback', async () => {
   net.primaryDown = true;
   await loadPage('none');
@@ -436,25 +524,4 @@ await step('rpc-fallback', async () => {
   return 'ready through the fallback RPC host';
 });
 
-// ------------------------------------------------------------------ report
-
-const summary = { expect: EXPECT, failedAt, results, shots: shotsTaken, pageBytes: pageBytes.length, rpcCalls: net.methods.length };
-fs.writeFileSync(path.join(OUT, 'journey.json'), JSON.stringify(summary, null, 2));
-const lines = [`## Page journey (${EXPECT})`, '', ...results.map((r) => `- ${r.step}: ${r.result}${r.detail ? ` (${String(r.detail).slice(0, 300)})` : ''}`), ''];
-if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n');
-console.log(lines.join('\n'));
-ws.close();
-chrome.kill('SIGKILL');
-server.close();
-
-if (EXPECT === 'pass') process.exit(failedAt ? 1 : 0);
-if (EXPECT === 'fail-at-inbox') {
-  if (failedAt === 'inbox') {
-    console.log('removal test: the journey fails on the inbox step (caught)');
-    process.exit(0);
-  }
-  console.error(failedAt ? `removal test: the journey failed at "${failedAt}", not at "inbox"` : 'removal test: the journey PASSED with hub.send taken out: the check does not bite');
-  process.exit(1);
-}
-console.error(`unknown EXPECT ${EXPECT}`);
-process.exit(1);
+finish();

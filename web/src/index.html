@@ -76,6 +76,7 @@ details summary { cursor: pointer; margin-top: 12px; font-size: 14px; }
 .postmark { position: absolute; top: 18px; right: 18px; width: 112px; height: 112px; border: 3px solid var(--red-text); color: var(--red-text); border-radius: 50%; display: grid; place-items: center; text-align: center; font-size: 11px; line-height: 1.3; letter-spacing: 0.06em; text-transform: uppercase; transform: rotate(-12deg); }
 .receipt h2 { padding-right: 130px; }
 .receipt .figures { margin-top: 8px; }
+.receipt:not(.show) .postmark { visibility: hidden; }
 .receipt.show .postmark { animation: land 420ms cubic-bezier(.2, .7, .2, 1) both; }
 @keyframes land { from { transform: rotate(-30deg) scale(1.6); opacity: 0; } to { transform: rotate(-12deg) scale(1); opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .receipt.show .postmark { animation: none; } }
@@ -205,6 +206,7 @@ footer p { overflow-wrap: anywhere; }
     <dt>Desk share</dt><dd id="r-desk"></dd>
     <dt>Paid by</dt><dd id="r-sender"></dd>
   </dl>
+  <p><button id="receipt-retry" type="button" hidden>Check again</button></p>
 </section>
 
 <section id="inbox" class="inbox" aria-labelledby="inbox-title">
