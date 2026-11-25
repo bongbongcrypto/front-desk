@@ -1,0 +1,206 @@
+// Unit tests of the page's hand-written ABI, revert decoding, amounts, digest check and RPC failover.
+// Runs in CI after `npm ci` (web/) from the committed lockfile.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { keccak_256 } from '@noble/hashes/sha3.js';
+import { sha256 } from '@noble/hashes/sha2.js';
+import * as abi from '../src/abi.js';
+import { explainRevert } from '../src/explain.js';
+import { createRpc, RevertError, RpcDownError, RpcError, revertDataOf } from '../src/rpc.js';
+import { seal, digestOf, fromHex, toHex, publicKeyOf, encodeNote } from '../seal.js';
+
+const utf8 = (s) => new TextEncoder().encode(s);
+const kec = (s) => toHex(keccak_256(utf8(s)));
+const w = (v) => abi.word(v);
+const SITE = '0x0000000000000000000000c4c96d31100fb12ff4a24630ea157053ae537eb79a';
+const KEY = '0x' + '11'.repeat(32);
+
+test('function selectors equal keccak256 of their signatures', () => {
+  for (const [name, [sel, sig]] of Object.entries(abi.FN)) assert.equal(kec(sig).slice(0, 10), sel, name);
+});
+
+test('event topics equal keccak256 of their signatures', () => {
+  for (const [name, [topic, sig]] of Object.entries(abi.TOPIC)) assert.equal(kec(sig), topic, name);
+});
+
+test('error selectors equal keccak256 of their signatures', () => {
+  for (const [sel, [name, types]] of Object.entries(abi.ERRORS)) assert.equal(kec(abi.ERROR_SIGNATURE(name, types)).slice(0, 10), sel, name);
+});
+
+test('ERC-1967 implementation slot', () => {
+  const s = BigInt(kec('eip1967.proxy.implementation')) - 1n;
+  assert.equal(abi.IMPL_SLOT, '0x' + s.toString(16).padStart(64, '0'));
+});
+
+test('submit calldata: head, offset 0x80, length, right-padded bytes', () => {
+  const payload = new Uint8Array(33).map((_, i) => i + 1);
+  const got = abi.encodeSubmit(SITE, abi.ZERO32, payload, KEY);
+  const body = toHex(payload).slice(2).padEnd(128, '0');
+  const want = '0x44770354' + SITE.slice(2) + '0'.repeat(64) + w(128n) + KEY.slice(2) + w(33n) + body;
+  assert.equal(got, want);
+  assert.equal((got.length - 10) / 64, 4 + 1 + 2);
+  // a payload of exactly one word gets no extra padding
+  const one = abi.encodeSubmit(SITE, abi.ZERO32, new Uint8Array(32).fill(0xab), KEY);
+  assert.equal((one.length - 10) / 64, 4 + 1 + 1);
+  assert.throws(() => abi.encodeSubmit(SITE, abi.ZERO32, new Uint8Array(0), KEY));
+  assert.throws(() => abi.encodeSubmit('0x1234', abi.ZERO32, payload, KEY));
+});
+
+test('view calldata and return decoding', () => {
+  assert.equal(abi.calldata('accepting', SITE), '0x4b1aee43' + SITE.slice(2));
+  assert.equal(abi.calldata('receiptOf', SITE, 7n), '0x25e372e1' + SITE.slice(2) + w(7n));
+  assert.equal(abi.calldata('keyFor', '0x10af08dc3a03076d6e58054392c357ba22873c24', 4n), '0x3145c6cb' + w('0x10af08dc3a03076d6e58054392c357ba22873c24') + w(4n));
+  const acc = abi.decode.accepting('0x' + w(1n) + w(500000000000000n) + KEY.slice(2));
+  assert.deepEqual(acc, { ok: true, floor: 500000000000000n, key: KEY });
+  const rc = abi.decode.receiptOf('0x' + w('0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc') + w(1800000000n) + w(5n * 10n ** 14n) + w(4n * 10n ** 14n));
+  assert.equal(rc.sender, '0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc');
+  assert.equal(rc.postage - rc.siteShare, 10n ** 14n);
+  const e = abi.decode.inboxAt('0x' + w('0xd09abd74ca548c7a0de26e20125f35605ff35517') + w(76399196n) + w(0x6b0017e8n) + KEY.slice(2));
+  assert.equal(e.blockNumber, 76399196n);
+  assert.equal(e.digest, KEY);
+  assert.throws(() => abi.decode.accepting('0x' + w(1n)), /expected 3 words/);
+  assert.throws(() => abi.decode.uint('0x'), /expected 1 words/);
+});
+
+test('Sent and Delivered logs decode', () => {
+  const payload = new Uint8Array(40).map((_, i) => 255 - i);
+  const sent = {
+    topics: [abi.TOPIC.Sent[0], SITE, '0x' + w('0xd09abd74ca548c7a0de26e20125f35605ff35517'), abi.ZERO32],
+    data: '0x' + w(3n) + w(9n) + w(96n) + w(40n) + toHex(payload).slice(2).padEnd(128, '0'),
+  };
+  const s = abi.decodeSent(sent);
+  assert.equal(s.inboxIndex, 3n);
+  assert.equal(s.from, '0xd09abd74ca548c7a0de26e20125f35605ff35517');
+  assert.equal(toHex(s.payload), toHex(payload));
+  assert.equal(abi.decodeSent({ ...sent, topics: [abi.TOPIC.Delivered[0], ...sent.topics.slice(1)] }), null);
+  const del = abi.decodeDelivered({
+    topics: [abi.TOPIC.Delivered[0], SITE, '0x' + w(3n), '0x' + w('0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc')],
+    data: '0x' + abi.ZERO32.slice(2) + w(500n) + w(400n) + w(100n),
+  });
+  assert.deepEqual([del.inboxIndex, del.sender, del.postage, del.siteShare, del.deskShare], [3n, '0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc', 500n, 400n, 100n]);
+});
+
+// every refusal the page explains, the data the chain returns for it, and the screen state it must show
+const CASES = [
+  ['DeskRetired', [], 'desk-retired'],
+  ['DeskNotReady', [], 'desk-not-ready'],
+  ['UnknownSite', [], 'unknown-site'],
+  ['SiteOff', [], 'site-off'],
+  ['SiteHolderChanged', [], 'holder-changed'],
+  ['SiteKeyChanged', [], 'key-changed'],
+  ['NoUsableKey', [], 'no-key'],
+  ['PostageTooLow', [100000000000000n, 500000000000000n], 'postage-low'],
+  ['PostageTooHigh', [2n * 10n ** 18n, 10n ** 18n], 'postage-high'],
+  ['RateLimited', [1800000060n], 'rate-limited'],
+  ['DuplicateNote', [], 'duplicate'],
+  ['Reentrancy', [], 'failed'],
+  ['PayloadTooLarge', [16001n, 16000n], 'hub-refused'],
+  ['EmptyPayload', [], 'hub-refused'],
+  ['BoxFull', [], 'hub-refused'],
+  ['BadEndpoint', [], 'hub-refused'],
+  ['NotOpened', [], 'hub-refused'],
+  ['NotHolder', [], 'hub-refused'],
+  ['NotCPU', [], 'hub-refused'],
+  ['CircuitsChanged', [], 'hub-refused'],
+  ['RegistryFailed', [], 'hub-refused'],
+  ['Panic', [0x11n], 'failed'],
+];
+
+test('every refusal decodes from its revert data and maps to its screen state', () => {
+  const bySel = Object.fromEntries(Object.entries(abi.ERRORS).map(([sel, [name]]) => [name, sel]));
+  for (const [name, args, state] of CASES) {
+    const data = bySel[name] + args.map(w).join('');
+    const r = abi.decodeRevert(data);
+    assert.equal(r.name, name);
+    assert.deepEqual(r.args, args);
+    const x = explainRevert(r);
+    assert.equal(x.state, state, name);
+    assert.ok(x.text.length > 10 && !/undefined|NaN/.test(x.text), `${name}: ${x.text}`);
+  }
+  assert.match(explainRevert(abi.decodeRevert(bySel.PostageTooLow + w(10n ** 14n) + w(5n * 10n ** 14n))).text, /0\.0001 OKB .* 0\.0005 OKB/);
+});
+
+test('Error(string), unknown and malformed revert data', () => {
+  const msg = utf8('desk says no');
+  const data = '0x08c379a0' + w(32n) + w(BigInt(msg.length)) + toHex(msg).slice(2).padEnd(64, '0');
+  const r = abi.decodeRevert(data);
+  assert.deepEqual([r.name, r.args[0]], ['Error', 'desk says no']);
+  assert.equal(abi.decodeRevert('0xdeadbeef').name, 'unknown');
+  assert.equal(explainRevert(abi.decodeRevert('0xdeadbeef')).state, 'failed');
+  assert.equal(abi.decodeRevert('0x847a709f' + w(1n)).name, 'unknown'); // PostageTooLow with one argument
+  assert.equal(abi.decodeRevert(null).name, 'unknown');
+  assert.equal(abi.decodeRevert('0x12').name, 'unknown');
+});
+
+test('digest equality check: browser digest = keccak256(ref ‖ keccak256(payload)), and the check bites', () => {
+  const pub = publicKeyOf(sha256(utf8('front-desk/test/digest-key')));
+  const payload = seal({
+    content: encodeNote({ body: 'hello' }), recipients: [pub], to: SITE, from: '0x0000000000000000000000c4d09abd74ca548c7a0de26e20125f35605ff35517',
+    hub: '0xe61a9c7213a6aa616c246a2b569e555b417b25ee', ref: abi.ZERO32, chainId: 196,
+  });
+  const d = digestOf(fromHex(abi.ZERO32), payload);
+  const manual = toHex(keccak_256(new Uint8Array([...fromHex(abi.ZERO32), ...keccak_256(payload)])));
+  assert.equal(d, manual);
+  assert.ok(abi.digestMatches(d, d));
+  assert.ok(abi.digestMatches(d, '0x' + d.slice(2).toUpperCase()));
+  const flipped = payload.slice();
+  flipped[flipped.length - 1] ^= 1;
+  assert.ok(!abi.digestMatches(d, digestOf(fromHex(abi.ZERO32), flipped)));
+  assert.ok(!abi.digestMatches(d, digestOf(fromHex('0x' + '00'.repeat(31) + '01'), payload)));
+  assert.ok(!abi.digestMatches(d, null));
+  assert.ok(!abi.digestMatches(d, d.slice(0, 64)));
+  assert.ok(!abi.digestMatches(abi.ZERO32.slice(0, 10), abi.ZERO32.slice(0, 10)));
+});
+
+test('OKB amounts: exact text, exact parse, split rounds the desk share down', () => {
+  assert.equal(abi.formatOkb(500000000000000n), '0.0005');
+  assert.equal(abi.formatOkb(10n ** 18n), '1');
+  assert.equal(abi.formatOkb(1n), '0.000000000000000001');
+  assert.equal(abi.parseOkb('0.0005'), 500000000000000n);
+  assert.equal(abi.parseOkb(' .5 '), 5n * 10n ** 17n);
+  assert.equal(abi.parseOkb('1'), 10n ** 18n);
+  for (const bad of ['', 'abc', '-1', '0.0000000000000000001', '1e-3', '1,5']) assert.throws(() => abi.parseOkb(bad), /postage/, bad);
+  assert.deepEqual(abi.split(500000000000000n, 2000n), { deskShare: 100000000000000n, siteShare: 400000000000000n });
+  assert.deepEqual(abi.split(9999n, 2000n), { deskShare: 1999n, siteShare: 8000n });
+  assert.deepEqual(abi.split(1n, 2000n), { deskShare: 0n, siteShare: 1n });
+  assert.equal(abi.formatOkbUp(1n, 9), '0.000000001');
+  assert.equal(abi.formatOkbUp(10n ** 9n, 9), '0.000000001');
+  assert.equal(abi.formatOkbUp(10n ** 9n + 1n, 9), '0.000000002');
+  assert.equal(abi.formatUnits(20000001n, 9), '0.020000001');
+});
+
+// ------------------------------------------------------------------ RPC failover
+
+function fakeFetch(script) {
+  const calls = [];
+  const f = async (url, init) => {
+    calls.push(url);
+    const step = script[url];
+    const r = typeof step === 'function' ? step(JSON.parse(init.body)) : step;
+    if (r instanceof Error) throw r;
+    return { ok: r.status === undefined || r.status < 400, status: r.status ?? 200, text: async () => (r.body === undefined ? '' : JSON.stringify(r.body)) };
+  };
+  return { f, calls };
+}
+
+test('rpc: a dead node moves on to the fallback; both dead is unknown, not zero', async () => {
+  const A = 'https://a.example', B = 'https://b.example';
+  let x = fakeFetch({ [A]: new TypeError('fetch failed'), [B]: { body: { jsonrpc: '2.0', id: 1, result: '0xc4' } } });
+  assert.equal(await createRpc([A, B], { fetchImpl: x.f }).call('eth_chainId'), '0xc4');
+  assert.deepEqual(x.calls, [A, B]);
+  x = fakeFetch({ [A]: { status: 429 }, [B]: { status: 200 } }); // 429, then an empty answer
+  await assert.rejects(createRpc([A, B], { fetchImpl: x.f }).call('eth_chainId'), RpcDownError);
+  x = fakeFetch({ [A]: new TypeError('down'), [B]: new TypeError('down') });
+  await assert.rejects(createRpc([A, B], { fetchImpl: x.f }).call('eth_chainId'), (e) => e instanceof RpcDownError && e.tried.join() === 'a.example,b.example');
+});
+
+test('rpc: a revert is an answer, never retried on another node', async () => {
+  const A = 'https://a.example', B = 'https://b.example';
+  const x = fakeFetch({ [A]: { body: { jsonrpc: '2.0', id: 1, error: { code: 3, message: 'execution reverted', data: '0x8454142d' } } }, [B]: new TypeError('must not be called') });
+  await assert.rejects(createRpc([A, B], { fetchImpl: x.f }).call('eth_call', []), (e) => e instanceof RevertError && e.data === '0x8454142d');
+  assert.deepEqual(x.calls, [A]);
+  const y = fakeFetch({ [A]: { body: { jsonrpc: '2.0', id: 1, error: { code: -32601, message: 'method not found' } } }, [B]: { body: { jsonrpc: '2.0', id: 1, error: { code: -32601, message: 'method not found' } } } });
+  await assert.rejects(createRpc([A, B], { fetchImpl: y.f }).call('eth_x', []), RpcError);
+  assert.equal(revertDataOf({ code: -32603, data: { data: { data: '0xf015865e' + w(5n) } } }), '0xf015865e' + w(5n));
+  assert.equal(revertDataOf({ code: 4001, message: 'User rejected' }), null);
+});

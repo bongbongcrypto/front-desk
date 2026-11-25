@@ -1,0 +1,433 @@
+// Page journey in headless Chrome against an anvil fork of X Layer (GitHub Actions only, no npm packages).
+// - serves the built page on 127.0.0.1 with the DeWEB gateway's CSP header;
+// - reroutes the page's pinned RPC hosts to anvil with CDP request interception;
+// - injects an EIP-1193 / EIP-6963 test wallet that forwards to anvil (anvil signs for its unlocked dev account);
+// - walks the visitor journey, checks every result from the chain directly, opens the note with the pinned TapeKit
+//   reference module, and takes screenshots at 1280 and 390.
+// Each step has a failure marker "JOURNEY FAIL [step]". EXPECT=fail-at-inbox (removal test) passes only when every
+// step before "inbox" passes and "inbox" fails.
+//   PAGE=web/dist/test/index.html FORK=web/test/out/fork.json OUT=web/test/out/journey node web/test/journey.mjs
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import * as abi from '../src/abi.js';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { digestOf, fromHex, toHex } from '../seal.js';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const PAGE = path.resolve(process.env.PAGE ?? path.join(here, '..', 'dist', 'test', 'index.html'));
+const FORK = JSON.parse(fs.readFileSync(process.env.FORK ?? path.join(here, 'out', 'fork.json'), 'utf8'));
+const OUT = path.resolve(process.env.OUT ?? path.join(here, 'out', 'journey'));
+const ANVIL = process.env.ANVIL ?? 'http://127.0.0.1:8545';
+const EXPECT = process.env.EXPECT ?? 'pass';
+const SHOTS = process.env.SHOTS !== '0';
+const CHROME = process.env.CHROME ?? 'google-chrome';
+const PORT = Number(process.env.PAGE_PORT ?? 8080);
+const tapekit = process.env.TAPEKIT_DIR ?? path.join(here, '..', '..', 'lib', 'tapekit');
+const ref = await import(pathToFileURL(path.join(tapekit, 'send', 'module', 'src', 'index.js')).href);
+fs.mkdirSync(OUT, { recursive: true });
+
+// the gateway's site CSP (TapeKit sw-gateway/serve.js SITE_CSP at the pinned commit)
+const SITE_CSP = [
+  "default-src 'self' blob: data:",
+  "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:",
+  "style-src 'self' 'unsafe-inline' blob: data: https:",
+  "img-src 'self' blob: data: https:", "font-src 'self' blob: data: https:", "media-src 'self' blob: data: https:",
+  "connect-src 'self' blob: data: https: wss:",
+  "frame-src 'self' https:", "worker-src 'self' blob:", "object-src 'none'", "base-uri 'self'", "form-action 'self' https:",
+  "frame-ancestors 'self'",
+  'report-uri /.tape/csp-report',
+].join('; ');
+const RPC_HOSTS = ['https://rpc.xlayer.tech/', 'https://xlayerrpc.okx.com/'];
+const lower = (s) => String(s).toLowerCase();
+const log = (...a) => console.log('[journey]', ...a);
+const files = { console: path.join(OUT, 'console.log'), rpc: path.join(OUT, 'rpc.log') };
+for (const f of Object.values(files)) fs.writeFileSync(f, '');
+const append = (f, line) => fs.appendFileSync(f, line + '\n');
+
+// ------------------------------------------------------------------ chain reads straight from anvil
+
+let rid = 1;
+async function anvil(method, params = []) {
+  const r = await fetch(ANVIL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: rid++, method, params }) });
+  const j = await r.json();
+  if (j.error) throw new Error(`${method}: ${JSON.stringify(j.error)}`);
+  return j.result;
+}
+const call = (to, data) => anvil('eth_call', [{ to, data }, 'latest']);
+
+// ------------------------------------------------------------------ page server
+
+const pageBytes = fs.readFileSync(PAGE);
+const server = http.createServer((req, res) => {
+  if (req.method === 'GET' && (req.url === '/' || req.url === '/index.html')) {
+    res.writeHead(200, {
+      'content-type': 'text/html; charset=utf-8', 'content-security-policy': SITE_CSP, 'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer', 'cache-control': 'no-cache',
+    });
+    res.end(pageBytes);
+    return;
+  }
+  if (req.method === 'POST' && req.url.startsWith('/.tape/csp-report')) {
+    let b = '';
+    req.on('data', (c) => (b += c));
+    req.on('end', () => append(files.console, `CSP REPORT ${b}`));
+    res.writeHead(204).end();
+    return;
+  }
+  res.writeHead(404).end();
+});
+await new Promise((r) => server.listen(PORT, '127.0.0.1', r));
+
+// ------------------------------------------------------------------ Chrome and CDP
+
+const profile = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP ?? '/tmp', 'chrome-'));
+const chrome = spawn(CHROME, [
+  '--headless=new', '--remote-debugging-port=9222', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
+  '--no-sandbox', '--disable-gpu', '--remote-allow-origins=*', '--disable-extensions', 'about:blank',
+], { stdio: ['ignore', 'ignore', fs.openSync(path.join(OUT, 'chrome.log'), 'w')] });
+
+let wsUrl = null;
+for (let i = 0; i < 100 && !wsUrl; i++) {
+  try {
+    wsUrl = (await (await fetch('http://127.0.0.1:9222/json/version')).json()).webSocketDebuggerUrl;
+  } catch {
+    await new Promise((r) => setTimeout(r, 200));
+  }
+}
+if (!wsUrl) {
+  console.error('JOURNEY FAIL [setup]: Chrome did not open its debugging port');
+  process.exit(1);
+}
+
+const ws = new WebSocket(wsUrl);
+await new Promise((res, rej) => {
+  ws.onopen = res;
+  ws.onerror = rej;
+});
+let cid = 1;
+const pending = new Map();
+const handlers = new Map();
+ws.onmessage = (ev) => {
+  const m = JSON.parse(ev.data);
+  if (m.id && pending.has(m.id)) {
+    const { res, rej } = pending.get(m.id);
+    pending.delete(m.id);
+    if (m.error) rej(new Error(`${m.error.message} ${m.error.data ?? ''}`));
+    else res(m.result);
+  } else if (m.method && handlers.has(m.method)) {
+    for (const h of handlers.get(m.method)) Promise.resolve(h(m.params, m.sessionId)).catch((e) => append(files.console, `HANDLER ERROR ${m.method}: ${e.message}`));
+  }
+};
+const cdp = (method, params = {}, sessionId) =>
+  new Promise((res, rej) => {
+    const id = cid++;
+    pending.set(id, { res, rej });
+    ws.send(JSON.stringify({ id, method, params, sessionId }));
+  });
+const on = (method, fn) => handlers.set(method, [...(handlers.get(method) ?? []), fn]);
+
+const { targetId } = await cdp('Target.createTarget', { url: 'about:blank' });
+const { sessionId } = await cdp('Target.attachToTarget', { targetId, flatten: true });
+const s = (method, params) => cdp(method, params, sessionId);
+
+const pageErrors = [];
+on('Runtime.consoleAPICalled', (p) => append(files.console, `console.${p.type}: ${p.args.map((a) => a.value ?? a.description ?? '').join(' ')}`));
+on('Runtime.exceptionThrown', (p) => {
+  const t = `EXCEPTION ${p.exceptionDetails.text} ${p.exceptionDetails.exception?.description ?? ''}`;
+  pageErrors.push(t);
+  append(files.console, t);
+});
+on('Log.entryAdded', (p) => append(files.console, `log.${p.entry.level} [${p.entry.source}] ${p.entry.text} ${p.entry.url ?? ''}`));
+
+const net = { primaryDown: false, methods: [] };
+on('Fetch.requestPaused', async (p) => {
+  const { requestId, request } = p;
+  const cors = [
+    { name: 'access-control-allow-origin', value: '*' },
+    { name: 'access-control-allow-methods', value: 'POST' },
+    { name: 'access-control-allow-headers', value: 'content-type' },
+  ];
+  if (net.primaryDown && request.url.startsWith(RPC_HOSTS[0])) {
+    append(files.rpc, `FAILED (primary down) ${request.method} ${request.url}`);
+    await s('Fetch.failRequest', { requestId, errorReason: 'ConnectionRefused' });
+    return;
+  }
+  if (request.method === 'OPTIONS') {
+    await s('Fetch.fulfillRequest', { requestId, responseCode: 204, responseHeaders: cors });
+    return;
+  }
+  let body = request.postData;
+  if (body === undefined && request.hasPostData) body = (await s('Fetch.getRequestPostData', { requestId })).postData;
+  let method = '?';
+  try {
+    method = JSON.parse(body).method;
+  } catch {}
+  net.methods.push(method);
+  const r = await fetch(ANVIL, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+  const text = await r.text();
+  append(files.rpc, `${new URL(request.url).host} ${method} -> ${text.slice(0, 300)}`);
+  await s('Fetch.fulfillRequest', {
+    requestId, responseCode: 200, responseHeaders: [{ name: 'content-type', value: 'application/json' }, ...cors], body: Buffer.from(text).toString('base64'),
+  });
+});
+
+await s('Page.enable');
+await s('Runtime.enable');
+await s('Log.enable');
+await s('Fetch.enable', { patterns: RPC_HOSTS.map((u) => ({ urlPattern: u + '*', requestStage: 'Request' })) });
+
+function shim(mode) {
+  return `(() => {
+  const MODE = ${JSON.stringify(mode)};
+  const ACCOUNT = ${JSON.stringify(lower(FORK.visitor))};
+  if (MODE === 'none') return;
+  let id = 1;
+  const rpc = async (method, params) => {
+    const r = await fetch('https://rpc.xlayer.tech', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: id++, method, params: params || [] }) });
+    const j = await r.json();
+    if (j.error) { const e = new Error(j.error.message); e.code = j.error.code; e.data = j.error.data; throw e; }
+    return j.result;
+  };
+  const provider = {
+    isFrontDeskTest: true,
+    async request({ method, params }) {
+      (window.__fdWallet = window.__fdWallet || []).push(method);
+      if (method === 'eth_requestAccounts' || method === 'eth_accounts') return [ACCOUNT];
+      if (method === 'eth_chainId') return '0xc4';
+      if (method === 'wallet_switchEthereumChain' || method === 'wallet_addEthereumChain') return null;
+      if (method === 'eth_sendTransaction' && MODE === 'reject') { const e = new Error('User rejected the request.'); e.code = 4001; throw e; }
+      return rpc(method, params);
+    },
+    on() {}, removeListener() {},
+  };
+  const info = Object.freeze({ uuid: '5f1c2d3e-0000-4000-8000-00000000f00d', name: 'Test wallet (CI fork)', icon: 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22/%3E', rdns: 'ci.frontdesk.test' });
+  const announce = () => window.dispatchEvent(new CustomEvent('eip6963:announceProvider', { detail: Object.freeze({ info, provider }) }));
+  window.addEventListener('eip6963:requestProvider', announce);
+  announce();
+})();`;
+}
+
+let shimId = null;
+async function loadPage(mode) {
+  if (shimId) await s('Page.removeScriptToEvaluateOnNewDocument', { identifier: shimId });
+  shimId = (await s('Page.addScriptToEvaluateOnNewDocument', { source: shim(mode) })).identifier;
+  await s('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  await s('Page.navigate', { url: `http://127.0.0.1:${PORT}/` });
+  await waitFor(`document.body && document.body.dataset.ready === '1'`, 30000, 'page did not finish loading');
+}
+
+async function ev(expression) {
+  const r = await s('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+  if (r.exceptionDetails) throw new Error(`evaluate: ${r.exceptionDetails.exception?.description ?? r.exceptionDetails.text}`);
+  return r.result.value;
+}
+
+async function waitFor(expression, ms, what) {
+  const end = Date.now() + ms;
+  let last;
+  while (Date.now() < end) {
+    try {
+      last = await ev(expression);
+      if (last) return last;
+    } catch (e) {
+      last = e.message;
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  const state = await ev(`document.getElementById('status')?.dataset.state + ': ' + document.getElementById('status')?.textContent`).catch(() => 'unknown');
+  throw new Error(`${what} (page status ${state})`);
+}
+
+const text = (id) => ev(`document.getElementById(${JSON.stringify(id)}).textContent`);
+const fill = (id, value) => ev(`(() => { const e = document.getElementById(${JSON.stringify(id)}); e.value = ${JSON.stringify(value)}; e.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+const click = (id) => ev(`(() => { const e = document.getElementById(${JSON.stringify(id)}); if (e.disabled) return 'disabled'; e.click(); return 'clicked'; })()`);
+const state = () => ev(`document.getElementById('status').dataset.state`);
+
+const shotsTaken = [];
+async function shot(name) {
+  if (!SHOTS) return;
+  for (const [w, h, dpr, mobile] of [[1280, 900, 1, false], [390, 844, 2, true]]) {
+    await s('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: dpr, mobile });
+    await new Promise((r) => setTimeout(r, 400));
+    const m = await s('Page.getLayoutMetrics');
+    const size = m.cssContentSize ?? m.contentSize;
+    const shotRes = await s('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true, clip: { x: 0, y: 0, width: w, height: Math.ceil(size.height), scale: 1 } });
+    const f = path.join(OUT, `${name}-${w}.png`);
+    fs.writeFileSync(f, Buffer.from(shotRes.data, 'base64'));
+    shotsTaken.push(path.basename(f));
+  }
+  await s('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+}
+
+// ------------------------------------------------------------------ the journey
+
+const results = [];
+let failedAt = null;
+async function step(name, fn) {
+  if (failedAt) {
+    results.push({ step: name, result: 'not run' });
+    return;
+  }
+  try {
+    const detail = await fn();
+    results.push({ step: name, result: 'pass', detail: detail ?? '' });
+    log(`pass [${name}] ${detail ?? ''}`);
+  } catch (e) {
+    failedAt = name;
+    results.push({ step: name, result: 'fail', detail: e.message });
+    console.error(`JOURNEY FAIL [${name}]: ${e.message}`);
+    try {
+      fs.writeFileSync(path.join(OUT, `fail-${name}.txt`), await ev('document.body.innerText'));
+      const r = await s('Page.captureScreenshot', { format: 'png' });
+      fs.writeFileSync(path.join(OUT, `fail-${name}.png`), Buffer.from(r.data, 'base64'));
+    } catch {}
+  }
+}
+const must = (cond, msg) => {
+  if (!cond) throw new Error(msg);
+};
+
+const NOTE = `Hello from the CI journey ${new Date().toISOString()}. This is a test note.`;
+const REPLY = '@frontdesk-test';
+const DEMO_SECRET = sha256(new TextEncoder().encode(FORK.demoKeyLabel));
+const SITE_SECRET = sha256(new TextEncoder().encode(FORK.siteKeyLabel));
+const ctx = { sealed: null, count0: null, idx: null };
+
+await step('load', async () => {
+  await loadPage('none');
+  await waitFor(`document.getElementById('status').dataset.state === 'ready'`, 20000, 'the page did not reach the ready state');
+  await waitFor(`document.body.dataset.wallet === 'none'`, 5000, 'the no-wallet view did not show');
+  must((await text('floor')) === '0.0005', `floor shows ${await text('floor')}`);
+  must(/0\.0004 OKB/.test(await text('share-site')) && /0\.0001 OKB/.test(await text('share-desk')), 'split does not show 0.0004 / 0.0001');
+  must(!(await ev(`document.getElementById('test-label').hidden`)), 'test label is not shown on the test build');
+  const impl = await text('impl-read');
+  must(impl.startsWith('0xf6b86f') && (await ev(`document.getElementById('impl-warning').hidden`)), `hub implementation shows ${impl}`);
+  must(pageErrors.length === 0, `page errors: ${pageErrors.join(' | ')}`);
+  await fill('note', NOTE);
+  await fill('reply', REPLY);
+  await shot('01-form');
+  return `ready, floor 0.0005, implementation ${impl}`;
+});
+
+await step('preview', async () => {
+  must((await click('seal')) === 'clicked', 'seal button disabled');
+  await waitFor(`/would accept/.test(document.getElementById('sim-result').textContent)`, 20000, 'the desk check did not accept the sealed preview');
+  const digest = await text('sealed-digest');
+  must(/^0x[0-9a-f]{64}$/.test(digest), `sealed digest ${digest}`);
+  const hex = await text('sealed-hex');
+  must(digestOf(fromHex(abi.ZERO32), fromHex(hex)) === digest, 'shown digest is not keccak256(ref ‖ keccak256(shown bytes))');
+  must(/2: the site owner's key and the public demo key/.test(await text('sealed-slots')), 'demo slot missing');
+  await waitFor(`!/shown after sealing/.test(document.getElementById('gas').textContent)`, 10000, 'gas line did not update');
+  await shot('02-sealed-preview');
+  return `digest ${digest}, ${(hex.length - 2) / 2} bytes, gas line "${await text('gas')}"`;
+});
+
+await step('reject', async () => {
+  await loadPage('reject');
+  await waitFor(`document.getElementById('status').dataset.state === 'ready'`, 20000, 'not ready');
+  await fill('note', NOTE);
+  await waitFor(`!document.getElementById('send').disabled`, 5000, 'send stayed disabled');
+  must((await click('send')) === 'clicked', 'send disabled');
+  await waitFor(`document.getElementById('status').dataset.state === 'rejected'`, 20000, 'the rejected state did not show');
+  await shot('05-error-rejected');
+  return await text('status');
+});
+
+await step('send', async () => {
+  ctx.count0 = abi.decode.uint(await call(FORK.hub, abi.calldata('inboxCount', FORK.site)));
+  await loadPage('wallet');
+  await waitFor(`document.getElementById('status').dataset.state === 'ready'`, 20000, 'not ready');
+  await fill('note', NOTE);
+  await fill('reply', REPLY);
+  await waitFor(`!document.getElementById('send').disabled`, 5000, 'send stayed disabled');
+  must((await click('send')) === 'clicked', 'send disabled');
+  const end = await waitFor(
+    `(() => { const s = document.getElementById('status').dataset.state; return ['included', 'digest-mismatch', 'failed', 'pending-unknown', 'hub-refused', 'rejected', 'wallet-error', 'rpc-down'].includes(s) || /^(site-off|unknown-site|no-key|key-changed|postage-low|postage-high|rate-limited|duplicate|desk-)/.test(s) ? s : ''; })()`,
+    60000, 'the send did not finish',
+  );
+  ctx.sealed = await text('sealed-digest');
+  must(['included', 'digest-mismatch'].includes(end), `send ended in state ${end}: ${await text('status')}`);
+  return `ended in ${end}`;
+});
+
+await step('receipt', async () => {
+  must(!(await ev(`document.getElementById('receipt').hidden`)), 'receipt not shown');
+  must((await text('r-digest-sealed')) === ctx.sealed, 'receipt shows another sealed digest');
+  must(/^0x[0-9a-f]{64}$/.test(await text('r-tx')), 'no transaction hash');
+  ctx.idx = BigInt(await text('r-index'));
+  must((await text('r-postage')) === '0.0005 OKB' && (await text('r-site')) === '0.0004 OKB' && (await text('r-desk')) === '0.0001 OKB', 'postage split differs');
+  must(lower(await text('r-sender')) === lower(FORK.visitor), 'receipt payer is not the visitor');
+  await shot('03-receipt');
+  return `tx ${await text('r-tx')}, inbox index ${ctx.idx}`;
+});
+
+await step('inbox', async () => {
+  must((await state()) === 'included', `page state ${await state()}: ${await text('status')}`);
+  must((await ev(`document.getElementById('r-match').dataset.match`)) === 'yes', 'page shows no digest match');
+  // independent checks from the chain
+  const count = abi.decode.uint(await call(FORK.hub, abi.calldata('inboxCount', FORK.site)));
+  must(count === ctx.count0 + 1n, `inbox count ${count}, expected ${ctx.count0 + 1n}`);
+  must(ctx.idx === count - 1n, `receipt index ${ctx.idx}, newest entry ${count - 1n}`);
+  const entry = abi.decode.inboxAt(await call(FORK.hub, abi.calldata('inboxAt', FORK.site, ctx.idx)));
+  must(lower(entry.from) === lower(FORK.deskContainer), `inbox entry from ${entry.from}, not the desk container`);
+  must(abi.digestMatches(ctx.sealed, entry.digest), `inbox digest ${entry.digest} differs from the sealed ${ctx.sealed}`);
+  const bn = abi.toQuantity(entry.blockNumber);
+  const logs = await anvil('eth_getLogs', [{ fromBlock: bn, toBlock: bn, address: FORK.hub, topics: [abi.TOPIC.Sent[0], FORK.site] }]);
+  const sent = logs.map(abi.decodeSent).find((x) => x && x.inboxIndex === ctx.idx);
+  must(sent, 'no Sent log for the entry');
+  must(digestOf(fromHex(sent.ref), sent.payload) === lower(entry.digest), 'Sent payload does not hash to the inbox digest');
+  const from = toHex(fromHex('0x' + '00'.repeat(11) + 'c4' + FORK.deskContainer.slice(2).toLowerCase()));
+  const opened = {};
+  for (const [who, secretKey] of [['demo', DEMO_SECRET], ['site', SITE_SECRET]]) {
+    const o = ref.openPayload({ payload: sent.payload, secretKey, to: FORK.site, from, hub: FORK.hub, ref: sent.ref, chainId: 196 });
+    const note = ref.decodeContent(o.content);
+    must(note.kind === 'message' && note.body.includes(NOTE) && note.body.includes(`Reply to: ${REPLY}`), `${who} key: opened text differs`);
+    must(note.body.startsWith(`Front Desk note from ${lower(FORK.visitor)}\n`), `${who} key: no visitor line`);
+    opened[who] = note.body.length;
+  }
+  const rc = abi.decode.receiptOf(await call(FORK.desk, abi.calldata('receiptOf', FORK.site, ctx.idx)));
+  must(lower(rc.sender) === lower(FORK.visitor) && rc.postage === 500000000000000n && rc.siteShare === 400000000000000n, 'desk receipt differs');
+  // the page's own demo inbox opened the same note
+  const li = `document.querySelector('#inbox-list li[data-index="${ctx.idx}"]')`;
+  await waitFor(`${li} && ${li}.querySelector('.bubble[data-opened="1"]')`, 20000, 'the demo inbox did not open the note');
+  const bubble = await ev(`${li}.querySelector('.bubble').textContent`);
+  must(bubble.includes(NOTE), 'demo inbox shows another text');
+  must((await ev(`${li}.querySelector('.claim').dataset.payer`)) === 'matches', 'payer check did not match');
+  await ev(`${li}.scrollIntoView()`);
+  await shot('04-inbox-opened');
+  return `entry ${ctx.idx} from the desk container, digest ${entry.digest}, opened by the reference module with the demo key and the site key (${opened.demo} characters), payer ${rc.sender}`;
+});
+
+await step('rpc-fallback', async () => {
+  net.primaryDown = true;
+  await loadPage('none');
+  await waitFor(`document.getElementById('status').dataset.state === 'ready'`, 30000, 'the page did not reach ready with the primary RPC down');
+  net.primaryDown = false;
+  return 'ready through the fallback RPC host';
+});
+
+// ------------------------------------------------------------------ report
+
+const summary = { expect: EXPECT, failedAt, results, shots: shotsTaken, pageBytes: pageBytes.length, rpcCalls: net.methods.length };
+fs.writeFileSync(path.join(OUT, 'journey.json'), JSON.stringify(summary, null, 2));
+const lines = [`## Page journey (${EXPECT})`, '', ...results.map((r) => `- ${r.step}: ${r.result}${r.detail ? ` (${String(r.detail).slice(0, 300)})` : ''}`), ''];
+if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n');
+console.log(lines.join('\n'));
+ws.close();
+chrome.kill('SIGKILL');
+server.close();
+
+if (EXPECT === 'pass') process.exit(failedAt ? 1 : 0);
+if (EXPECT === 'fail-at-inbox') {
+  if (failedAt === 'inbox') {
+    console.log('removal test: the journey fails on the inbox step (caught)');
+    process.exit(0);
+  }
+  console.error(failedAt ? `removal test: the journey failed at "${failedAt}", not at "inbox"` : 'removal test: the journey PASSED with hub.send taken out: the check does not bite');
+  process.exit(1);
+}
+console.error(`unknown EXPECT ${EXPECT}`);
+process.exit(1);

@@ -5,7 +5,7 @@
   "type": "module",
   "license": "MIT",
   "scripts": {
-    "test": "node --test test/vectors.test.mjs"
+    "test": "node --test test/vectors.test.mjs test/page.test.mjs"
   },
   "dependencies": {
     "@noble/ciphers": "2.4.0",

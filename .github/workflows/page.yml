@@ -1,0 +1,101 @@
+name: page
+
+# Demo page: unit tests, cross-check against the compiler, the single-file build (size and sha256), the shipped code
+# against the TAP-10 vectors, and the visitor journey in headless Chrome on an anvil fork of X Layer mainnet, with a
+# removal test. $0: the fork lives in the job, anvil signs for its own dev accounts, nothing is sent to the chain.
+
+on:
+  push:
+    branches: [feat/page]
+    paths:
+      - 'web/**'
+      - '.github/workflows/page.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: page-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  page:
+    name: page build and journey on an X Layer fork
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      RPC: https://rpc.xlayer.tech
+      FORK_BLOCK: '76800000'
+    steps:
+      - name: Check out (plain git)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init -q .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 1 origin "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%H %s'
+      - name: Install pinned toolchain
+        run: bash ci/setup.sh all
+      - name: Tools on the runner
+        run: |
+          set -euo pipefail
+          tar -tzf "$RUNNER_TEMP/tools/foundry.tar.gz"
+          anvil --version
+          cast --version
+          google-chrome --version
+          node --version
+      - name: Unit tests (sealing vectors, page ABI, errors, digest check, amounts, RPC failover)
+        run: node --test web/test/vectors.test.mjs web/test/page.test.mjs
+      - name: Cross-check page constants against forge inspect and cast calldata
+        env:
+          REQUIRE_FOUNDRY: '1'
+        run: node --test web/test/crosscheck.test.mjs
+      - name: Build the page (mainnet config) twice and compare
+        run: |
+          set -euo pipefail
+          node web/build.mjs --config web/site.config.json --out web/dist/index.html | tee -a "$GITHUB_STEP_SUMMARY"
+          node web/build.mjs --config web/site.config.json --out "$RUNNER_TEMP/again/index.html" > /dev/null
+          cmp web/dist/index.html "$RUNNER_TEMP/again/index.html"
+          echo "build is reproducible: $(cat web/dist/index.html.sha256)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Shipped code against the TAP-10 vectors and the reference module
+        run: DIST=web/dist/index.html node --test web/test/bundle.test.mjs
+      - name: Start the fork
+        run: bash web/test/anvil-start.sh
+      - name: Set up the fork (desk deployed, real circuits, demo site switched on)
+        run: bash web/test/fork-setup.sh
+      - name: Build the test page (fork config) and check that the config is the difference
+        run: |
+          set -euo pipefail
+          node web/build.mjs --config web/test/out/page.config.json --out web/dist/test/index.html | tee -a "$GITHUB_STEP_SUMMARY"
+          DIST=web/dist/test/index.html node --test web/test/bundle.test.mjs
+          node -e '
+            const fs = require("fs");
+            const cut = (f) => fs.readFileSync(f, "utf8").replace(/<script type="application\/json" id="fd-config">[^<]*<\/script>/, "");
+            if (cut("web/dist/index.html") !== cut("web/dist/test/index.html")) { console.error("test build differs beyond its config"); process.exit(1); }
+            console.log("test build = mainnet build except the config block");
+          ' | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Journey in headless Chrome (no wallet, rejected, send, receipt, demo inbox, RPC fallback)
+        run: OUT=web/test/out/journey PAGE=web/dist/test/index.html node web/test/journey.mjs
+      - name: Removal test (hub.send taken out, the journey must fail on the inbox step)
+        run: bash web/test/page-removal.sh
+      - name: Collect logs
+        if: always()
+        run: |
+          mkdir -p web/test/out
+          cp "$RUNNER_TEMP/anvil.log" web/test/out/ 2>/dev/null || true
+      - name: Upload screenshots, builds and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: page-${{ github.sha }}
+          path: |
+            web/test/out/
+            web/dist/
+          retention-days: 7
+          if-no-files-found: warn

@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Front Desk: leave the site owner a sealed note</title>
+<meta name="description" content="Write a sealed note to the owner of this on-chain site. It lands in their TapeSend inbox, with a postage receipt on X Layer.">
+<style>
+:root {
+  /* tokens: every color and font lives here (design mood not confirmed yet) */
+  --canvas: #e4ddd5;
+  --sheet: #ffffff;
+  --ink: #151515;
+  --ink-2: #4f4f4f;
+  --stamp: #dd3508;
+  --stamp-ink: #ffffff;
+  --red-text: #b02a06;
+  --hairline-red: #f3b8a9;
+  --tag: #d7cabb;
+  --rule: #4f4f4f;
+  --ok: #1d5c2e;
+  --font-ui: "Instrument Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "Fragment Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+  --radius: 8px;
+  --gap: 24px;
+}
+* { box-sizing: border-box; }
+html { background: var(--canvas); color: var(--ink); font: 16px/1.5 var(--font-ui); }
+body { margin: 0; padding: 32px 24px 64px; }
+.wrap { max-width: 1120px; margin: 0 auto; }
+a { color: var(--ink); text-underline-offset: 2px; }
+h1 { font-size: clamp(28px, 4vw, 44px); line-height: 1.1; margin: 8px 0 12px; letter-spacing: -0.01em; max-width: 18ch; }
+h2 { font-size: 18px; margin: 0 0 12px; }
+p { margin: 0 0 12px; }
+.mark { font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; font-size: 13px; margin: 0; }
+.lede { color: var(--ink-2); max-width: 56ch; }
+.test { display: inline-block; background: var(--tag); padding: 4px 10px; border-radius: var(--radius); font-size: 14px; margin-top: 8px; }
+.chainline { display: flex; flex-wrap: wrap; gap: 8px 32px; margin: 24px 0 8px; padding: 12px 0; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); font-size: 14px; }
+.chainline div { min-width: 0; }
+.chainline dt { color: var(--ink-2); }
+.chainline dd { margin: 0; font-family: var(--font-mono); overflow-wrap: anywhere; }
+dl { margin: 0; }
+.warn { border: 1px solid var(--red-text); color: var(--red-text); background: var(--sheet); padding: 12px 16px; border-radius: var(--radius); margin: 12px 0; }
+.status { margin: 16px 0; padding: 12px 16px; background: var(--sheet); border-radius: var(--radius); border: 1px solid var(--rule); }
+.status[data-state="included"] { border-color: var(--ok); }
+.grid { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 4fr); gap: var(--gap); align-items: start; margin-top: 8px; }
+.sheet { background: var(--sheet); border-radius: var(--radius); padding: 24px; }
+label { display: block; font-weight: 600; font-size: 14px; margin: 16px 0 6px; }
+label .hint { font-weight: 400; color: var(--ink-2); }
+textarea, input, select { width: 100%; font: inherit; color: var(--ink); background: var(--sheet); border: 1px solid var(--rule); border-radius: var(--radius); padding: 10px 12px; }
+textarea { resize: vertical; min-height: 140px; }
+textarea:focus, input:focus, select:focus, button:focus-visible, a:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.postage { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 16px 24px; align-items: center; margin-top: 20px; }
+.stamp { background: var(--stamp); color: var(--stamp-ink); border-radius: var(--radius); padding: 14px 16px; min-width: 150px; outline: 2px dashed var(--stamp-ink); outline-offset: -8px; }
+.stamp p { margin: 0; }
+.stamp .k { font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; }
+.stamp .v { font-family: var(--font-mono); font-size: 22px; line-height: 1.2; overflow-wrap: anywhere; }
+.figures { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; font-size: 14px; }
+.figures dt { color: var(--ink-2); }
+.figures dd { margin: 0; font-family: var(--font-mono); overflow-wrap: anywhere; }
+.actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 24px; align-items: center; }
+button { font: inherit; font-weight: 600; cursor: pointer; border-radius: var(--radius); padding: 10px 16px; border: 1px solid var(--ink); background: var(--sheet); color: var(--ink); }
+button.pill { background: var(--ink); color: var(--sheet); border-radius: 999px; padding: 12px 28px; }
+button:disabled { cursor: not-allowed; opacity: 0.45; }
+.wallet { font-size: 14px; color: var(--ink-2); margin-top: 12px; overflow-wrap: anywhere; }
+.side section + section { margin-top: var(--gap); }
+.side ul { margin: 0; padding-left: 18px; }
+.side li + li { margin-top: 8px; }
+.side .sheet { font-size: 15px; }
+.mono { font-family: var(--font-mono); overflow-wrap: anywhere; }
+.result { margin-top: var(--gap); }
+.result .figures { font-size: 14px; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; margin: 8px 0 0; max-height: 200px; overflow: auto; }
+details summary { cursor: pointer; margin-top: 12px; font-size: 14px; }
+.receipt { position: relative; }
+.postmark { position: absolute; top: 18px; right: 18px; width: 112px; height: 112px; border: 3px solid var(--red-text); color: var(--red-text); border-radius: 50%; display: grid; place-items: center; text-align: center; font-size: 11px; line-height: 1.3; letter-spacing: 0.06em; text-transform: uppercase; transform: rotate(-12deg); }
+.receipt h2 { padding-right: 130px; }
+.receipt .figures { margin-top: 8px; }
+.receipt.show .postmark { animation: land 420ms cubic-bezier(.2, .7, .2, 1) both; }
+@keyframes land { from { transform: rotate(-30deg) scale(1.6); opacity: 0; } to { transform: rotate(-12deg) scale(1); opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .receipt.show .postmark { animation: none; } }
+.match[data-match="yes"] { color: var(--ok); font-weight: 600; }
+.match[data-match="no"] { color: var(--red-text); font-weight: 600; }
+.inbox { margin-top: 40px; }
+.inbox > p { max-width: 70ch; color: var(--ink-2); }
+.inbox ol { list-style: none; margin: 16px 0 0; padding: 0; display: grid; gap: 12px; }
+.entry { background: var(--sheet); border-radius: var(--radius); padding: 16px; max-width: 760px; }
+.entry .meta { font-size: 13px; color: var(--ink-2); font-family: var(--font-mono); overflow-wrap: anywhere; }
+.entry .tag { display: inline-block; background: var(--tag); border-radius: var(--radius); padding: 0 8px; font-family: var(--font-ui); color: var(--ink); margin-right: 6px; }
+.bubble { margin-top: 12px; background: var(--canvas); border-radius: 16px 16px 16px 4px; padding: 12px 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.claim { font-size: 13px; margin-top: 8px; }
+.claim[data-payer="differs"] { color: var(--red-text); font-weight: 600; }
+footer { margin-top: 48px; padding-top: 16px; border-top: 1px solid var(--rule); font-size: 13px; color: var(--ink-2); }
+footer p { overflow-wrap: anywhere; }
+[hidden] { display: none !important; }
+@media (max-width: 860px) {
+  body { padding: 20px 16px 48px; }
+  .grid { grid-template-columns: minmax(0, 1fr); }
+  .sheet { padding: 18px; }
+  .postage { grid-template-columns: minmax(0, 1fr); }
+  .postmark { position: static; margin: 0 0 12px auto; width: 96px; height: 96px; }
+  .receipt h2 { padding-right: 0; }
+  .figures { grid-template-columns: minmax(0, 1fr); gap: 0 0; }
+  .figures dd { margin-bottom: 8px; }
+}
+</style>
+<!--FD_CONFIG-->
+</head>
+<body data-ready="0" data-state="loading" data-wallet="unknown">
+<div class="wrap">
+<header>
+  <p class="mark">Front Desk</p>
+  <h1>Leave the owner of this site a sealed note.</h1>
+  <p class="lede">Your note is sealed in this browser and lands in the site's TapeSend inbox. You pay a small postage in OKB on X Layer and get a receipt you can check.</p>
+  <p id="test-label" class="test" hidden></p>
+</header>
+
+<dl class="chainline" aria-label="Read from X Layer">
+  <div><dt>Notes delivered by this desk</dt><dd id="count-deliveries">reading</dd></div>
+  <div><dt>Notes in this site's inbox</dt><dd id="count-inbox">reading</dd></div>
+  <div><dt>Hub implementation read</dt><dd id="impl-read">reading</dd></div>
+  <div><dt>Page built against</dt><dd id="impl-built"></dd></div>
+</dl>
+<p id="impl-warning" class="warn" hidden>The TapeSend hub runs a different implementation from the one this page was built against. Sending is paused. Reading still works.</p>
+
+<p id="status" class="status" role="status" aria-live="polite" data-state="loading">Reading X Layer.</p>
+<p><button id="retry" type="button" hidden>Try again</button></p>
+
+<main class="grid">
+  <section class="sheet" aria-labelledby="form-title">
+    <h2 id="form-title">Your note</h2>
+    <label for="note">Note</label>
+    <textarea id="note" maxlength="4000" rows="7" placeholder="Write to the site owner."></textarea>
+    <label for="reply">Reply contact <span class="hint">(optional, sealed with the note)</span></label>
+    <input id="reply" maxlength="200" autocomplete="off" placeholder="An X handle, a TapeSend endpoint, anything the owner can reach">
+
+    <div class="postage">
+      <div class="stamp" aria-label="Postage floor">
+        <p class="k">Postage</p>
+        <p class="v"><span id="floor">reading</span></p>
+        <p class="k">OKB floor</p>
+      </div>
+      <div>
+        <label for="postage" style="margin-top:0">Postage you pay <span class="hint">(OKB, at least the floor)</span></label>
+        <input id="postage" inputmode="decimal" autocomplete="off">
+      </div>
+    </div>
+    <dl class="figures" style="margin-top:16px">
+      <dt>Site share</dt><dd id="share-site">reading</dd>
+      <dt>Desk share</dt><dd id="share-desk">reading</dd>
+      <dt>Gas</dt><dd id="gas">shown after sealing</dd>
+    </dl>
+
+    <div class="actions">
+      <button id="seal" type="button">Seal and check</button>
+      <button id="connect" type="button">Connect wallet</button>
+      <select id="wallet-pick" aria-label="Wallet" hidden></select>
+      <button id="send" type="button" class="pill" disabled>Send note</button>
+    </div>
+    <p id="wallet-line" class="wallet">Looking for a wallet.</p>
+  </section>
+
+  <aside class="side">
+    <section class="sheet" aria-labelledby="public-title">
+      <h2 id="public-title">What is public</h2>
+      <ul>
+        <li>Your note is sealed in this browser before it leaves.</li>
+        <li>It opens with the site owner's key. On this demo site it also opens with a published demo key, on purpose.</li>
+        <li>The transaction, the paying account and the postage are public on X Layer.</li>
+        <li>The desk cannot open notes. It holds no key.</li>
+      </ul>
+    </section>
+    <section class="sheet" aria-labelledby="reader-title">
+      <h2 id="reader-title">Who opens notes</h2>
+      <p>The site owner reads desk notes in their TapeSend (TAP-10) inbox. This page opens notes itself with its own sealing module. CI checks that module byte for byte against the TapeKit reference module at a pinned commit.</p>
+      <p>Reader status, checked 2026-11-25: the TapeKit reference reader accepts X Layer hub implementation 0xdcc5…f9c6 and drops messages under the current one, 0xf6b8…9261 (<a href="https://github.com/TapeOutProtocol/TapeKit/blob/ebf861bced437b99f20b71deb1445340ea018206/send/module/src/chain.js#L76" rel="noreferrer">chain.js line 76</a>, <a href="https://github.com/TapeOutProtocol/TapeKit/blob/ebf861bced437b99f20b71deb1445340ea018206/apps/tapesend/src/data/tapesend.ts#L448-L455" rel="noreferrer">tapesend.ts lines 448 to 455</a>). A reader that accepts the current implementation: not found.</p>
+    </section>
+  </aside>
+</main>
+
+<section id="sealed" class="sheet result" hidden aria-labelledby="sealed-title">
+  <h2 id="sealed-title">Sealed note</h2>
+  <dl class="figures">
+    <dt>Size</dt><dd id="sealed-size"></dd>
+    <dt>Digest</dt><dd id="sealed-digest"></dd>
+    <dt>Sealed as</dt><dd id="sealed-as"></dd>
+    <dt>Key slots</dt><dd id="sealed-slots"></dd>
+    <dt>Desk check</dt><dd id="sim-result"></dd>
+  </dl>
+  <details><summary>Sealed bytes</summary><pre id="sealed-hex" class="mono"></pre></details>
+</section>
+
+<section id="receipt" class="sheet result receipt" hidden aria-labelledby="receipt-title">
+  <div class="postmark" aria-hidden="true"><span>Delivered<br>X Layer<br><span id="postmark-date"></span></span></div>
+  <h2 id="receipt-title">Receipt</h2>
+  <dl class="figures">
+    <dt>Transaction</dt><dd><a id="r-tx" rel="noreferrer"></a></dd>
+    <dt>Block</dt><dd id="r-block"></dd>
+    <dt>Inbox index</dt><dd id="r-index"></dd>
+    <dt>Digest sealed here</dt><dd id="r-digest-sealed"></dd>
+    <dt>Digest in the inbox</dt><dd id="r-digest-hub"></dd>
+    <dt>Check</dt><dd id="r-match" class="match"></dd>
+    <dt>Postage</dt><dd id="r-postage"></dd>
+    <dt>Site share</dt><dd id="r-site"></dd>
+    <dt>Desk share</dt><dd id="r-desk"></dd>
+    <dt>Paid by</dt><dd id="r-sender"></dd>
+  </dl>
+</section>
+
+<section id="inbox" class="inbox" aria-labelledby="inbox-title">
+  <h2 id="inbox-title">Demo inbox</h2>
+  <p>This inbox is public on purpose. Every note to this demo site is also sealed to a published demo key, so anyone can watch a note open in the browser. A real site has no demo key: its notes open with the owner's key.</p>
+  <button id="inbox-refresh" type="button">Refresh inbox</button>
+  <ol id="inbox-list"></ol>
+</section>
+
+<footer>
+  <p id="foot-addresses"></p>
+  <p>Front Desk relays sealed notes through a desk contract that holds one TapeOut circuit. The postage floor is set by the site's holder; the desk keeps a fixed share. Source and build hashes are in the project repository.</p>
+</footer>
+</div>
+<p id="boot-error" class="warn" hidden></p>
+<!--FD_CODE-->
+<script type="module">
+// Loader: the page code ships as one gzip block (built in CI, sha256 in the build log). Each module becomes a blob URL,
+// dependencies before dependents, and the entry module starts the page.
+const fail = (msg) => { const e = document.getElementById('boot-error'); e.textContent = msg; e.hidden = false; document.body.dataset.state = 'boot-error'; };
+try {
+  if (typeof DecompressionStream === 'undefined') throw new Error('This browser cannot unpack the page code. Use a current browser.');
+  const b64 = document.getElementById('fd-code').textContent.trim();
+  const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  const text = await new Response(new Blob([bin]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+  const pack = JSON.parse(text);
+  const urls = {};
+  for (const id of pack.order) {
+    const src = pack.code[id].replace(/(["'])fd:(\d+)\1/g, (m, q, n) => {
+      if (!urls[n]) throw new Error('module order is broken');
+      return q + urls[n] + q;
+    });
+    urls[id] = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+  }
+  await import(urls[pack.entry]);
+} catch (e) {
+  fail('The page code did not start: ' + (e && e.message ? e.message : String(e)));
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,613 @@
+// Front Desk demo page. Reads the desk and the TapeSend hub over JSON-RPC, seals the visitor's note in the browser,
+// checks it with eth_call, sends submit through the visitor's EIP-1193 wallet, shows the receipt with the digest the
+// hub stored, and opens desk notes in the public demo inbox. Every chain-supplied or visitor string is rendered with
+// textContent. A failed read is shown as unknown, never as zero.
+import { FN, TOPIC, IMPL_SLOT, ZERO32, calldata, encodeSubmit, decode, decodeDelivered, decodeSent, decodeRevert, formatOkb, formatOkbUp, formatUnits, parseOkb, split, digestMatches, toQuantity } from './abi.js';
+import { explainRevert } from './explain.js';
+import { createRpc, RevertError, RpcDownError, RpcError, revertDataOf } from './rpc.js';
+import { seal, open, encodeNote, deskNoteBody, digestOf, endpoint, publicKeyOf, toHex, fromHex, SealError } from '../seal.js';
+import { sha256 } from '@noble/hashes/sha2.js';
+
+const CFG = JSON.parse(document.getElementById('fd-config').textContent);
+const $ = (id) => document.getElementById(id);
+const lower = (s) => String(s).toLowerCase();
+const short = (h) => (typeof h === 'string' && h.length > 14 ? `${h.slice(0, 8)}…${h.slice(-6)}` : String(h));
+const CHAIN_HEX = '0x' + CFG.chainId.toString(16);
+const rpc = createRpc(CFG.rpc);
+// sender used to check a note before any wallet is connected; no key exists for it, so it never sends
+const PREVIEW_FROM = '0x000000000000000000000000000000000000f00d';
+const DEMO_SECRET = CFG.demoKeyLabel ? sha256(new TextEncoder().encode(CFG.demoKeyLabel)) : null;
+const DEMO_PUB = DEMO_SECRET ? publicKeyOf(DEMO_SECRET) : null;
+const TEST_SENDERS = new Set((CFG.testSenders || []).map(lower));
+
+const S = {
+  site: null, // bytes32 endpoint of the demo site
+  deskEndpoint: null,
+  deskContainer: null,
+  bps: null,
+  floor: null,
+  implOk: false,
+  canSend: false,
+  providers: [],
+  account: null,
+  provider: null,
+  sealed: null,
+  busy: false,
+};
+
+// ------------------------------------------------------------------ small helpers
+
+function setStatus(state, text) {
+  const el = $('status');
+  el.dataset.state = state;
+  el.textContent = text;
+  document.body.dataset.state = state;
+}
+
+function setText(id, text) {
+  $(id).textContent = text;
+}
+
+function okb(wei) {
+  return `${formatOkb(wei)} OKB`;
+}
+
+async function ethCall(to, data, { from, value, block = 'latest', override } = {}) {
+  const tx = { to, data };
+  if (from) tx.from = from;
+  if (value !== undefined) tx.value = toQuantity(value);
+  const params = override ? [tx, block, override] : [tx, block];
+  return rpc.call('eth_call', params);
+}
+
+const desk = (name, ...args) => ethCall(CFG.desk, calldata(name, ...args));
+const hub = (name, ...args) => ethCall(CFG.hub, calldata(name, ...args));
+
+function explainError(e) {
+  if (e instanceof RevertError) return explainRevert(decodeRevert(e.data));
+  if (e instanceof RpcDownError) return { state: 'rpc-down', text: `Could not reach X Layer. Tried ${e.tried.join(' and ')}. Try again in a moment.` };
+  if (e instanceof RpcError) return { state: 'rpc-refused', text: `The X Layer node refused the request: ${e.message}` };
+  if (e instanceof SealError) return { state: 'seal-error', text: `The note could not be sealed: ${e.message}` };
+  return { state: 'failed', text: `Something went wrong: ${e && e.message ? e.message : String(e)}` };
+}
+
+function showError(e) {
+  const x = explainError(e);
+  setStatus(x.state, x.text);
+  $('retry').hidden = x.state !== 'rpc-down';
+  return x;
+}
+
+function updateSendButton() {
+  $('send').disabled = !(S.canSend && S.implOk && !S.busy);
+  $('seal').disabled = !(S.canSend && !S.busy);
+}
+
+// ------------------------------------------------------------------ load
+
+async function load() {
+  $('retry').hidden = true;
+  S.canSend = false;
+  updateSendButton();
+  setText('impl-built', short(CFG.hubImplementation));
+  if (CFG.test) {
+    $('test-label').textContent = CFG.test;
+    $('test-label').hidden = false;
+  }
+  setText('foot-addresses', `Hub ${CFG.hub}. Desk ${CFG.desk || 'not deployed yet'}. Chain ${CFG.chainId}.`);
+  try {
+    const chain = await rpc.call('eth_chainId');
+    if (lower(chain) !== CHAIN_HEX) {
+      setStatus('rpc-wrong-chain', `The node answered for chain ${parseInt(chain, 16)}, not X Layer (${CFG.chainId}). Nothing is read from it.`);
+      return;
+    }
+    const slot = await rpc.call('eth_getStorageAt', [CFG.hub, IMPL_SLOT, 'latest']);
+    const impl = decode.address(slot);
+    setText('impl-read', short(impl));
+    S.implOk = lower(impl) === lower(CFG.hubImplementation);
+    $('impl-warning').hidden = S.implOk;
+
+    if (!CFG.desk || !CFG.site) {
+      setText('count-deliveries', 'desk not deployed yet');
+      setText('count-inbox', 'demo site not set yet');
+      setText('floor', 'not set');
+      setText('share-site', 'not set');
+      setText('share-desk', 'not set');
+      setStatus('not-configured', 'This demo is not switched on yet. The desk and the demo site are set when the desk is deployed. Nothing can be sent until then.');
+      return;
+    }
+
+    const [kf, dEp, dCont, bps, retired, deliveries] = await Promise.all([
+      hub('keyFor', CFG.site.circuits, BigInt(CFG.site.tokenId)).then(decode.keyFor),
+      desk('deskEndpoint').then(decode.bytes32),
+      desk('deskContainer').then(decode.address),
+      desk('deskShareBps').then(decode.uint),
+      desk('retired').then(decode.bool),
+      desk('deliveries').then(decode.uint),
+    ]);
+    S.site = kf.endpoint;
+    S.deskEndpoint = dEp;
+    S.deskContainer = dCont;
+    S.bps = bps;
+    setText('count-deliveries', deliveries.toString());
+
+    const [acc, site, count] = await Promise.all([
+      desk('accepting', S.site).then(decode.accepting),
+      desk('siteOf', S.site).then(decode.siteOf),
+      hub('inboxCount', S.site).then(decode.uint),
+    ]);
+    setText('count-inbox', count.toString());
+    S.floor = acc.floor;
+    setText('floor', acc.floor > 0n ? formatOkb(acc.floor) : 'not set');
+    if (!$('postage').value && acc.floor > 0n) $('postage').value = formatOkb(acc.floor);
+    updateSplit();
+
+    let reason = null;
+    if (retired) reason = explainRevert({ name: 'DeskRetired' });
+    else if (lower(site.circuits) === '0x' + '0'.repeat(40)) reason = explainRevert({ name: 'UnknownSite' });
+    else if (!site.on) reason = explainRevert({ name: 'SiteOff' });
+    else if (!kf.usable) reason = explainRevert({ name: 'NoUsableKey' });
+    else if (lower(kf.current) !== lower(site.holder)) reason = explainRevert({ name: 'SiteHolderChanged' });
+    else if (!acc.ok) reason = { state: 'not-accepting', text: 'The desk is not accepting notes for this site right now.' };
+
+    S.canSend = !reason;
+    if (reason) setStatus(reason.state, reason.text);
+    else if (!S.implOk) setStatus('impl-differs', 'The hub implementation differs from the one this page was built against. You can read the inbox. Sending is paused.');
+    else setStatus('ready', 'The desk is accepting notes for this site. Write one below.');
+    updateSendButton();
+    loadInbox().catch(inboxError);
+  } catch (e) {
+    showError(e);
+  } finally {
+    document.body.dataset.ready = '1';
+  }
+}
+
+function postageWei() {
+  return parseOkb($('postage').value);
+}
+
+function updateSplit() {
+  if (S.bps === null) return;
+  try {
+    const p = postageWei();
+    const { siteShare, deskShare } = split(p, S.bps);
+    setText('share-site', `${okb(siteShare)} (${(Number(10000n - S.bps) / 100).toString()}%, takes the rounding)`);
+    setText('share-desk', `${okb(deskShare)} (${(Number(S.bps) / 100).toString()}%, rounded down)`);
+  } catch {
+    setText('share-site', 'enter a postage');
+    setText('share-desk', 'enter a postage');
+  }
+}
+
+// ------------------------------------------------------------------ wallet (EIP-6963, then window.ethereum)
+
+function addProvider(info, provider) {
+  if (!provider || typeof provider.request !== 'function') return;
+  if (S.providers.some((p) => p.provider === provider || (info.uuid && p.info.uuid === info.uuid))) return;
+  S.providers.push({ info, provider });
+  renderWallets();
+}
+
+function renderWallets() {
+  const pick = $('wallet-pick');
+  pick.replaceChildren();
+  S.providers.forEach((p, i) => {
+    const o = document.createElement('option');
+    o.value = String(i);
+    o.textContent = String(p.info.name || 'Wallet');
+    pick.append(o);
+  });
+  pick.hidden = S.providers.length < 2;
+  if (S.account) return;
+  document.body.dataset.wallet = S.providers.length ? 'found' : 'none';
+  setText('wallet-line', S.providers.length
+    ? 'Wallet found. Connect it to send. You can also seal and check a note without one.'
+    : 'No wallet found. You can still seal a note and check it with the desk. Sending needs a wallet on X Layer.');
+}
+
+function discoverWallets() {
+  window.addEventListener('eip6963:announceProvider', (ev) => {
+    const d = ev.detail;
+    if (d && d.info) addProvider(d.info, d.provider);
+  });
+  window.dispatchEvent(new Event('eip6963:requestProvider'));
+  setTimeout(() => {
+    if (!S.providers.length && window.ethereum) addProvider({ name: 'Browser wallet' }, window.ethereum);
+    renderWallets();
+  }, 400);
+}
+
+async function ensureChain(p) {
+  let id = lower(await p.request({ method: 'eth_chainId' }));
+  if (id === CHAIN_HEX) return true;
+  try {
+    await p.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: CHAIN_HEX }] });
+  } catch (e) {
+    if (e && e.code === 4902) {
+      await p.request({
+        method: 'wallet_addEthereumChain',
+        params: [{ chainId: CHAIN_HEX, chainName: 'X Layer', nativeCurrency: { name: 'OKB', symbol: 'OKB', decimals: 18 }, rpcUrls: CFG.rpc, blockExplorerUrls: ['https://www.oklink.com/x-layer'] }],
+      });
+    } else {
+      setStatus('wrong-network', 'The wallet is on another network. Switch it to X Layer (chain 196) to send. Nothing was sent.');
+      return false;
+    }
+  }
+  id = lower(await p.request({ method: 'eth_chainId' }));
+  if (id !== CHAIN_HEX) {
+    setStatus('wrong-network', 'The wallet is on another network. Switch it to X Layer (chain 196) to send. Nothing was sent.');
+    return false;
+  }
+  return true;
+}
+
+async function connect() {
+  if (!S.providers.length) {
+    setStatus('no-wallet', 'No wallet found in this browser. Seal and check works without one. Sending needs a wallet on X Layer.');
+    return false;
+  }
+  const chosen = S.providers[Number($('wallet-pick').value || 0)] || S.providers[0];
+  try {
+    const accounts = await chosen.provider.request({ method: 'eth_requestAccounts' });
+    if (!Array.isArray(accounts) || !/^0x[0-9a-fA-F]{40}$/.test(accounts[0] || '')) throw new Error('the wallet gave no account');
+    S.provider = chosen.provider;
+    S.account = lower(accounts[0]);
+    document.body.dataset.wallet = 'connected';
+    setText('wallet-line', `Connected: ${S.account}`);
+    return await ensureChain(S.provider);
+  } catch (e) {
+    if (e && e.code === 4001) setStatus('rejected', 'The wallet request was rejected. Nothing was sent.');
+    else setStatus('wallet-error', `The wallet did not connect: ${e && e.message ? e.message : String(e)}`);
+    return false;
+  }
+}
+
+// ------------------------------------------------------------------ seal and check
+
+async function sealNote(from) {
+  const text = $('note').value.trim();
+  if (!text) {
+    setStatus('empty', 'Write a note to seal.');
+    return null;
+  }
+  const value = postageWei(); // throws with a plain message on bad input
+  const acc = decode.accepting(await desk('accepting', S.site));
+  if (/^0x0{64}$/.test(acc.key)) {
+    const x = explainRevert({ name: 'NoUsableKey' });
+    setStatus(x.state, x.text);
+    return null;
+  }
+  const siteKey = fromHex(acc.key, 32);
+  const recipients = [siteKey];
+  if (DEMO_PUB && toHex(DEMO_PUB) !== lower(acc.key)) recipients.push(DEMO_PUB);
+  const content = encodeNote({ body: deskNoteBody({ visitor: from, reply: $('reply').value.trim(), text }), ts: Date.now() });
+  const payload = seal({ content, recipients, to: S.site, from: S.deskEndpoint, hub: CFG.hub, ref: ZERO32, chainId: CFG.chainId });
+  const digest = digestOf(fromHex(ZERO32), payload);
+  const sealed = { payload, digest, key: acc.key, from, value, data: encodeSubmit(S.site, ZERO32, payload, acc.key), slots: recipients.length };
+  S.sealed = sealed;
+  $('sealed').hidden = false;
+  setText('sealed-size', `${payload.length} bytes`);
+  setText('sealed-digest', digest);
+  setText('sealed-as', from === PREVIEW_FROM ? `a preview from ${from}. Your wallet address replaces it when you send.` : from);
+  setText('sealed-slots', recipients.length === 2 ? "2: the site owner's key and the public demo key" : "1: the site owner's key");
+  setText('sealed-hex', toHex(payload));
+  setText('sim-result', 'checking');
+  return sealed;
+}
+
+async function simulate(sealed, from, override) {
+  try {
+    const out = await ethCall(CFG.desk, sealed.data, { from, value: sealed.value, override });
+    const idx = decode.uint(out);
+    setText('sim-result', `The desk would accept this note (simulated inbox index ${idx}).`);
+    return { ok: true, idx };
+  } catch (e) {
+    const x = explainError(e);
+    setText('sim-result', `The desk would refuse this note. ${x.text}`);
+    setStatus(x.state, x.text);
+    return { ok: false, x };
+  }
+}
+
+async function estimateGas(sealed, from, override) {
+  try {
+    const tx = { from, to: CFG.desk, data: sealed.data, value: toQuantity(sealed.value) };
+    const [g, price] = await Promise.all([
+      rpc.call('eth_estimateGas', override ? [tx, 'latest', override] : [tx, 'latest']),
+      rpc.call('eth_gasPrice'),
+    ]);
+    const gas = BigInt(g);
+    const p = BigInt(price);
+    setText('gas', `about ${gas} gas. At ${formatUnits(p, 9)} gwei that is ${formatOkbUp(gas * p, 9)} OKB or less (node estimate, rounded up)`);
+  } catch {
+    setText('gas', 'estimate unavailable from the node');
+  }
+}
+
+async function onSeal() {
+  if (S.busy) return;
+  S.busy = true;
+  updateSendButton();
+  try {
+    const from = S.account || PREVIEW_FROM;
+    // before a wallet is connected, the check runs with a balance override for the preview sender
+    const override = S.account ? undefined : { [PREVIEW_FROM]: { balance: toQuantity(2n * 10n ** 18n) } };
+    const sealed = await sealNote(from);
+    if (!sealed) return;
+    const r = await simulate(sealed, from, override);
+    if (r.ok) {
+      setStatus('sealed', `Sealed in this browser. Digest ${sealed.digest}. The desk would accept it.`);
+      await estimateGas(sealed, from, override);
+    }
+  } catch (e) {
+    if (e instanceof Error && /postage/i.test(e.message) && !(e instanceof RevertError)) setStatus('bad-postage', e.message);
+    else showError(e);
+  } finally {
+    S.busy = false;
+    updateSendButton();
+  }
+}
+
+// ------------------------------------------------------------------ send and receipt
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitForReceipt(hash) {
+  for (let i = 0; i < 150; i++) {
+    try {
+      const r = await rpc.call('eth_getTransactionReceipt', [hash]);
+      if (r && r.blockNumber) return r;
+    } catch (e) {
+      if (!(e instanceof RpcDownError || e instanceof RpcError)) throw e;
+    }
+    await sleep(2000);
+  }
+  return null;
+}
+
+async function onSend() {
+  if (S.busy || !S.canSend || !S.implOk) return;
+  S.busy = true;
+  updateSendButton();
+  try {
+    if (!S.account && !(await connect())) return;
+    if (!(await ensureChain(S.provider))) return;
+    const sealed = await sealNote(S.account);
+    if (!sealed) return;
+    const sim = await simulate(sealed, S.account);
+    if (!sim.ok) return;
+    await estimateGas(sealed, S.account);
+    setStatus('confirm', 'Confirm the transaction in your wallet.');
+    let hash;
+    try {
+      hash = await S.provider.request({
+        method: 'eth_sendTransaction',
+        params: [{ from: S.account, to: CFG.desk, data: sealed.data, value: toQuantity(sealed.value) }],
+      });
+    } catch (e) {
+      if (e && e.code === 4001) setStatus('rejected', 'You rejected the transaction in the wallet. Nothing was sent or charged.');
+      else {
+        const data = revertDataOf(e);
+        if (data) showError(new RevertError(data));
+        else setStatus('wallet-error', `The wallet did not send: ${e && e.message ? e.message : String(e)}`);
+      }
+      return;
+    }
+    setStatus('pending', `Sent. Waiting for X Layer to include transaction ${hash}.`);
+    const receipt = await waitForReceipt(hash);
+    if (!receipt) {
+      setStatus('pending-unknown', `Transaction ${hash} is not included yet, or the node could not tell. Check it on the explorer before sending again.`);
+      return;
+    }
+    if (receipt.status !== '0x1') {
+      let why = 'The reason could not be read.';
+      try {
+        await ethCall(CFG.desk, sealed.data, { from: S.account, value: sealed.value, block: receipt.blockNumber });
+      } catch (e) {
+        if (e instanceof RevertError) why = `Likely reason: ${explainRevert(decodeRevert(e.data)).text}`;
+      }
+      setStatus('failed', `The transaction failed and the postage was not charged. ${why}`);
+      return;
+    }
+    await showReceipt(hash, receipt, sealed);
+  } catch (e) {
+    if (e instanceof Error && /postage/i.test(e.message) && !(e instanceof RevertError)) setStatus('bad-postage', e.message);
+    else showError(e);
+  } finally {
+    S.busy = false;
+    updateSendButton();
+  }
+}
+
+async function showReceipt(hash, receipt, sealed) {
+  const logs = Array.isArray(receipt.logs) ? receipt.logs : [];
+  let d = null;
+  for (const l of logs) {
+    if (lower(l.address) !== lower(CFG.desk)) continue;
+    const x = decodeDelivered(l);
+    if (x && lower(x.site) === lower(S.site)) d = x;
+  }
+  if (!d) {
+    setStatus('failed', `Transaction ${hash} was included, but it holds no delivery record from the desk.`);
+    return;
+  }
+  const [entry, rc] = await Promise.all([
+    hub('inboxAt', S.site, d.inboxIndex).then(decode.inboxAt).catch(() => null),
+    desk('receiptOf', S.site, d.inboxIndex).then(decode.receiptOf),
+  ]);
+  const stored = entry ? entry.digest : null;
+  const fromDesk = entry && lower(entry.from) === lower(S.deskContainer);
+  const match = digestMatches(sealed.digest, stored) && fromDesk;
+
+  const a = $('r-tx');
+  a.textContent = hash;
+  if (CFG.explorerTx) a.href = CFG.explorerTx + hash;
+  setText('r-block', BigInt(receipt.blockNumber).toString());
+  setText('r-index', d.inboxIndex.toString());
+  setText('r-digest-sealed', sealed.digest);
+  setText('r-digest-hub', stored || 'no inbox entry at this index');
+  const m = $('r-match');
+  m.dataset.match = match ? 'yes' : 'no';
+  m.textContent = match
+    ? 'Match. The inbox holds the note this browser sealed, from the desk.'
+    : 'No match. The inbox entry at this index is not the note this browser sealed.';
+  setText('r-postage', okb(d.postage));
+  setText('r-site', okb(d.siteShare));
+  setText('r-desk', okb(d.deskShare));
+  setText('r-sender', rc.sender);
+  setText('postmark-date', new Date().toISOString().slice(0, 10));
+  const box = $('receipt');
+  box.hidden = false;
+  box.classList.remove('show');
+  void box.offsetWidth; // restart the postmark
+  box.classList.add('show');
+  if (match) setStatus('included', `Delivered. Inbox index ${d.inboxIndex}, digest ${sealed.digest}.`);
+  else setStatus('digest-mismatch', `The transaction was included, but the inbox entry at index ${d.inboxIndex} does not match the sealed note.`);
+  await loadInbox(d.inboxIndex).catch(inboxError);
+}
+
+// an inbox read that fails is shown in the inbox, so it never hides the receipt's status line
+function inboxError(e) {
+  const li = document.createElement('li');
+  li.className = 'entry';
+  li.dataset.error = '1';
+  li.textContent = `The inbox could not be read: ${explainError(e).text}`;
+  $('inbox-list').append(li);
+}
+
+// ------------------------------------------------------------------ demo inbox
+
+const NOTE_FROM = /^Front Desk note from (0x[0-9a-f]{40})$/m;
+
+async function loadInbox(focus) {
+  if (!S.site) return;
+  const count = decode.uint(await hub('inboxCount', S.site));
+  setText('count-inbox', count.toString());
+  const list = $('inbox-list');
+  list.replaceChildren();
+  if (count === 0n) {
+    const li = document.createElement('li');
+    li.className = 'entry';
+    li.textContent = 'No notes in this inbox yet.';
+    list.append(li);
+    return;
+  }
+  const lowest = count > 5n ? count - 5n : 0n;
+  for (let i = count - 1n; i >= lowest; i--) {
+    const li = document.createElement('li');
+    li.className = 'entry';
+    li.dataset.index = i.toString();
+    list.append(li);
+    const entry = decode.inboxAt(await hub('inboxAt', S.site, i));
+    const meta = document.createElement('p');
+    meta.className = 'meta';
+    const isDesk = lower(entry.from) === lower(S.deskContainer);
+    if (isDesk) {
+      const tag = document.createElement('span');
+      tag.className = 'tag';
+      tag.textContent = 'Desk note';
+      meta.append(tag);
+    }
+    meta.append(`#${i} · block ${entry.blockNumber} · ${new Date(Number(entry.timestamp) * 1000).toISOString().replace('T', ' ').slice(0, 16)} UTC · digest ${short(entry.digest)}`);
+    li.append(meta);
+    if (!isDesk) {
+      const p = document.createElement('p');
+      p.className = 'claim';
+      p.textContent = `Sent directly by container ${entry.from}, not through the desk.`;
+      li.append(p);
+      continue;
+    }
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = 'Open with the demo key';
+    btn.addEventListener('click', () => openEntry(li, i, entry).catch((e) => showOpenError(li, e)));
+    li.append(btn);
+    if (focus !== undefined && i === BigInt(focus)) await openEntry(li, i, entry).catch((e) => showOpenError(li, e));
+    if (i === 0n) break;
+  }
+}
+
+function showOpenError(li, e) {
+  const p = document.createElement('p');
+  p.className = 'claim';
+  p.dataset.payer = 'differs';
+  p.textContent = `Could not open: ${e && e.message ? e.message : String(e)}`;
+  li.append(p);
+}
+
+async function openEntry(li, i, entry) {
+  const bn = toQuantity(entry.blockNumber);
+  const logs = await rpc.call('eth_getLogs', [{ fromBlock: bn, toBlock: bn, address: CFG.hub, topics: [TOPIC.Sent[0], S.site] }]);
+  let sent = null;
+  for (const l of logs || []) {
+    const x = decodeSent(l);
+    if (x && x.inboxIndex === i) sent = x;
+  }
+  if (!sent) throw new Error('the hub log for this entry was not found');
+  if (!digestMatches(digestOf(fromHex(sent.ref), sent.payload), entry.digest)) throw new Error('the logged note does not match the inbox digest');
+  for (const old of li.querySelectorAll('.bubble, .claim, .sealed-peek')) old.remove();
+  const peek = document.createElement('p');
+  peek.className = 'meta sealed-peek';
+  peek.textContent = `Sealed, ${sent.payload.length} bytes: ${toHex(sent.payload.slice(0, 24))}…`;
+  li.append(peek);
+  if (!DEMO_SECRET) throw new Error('this page has no demo key');
+  let opened;
+  try {
+    opened = open({ payload: sent.payload, secretKey: DEMO_SECRET, to: S.site, from: toHex(endpoint(entry.from)), hub: CFG.hub, ref: sent.ref, chainId: CFG.chainId });
+  } catch (e) {
+    if (e instanceof SealError && e.code === 'not-for-key') throw new Error('this note was not sealed to the demo key');
+    throw e;
+  }
+  let body;
+  try {
+    const m = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(opened.content));
+    body = typeof m.body === 'string' ? m.body : '';
+  } catch {
+    throw new Error('the opened note is not a TAP-10 message');
+  }
+  const rc = decode.receiptOf(await desk('receiptOf', S.site, i));
+  const claimed = NOTE_FROM.exec(body)?.[1] ?? null;
+  const bubble = document.createElement('div');
+  bubble.className = 'bubble';
+  bubble.dataset.opened = '1';
+  bubble.textContent = body;
+  li.append(bubble);
+  const c = document.createElement('p');
+  c.className = 'claim';
+  if (claimed && lower(claimed) === lower(rc.sender)) {
+    c.dataset.payer = 'matches';
+    c.textContent = `From ${rc.sender}, the account that paid ${okb(rc.postage)}.${TEST_SENDERS.has(lower(rc.sender)) ? ' Test send.' : ''}`;
+  } else {
+    c.dataset.payer = 'differs';
+    c.textContent = `Payer differs from the claimed sender. Paid by ${rc.sender}.`;
+  }
+  li.append(c);
+  btnLabel(li);
+}
+
+function btnLabel(li) {
+  const b = li.querySelector('button');
+  if (b) b.textContent = 'Opened with the demo key';
+}
+
+// ------------------------------------------------------------------ wire up
+
+$('postage').addEventListener('input', updateSplit);
+$('seal').addEventListener('click', onSeal);
+$('send').addEventListener('click', onSend);
+$('connect').addEventListener('click', async () => {
+  if (S.busy) return;
+  S.busy = true;
+  updateSendButton();
+  try {
+    if (await connect()) setStatus('connected', `Wallet connected on X Layer: ${S.account}.`);
+  } finally {
+    S.busy = false;
+    updateSendButton();
+  }
+});
+$('retry').addEventListener('click', load);
+$('inbox-refresh').addEventListener('click', () => loadInbox().catch(inboxError));
+discoverWallets();
+load();

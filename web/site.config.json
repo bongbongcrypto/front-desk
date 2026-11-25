@@ -1,0 +1,10 @@
+{
+  "note": "Page settings for the mainnet build. The desk is not deployed and the demo site is not chosen yet: both stay null until the owner's mainnet session, and the page then shows that it is not switched on. Chain constants (hub, hub implementation, chain id) come from k1/config.json.",
+  "rpc": ["https://rpc.xlayer.tech", "https://xlayerrpc.okx.com"],
+  "desk": null,
+  "site": null,
+  "demoKeyLabel": "front-desk/demo-inbox-key/v1",
+  "explorerTx": "https://www.oklink.com/x-layer/evm/tx/",
+  "test": false,
+  "testSenders": []
+}

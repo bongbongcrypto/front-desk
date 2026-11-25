@@ -30,3 +30,7 @@ PROGRESS.md
 AGENTS.md
 .agents/
 .claude/
+
+# Page builds (made in CI)
+web/dist/
+web/test/out/
