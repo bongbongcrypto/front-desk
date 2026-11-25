@@ -343,6 +343,12 @@ async function onSwitchSend() {
       setStatus('floor-changed', `The floor field differs from the checked floor of ${formatOkb(ready.floor)} OKB. Check it again. Nothing was sent.`);
       return;
     }
+    // the name field is read again too: a name changed without an input event still stops the old site's switch-on
+    const nameNow = parseSiteName($('name').value);
+    if (!nameNow.ok || nameNow.name !== ready.target.name) { // guard: the switch-on is for the site in the name field
+      setStatus('name-changed', `The site name differs from the checked site ${ready.target.name}. Check it again. Nothing was sent.`);
+      return;
+    }
     if (!(await implPinned())) return;
     let chain;
     let accounts;

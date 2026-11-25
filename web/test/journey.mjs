@@ -474,7 +474,7 @@ function finish() {
         console.error(`mutant run: "${name}" failed, but not with /${want}/: ${r.detail}`);
         process.exit(1);
       }
-      console.log(`mutant run: "${name}" fails on the mutated page (caught): ${String(r.detail).slice(0, 400)}`);
+      console.log(`mutant run: "${name}" fails on the mutant (caught): ${String(r.detail).slice(0, 400)}`);
       process.exit(0);
     }
     console.error(`mutant run: "${name}" ended as ${r ? r.result : 'missing'}: the check does not bite`);
@@ -690,6 +690,17 @@ if (process.env.CHECK === 'checker' || process.env.CHECK === 'checker-mainnet') 
     const b = await switchButtons();
     must(end === 'bad-name' && b === 'switch-on disabled, switch-on check disabled', `ended in ${end} with ${b}: the switch-on for ${FORK.siteName} stayed ready after a check of 4.9.12`);
     return `${await text('status')} (${b})`;
+  });
+  await probe('checker-name-set-before-send', async () => {
+    await switchReady();
+    // the name changes without an input event, so switch-on stays enabled; pressing it must not send the old site
+    await ev(`window.__fdWallet = []; document.getElementById('name').value = '1.2.999999'; true`);
+    await mark();
+    must((await click('switch-send')) === 'clicked', 'switch-on disabled before the send was pressed');
+    const end = await settled(30000, 'the switch-on did not end');
+    const sent = await walletSent();
+    must(end === 'name-changed' && !sent, `ended in ${end}; eth_sendTransaction ${sent ? 'was requested' : 'was not requested'} for ${FORK.siteName} while the name field shows 1.2.999999`);
+    return await text('status');
   });
   await probe('checker-name-edit-clears-switch', async () => {
     await switchReady();
@@ -1043,6 +1054,22 @@ await probe('digest-forged', async () => {
   const end = await settled(60000, 'the send did not end');
   const m = await ev(`document.getElementById('r-match').dataset.match`);
   must(end === 'digest-mismatch' && m === 'no', `ended in ${end} with match "${m}" while the inbox answered another digest`);
+  return await text('status');
+});
+
+await probe('rpc-wrong-chain-at-load', async () => {
+  // every node answers eth_chainId with chain 1: the page names the wrong chain and reads nothing else
+  net.edit = (method, req, j) => {
+    if (method !== 'eth_chainId' || typeof j.result !== 'string') return null;
+    j.result = '0x1';
+    return j;
+  };
+  const from = net.methods.length;
+  await loadPage('none');
+  const end = await settled(20000, 'the page did not settle');
+  const after = [...new Set(net.methods.slice(from).filter((m) => m !== 'eth_chainId'))];
+  const on = await ev(`['seal', 'send'].filter((id) => !document.getElementById(id).disabled).join(',')`);
+  must(end === 'rpc-wrong-chain' && !after.length && !on, `ended in ${end}; methods read after the chain id: ${after.join(',') || 'none'}; enabled: ${on || 'none'}`);
   return await text('status');
 });
 

@@ -68,8 +68,15 @@ page_mutant digest index "$CFG" '' digest-forged digest-forged 'with match "yes"
 # item 1: the checker keeps the old site after a bad name, or after a name edit
 page_mutant bad-name checker "$CFG" checker checker-bad-name-clears-switch checker-bad-name-clears-switch 'stayed ready after a check of 4\.9\.12' web/src/checker.js \
   '  S.target = S.ready = null; // guard: a new check clears the old site' '  // mutant: the old site is kept'
+page_mutant name-send checker "$CFG" checker checker-name-set-before-send checker-name-set-before-send 'was requested for' web/src/checker.js \
+  '    if (!nameNow.ok || nameNow.name !== ready.target.name) { // guard: the switch-on is for the site in the name field' '    if (false) { // mutant'
 page_mutant name-edit checker "$CFG" checker checker-name-edit-clears-switch checker-name-edit-clears-switch 'could still be sent' web/src/checker.js \
   "  \$('name').addEventListener('input', () => { S.target = S.ready = null; buttons(); }); // guard: a name edit clears the old site" '  // mutant: a name edit keeps the old site'
+
+# item 7 (T10): a node that answers another chain at load (the page's own check; the rpc layer still refuses the node,
+# so the mutated page ends in another state than rpc-wrong-chain)
+page_mutant load-chain index "$CFG" '' rpc-wrong-chain-at-load rpc-wrong-chain-at-load '^ended in (?!rpc-wrong-chain)' web/src/app.js \
+  '    if (lower(chain) !== CHAIN_HEX) {' '    if (false) { // mutant'
 
 # item 2: a new wallet choice keeps the old connection
 page_mutant wallet-pick index "$CFG" '' wallet-pick-change wallet-pick-change 'was kept after wallet B was picked' web/src/app.js \
@@ -123,4 +130,4 @@ grep 'not the pinned FORK_BLOCK' "$OUT/fork-block.log"
 restore
 note "page mutant fork-block: caught by the eth_blockNumber check in anvil-start.sh"
 echo "::endgroup::"
-note "page mutants: 11 of 11 caught"
+note "page mutants: 13 of 13 caught"
