@@ -13,12 +13,17 @@ const $ = (id) => document.getElementById(id);
 const lower = (s) => String(s).toLowerCase();
 const short = (h) => (typeof h === 'string' && h.length > 14 ? `${h.slice(0, 8)}…${h.slice(-6)}` : String(h));
 const CHAIN_HEX = '0x' + CFG.chainId.toString(16);
-const rpc = createRpc(CFG.rpc);
+const rpc = createRpc(CFG.rpc, { chainId: CHAIN_HEX });
+// the network the receipt names: X Layer on the published page, the CI fork on a test build
+const NET = CFG.networkLabel || (CFG.test ? 'CI fork' : 'X Layer');
 // sender used to check a note before any wallet is connected; no key exists for it, so it never sends
 const PREVIEW_FROM = '0x000000000000000000000000000000000000f00d';
 const DEMO_SECRET = CFG.demoKeyLabel ? sha256(new TextEncoder().encode(CFG.demoKeyLabel)) : null;
 const DEMO_PUB = DEMO_SECRET ? publicKeyOf(DEMO_SECRET) : null;
 const TEST_SENDERS = new Set((CFG.testSenders || []).map(lower));
+// demo key copy and the demo inbox exist on a page whose config has a demo key; without one they are taken out, and
+// the page says what is true for it: the note opens with the site owner's key
+if (!DEMO_SECRET) for (const el of document.querySelectorAll('[data-demo]')) el.remove(); // guard: no demo copy without a demo key
 
 const S = {
   site: null, // bytes32 endpoint of the demo site
@@ -94,6 +99,7 @@ async function load() {
   S.canSend = false;
   updateSendButton();
   setText('impl-built', short(CFG.hubImplementation));
+  setText('postmark-net', NET);
   if (CFG.test) {
     $('test-label').textContent = CFG.test;
     $('test-label').hidden = false;
@@ -202,6 +208,7 @@ function addProvider(info, provider) {
 
 function renderWallets() {
   const pick = $('wallet-pick');
+  const keep = pick.value; // a rebuilt list keeps the wallet picked before
   pick.replaceChildren();
   S.providers.forEach((p, i) => {
     const o = document.createElement('option');
@@ -209,6 +216,7 @@ function renderWallets() {
     o.textContent = String(p.info.name || 'Wallet');
     pick.append(o);
   });
+  if (keep && Number(keep) < S.providers.length) pick.value = keep;
   pick.hidden = S.providers.length < 2;
   if (S.account) return;
   document.body.dataset.wallet = S.providers.length ? 'found' : 'none';
@@ -257,12 +265,21 @@ async function ensureChain(p) {
   return true;
 }
 
+const picked = () => S.providers[Number($('wallet-pick').value || 0)] || S.providers[0];
+
+// a change of the wallet choice drops the connection: Send then connects the wallet picked now, never the old one
+function dropConnection() {
+  S.account = null;
+  S.provider = null;
+  renderWallets();
+}
+
 async function connect() {
   if (!S.providers.length) {
     setStatus('no-wallet', 'No wallet found in this browser. Seal and check works without one. Sending needs a wallet on X Layer.');
     return false;
   }
-  const chosen = S.providers[Number($('wallet-pick').value || 0)] || S.providers[0];
+  const chosen = picked();
   try {
     const accounts = await chosen.provider.request({ method: 'eth_requestAccounts' });
     if (!Array.isArray(accounts) || !/^0x[0-9a-fA-F]{40}$/.test(accounts[0] || '')) throw new Error('the wallet gave no account');
@@ -437,6 +454,8 @@ async function onSend() {
   updateSendButton();
   let hash = null;
   try {
+    // the wallet asked to send is the one connected, and it is the one picked now
+    if (S.account && S.provider !== picked().provider) dropConnection();
     if (!S.account && !(await connect())) return;
     if (!(await ensureChain(S.provider))) return;
     // seal for the account the wallet will send from right now, so the claim in the note names the payer
@@ -518,7 +537,7 @@ function receiptProblem(r, send) {
 async function settle(send) {
   $('receipt-retry').hidden = true;
   if (!send.receipt) {
-    setStatus('pending', `Sent. Waiting for X Layer to include transaction ${send.hash}.`);
+    setStatus('pending', `Sent. Waiting for ${NET} to include transaction ${send.hash}.`);
     const r = await waitForReceipt(send.hash);
     if (!r) {
       setStatus('pending-unknown', `Transaction ${send.hash} is not included yet, or the node could not tell. Check again, or look it up on the explorer, before sending again.`);
@@ -626,6 +645,7 @@ async function onRecheck() {
 
 // an inbox read that fails is shown in the inbox, so it never hides the receipt's status line
 function inboxError(e) {
+  if (!$('inbox-list')) return;
   const li = document.createElement('li');
   li.className = 'entry';
   li.dataset.error = '1';
@@ -642,6 +662,7 @@ async function loadInbox(focus) {
   const count = decode.uint(await hub('inboxCount', S.site));
   setText('count-inbox', count.toString());
   const list = $('inbox-list');
+  if (!list) return; // no demo key: no demo inbox
   list.replaceChildren();
   if (count === 0n) {
     const li = document.createElement('li');
@@ -766,6 +787,7 @@ $('connect').addEventListener('click', async () => {
 });
 $('retry').addEventListener('click', load);
 $('receipt-retry').addEventListener('click', onRecheck);
-$('inbox-refresh').addEventListener('click', () => loadInbox().catch(inboxError));
+if ($('inbox-refresh')) $('inbox-refresh').addEventListener('click', () => loadInbox().catch(inboxError));
+$('wallet-pick').addEventListener('change', dropConnection); // guard: a new wallet choice drops the connection
 discoverWallets();
 load();

@@ -12,7 +12,7 @@ const $ = (id) => document.getElementById(id);
 const lower = (s) => String(s).toLowerCase();
 const CHAIN_HEX = '0x' + CFG.chainId.toString(16);
 const ZERO_ADDR = '0x' + '0'.repeat(40);
-const rpc = createRpc(CFG.rpc);
+const rpc = createRpc(CFG.rpc, { chainId: CHAIN_HEX });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // TapeKit kernel/src/config.js L2_CONTRACTS at the pinned commit (shared by Base and X Layer)
 const FACTORY = '0x1f09daefa827f02cbb40967cc91b259763760761';
@@ -47,7 +47,8 @@ function buttons() {
   $('check').disabled = S.busy;
   $('switch-check').disabled = S.busy || !S.target;
   $('switch-send').disabled = S.busy || !S.ready;
-  $('floor').disabled = S.busy; // the floor cannot change while a check or a send runs
+  $('floor').disabled = S.busy; // the floor and the name cannot change while a check or a send runs
+  $('name').disabled = S.busy;
 }
 
 // ------------------------------------------------------------------ the check
@@ -62,16 +63,17 @@ const MISSING = {
 };
 
 async function check(nameText) {
-  const parsed = parseSiteName(nameText);
-  if (!parsed.ok) {
-    setStatus('bad-name', parsed.error);
-    return;
-  }
-  S.target = null;
-  S.ready = null;
-  $('result').hidden = false;
+  // every check drops the site checked before and its switch-on, a check of a bad name included
+  S.target = S.ready = null; // guard: a new check clears the old site
   $('holder').hidden = true;
   $('form-block').hidden = true;
+  buttons();
+  const parsed = parseSiteName(nameText);
+  if (!parsed.ok) {
+    setStatus('bad-name', `${parsed.error} Nothing was checked, and the site checked before is cleared.`);
+    return;
+  }
+  $('result').hidden = false;
   $('switch-tx').hidden = true;
   for (const id of ['r-circuits', 'r-holder', 'r-container', 'r-key', 'r-live', 'r-desk']) row(id, '', 'not read yet');
   $('missing').replaceChildren();
@@ -199,7 +201,7 @@ function configBlock(circuits, token, endpoint) {
   const cfg = {
     chainId: CFG.chainId, hub: CFG.hub, hubImplementation: CFG.hubImplementation, rpc: CFG.rpc, desk: CFG.desk,
     site: { circuits: lower(circuits), tokenId: token.toString(), endpoint: lower(endpoint) }, demoKeyLabel: '', explorerTx: 'https://www.oklink.com/x-layer/evm/tx/',
-    test: false, testSenders: [],
+    test: false, testSenders: [], networkLabel: 'X Layer',
   };
   return `<script type="application/json" id="fd-config">${JSON.stringify(cfg).replace(/</g, '\\u003c')}</script>`;
 }
@@ -282,6 +284,7 @@ async function implPinned() {
 
 async function onSwitchCheck() {
   if (S.busy || !S.target) return;
+  const target = S.target;
   S.busy = true;
   S.ready = null;
   buttons();
@@ -296,12 +299,12 @@ async function onSwitchCheck() {
     }
     if (!(await implPinned())) return;
     if (!(await connect())) return;
-    const data = calldata('switchOn', S.target.circuits, S.target.token, floor);
+    const data = calldata('switchOn', target.circuits, target.token, floor);
     try {
       await call(CFG.desk, data, S.account);
     } catch (e) {
       if (e instanceof RevertError) {
-        const x = explainSwitchOn(decodeRevert(e.data), { account: S.account, holder: S.target.holder });
+        const x = explainSwitchOn(decodeRevert(e.data), { account: S.account, holder: target.holder });
         setStatus(x.state, x.text);
       } else setStatus('rpc-down', `The desk check could not run: ${readFailure(e)}.`);
       return;
@@ -311,7 +314,12 @@ async function onSwitchCheck() {
       setStatus('floor-changed', `The floor changed while the check ran for ${formatOkb(floor)} OKB. Check it again. Nothing was sent.`);
       return;
     }
-    S.ready = { data, floor, account: S.account, target: S.target };
+    // the site may not change during the check either: the result is kept for the site it ran for
+    if (S.target !== target) {
+      setStatus('name-changed', 'The site changed while the check ran. Check it again. Nothing was sent.');
+      return;
+    }
+    S.ready = { data, floor, account: S.account, target };
     setStatus('switch-ok', `The desk would accept this switch-on from ${S.account} with a floor of ${formatOkb(floor)} OKB. Send it from your wallet.`);
   } finally {
     S.busy = false;
@@ -431,6 +439,8 @@ async function start() {
     S.ready = null;
     buttons();
   });
+  $('name').addEventListener('input', () => { S.target = S.ready = null; buttons(); }); // guard: a name edit clears the old site
+
   discoverWallets();
   buttons();
   try {

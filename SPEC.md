@@ -159,8 +159,9 @@ single address from flooding one inbox within a block.
   index, so all receipts can be read with view calls, without scanning event logs.
 - The sender recorded in the receipt is the address that paid. Any address written inside the sealed text is only a
   claim by the visitor. The reader shows "from 0x..." only when the receipt's sender equals the address claimed in
-  the opened text, and otherwise labels the note "payer differs from the claimed sender". (Checked in K1; the
-  reader page is not built yet.)
+  the opened text, and otherwise labels the note "payer differs from the claimed sender". (Checked in K1, and by
+  the demo inbox of the note page, `web/src/app.js`, which opens desk notes with the published demo key and runs this
+  check; a page built without a demo key has no demo inbox, and its notes open in the site owner's TapeSend inbox.)
 - Copies: every payload is public in the hub's `Sent` log. The desk delivers a note (same site, `ref` and payload)
   once: `delivered(site, digest)` is set on delivery and a copy is refused with `DuplicateNote`, whoever pays. A copy
   sent ahead of the visitor's own transaction makes the visitor's transaction revert (postage returned); the visitor

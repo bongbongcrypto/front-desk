@@ -155,8 +155,11 @@ function buildWith(edit) {
   const cfg = JSON.parse(fs.readFileSync(fileURLToPath(new URL('../site.config.json', import.meta.url)), 'utf8'));
   edit(cfg);
   fs.writeFileSync(path.join(dir, 'c.json'), JSON.stringify(cfg));
-  return spawnSync(process.execPath, [BUILD, '--config', path.join(dir, 'c.json'), '--out', path.join(dir, 'index.html')], { encoding: 'utf8' });
+  const r = spawnSync(process.execPath, [BUILD, '--config', path.join(dir, 'c.json'), '--out', path.join(dir, 'index.html')], { encoding: 'utf8' });
+  r.out = path.join(dir, 'index.html');
+  return r;
 }
+const builtConfig = (r) => JSON.parse(fs.readFileSync(r.out + '.manifest.json', 'utf8')).config;
 const SITE_CFG = { circuits: '0x10af08dc3a03076d6e58054392c357ba22873c24', tokenId: '4' };
 const DESK_CFG = '0x' + '44'.repeat(20);
 
@@ -167,6 +170,15 @@ test('build refuses an explorer link that is not an https URL', () => {
     assert.match(r.stderr, /explorerTx/);
   }
   assert.equal(buildWith(() => {}).status, 0, 'the mainnet config no longer builds');
+});
+
+test('build names the network on the receipt: X Layer on the mainnet config, the CI fork on a test build', () => {
+  const main = buildWith(() => {});
+  assert.equal(main.status, 0, main.stderr);
+  assert.equal(builtConfig(main).networkLabel, 'X Layer');
+  const fork = buildWith((c) => { c.test = 'Test build.'; c.networkLabel = 'X Layer'; }); // a config cannot set it
+  assert.equal(fork.status, 0, fork.stderr);
+  assert.equal(builtConfig(fork).networkLabel, 'CI fork');
 });
 
 test('build refuses a site without its pinned endpoint', () => {
@@ -271,6 +283,42 @@ test('rpc: a revert is an answer, never retried on another node', async () => {
   await assert.rejects(createRpc([A, B], { fetchImpl: y.f }).call('eth_x', []), RpcError);
   assert.equal(revertDataOf({ code: -32603, data: { data: { data: '0xf015865e' + w(5n) } } }), '0xf015865e' + w(5n));
   assert.equal(revertDataOf({ code: 4001, message: 'User rejected' }), null);
+});
+
+test('rpc: a node the call fails over to must answer chain 0xc4 before it is read', async () => {
+  const A = 'https://a.example', B = 'https://b.example';
+  const ok = (result) => ({ ok: true, status: 200, text: async () => JSON.stringify({ jsonrpc: '2.0', id: 1, result }) });
+  const run = (chainB) => {
+    const asked = [];
+    let aDown = false;
+    const f = async (url, init) => {
+      const m = JSON.parse(init.body).method;
+      asked.push(`${new URL(url).host} ${m}`);
+      if (url === A && aDown) throw new TypeError('down');
+      if (m === 'eth_chainId') return ok(url === A ? '0xc4' : chainB);
+      return ok('0x2a');
+    };
+    return { rpc: createRpc([A, B], { fetchImpl: f, chainId: '0xc4' }), asked, down: () => (aDown = true) };
+  };
+  // A answers 0xc4 at load, then goes down; B answers chain 1, so it is never read from
+  let x = run('0x1');
+  assert.equal(await x.rpc.call('eth_chainId'), '0xc4');
+  assert.equal(await x.rpc.call('eth_call', []), '0x2a');
+  assert.deepEqual(x.asked, ['a.example eth_chainId', 'a.example eth_call'], 'a checked node is not asked again');
+  x.down();
+  await assert.rejects(x.rpc.call('eth_call', []), (e) => e instanceof RpcDownError && /b\.example answers for chain 0x1/.test(e.message));
+  assert.ok(!x.asked.includes('b.example eth_call'), `the node on chain 1 was read from: ${x.asked.join(', ')}`);
+  // the same failover to a node on 0xc4 reads it after asking its chain id
+  x = run('0xc4');
+  await x.rpc.call('eth_chainId');
+  x.down();
+  assert.equal(await x.rpc.call('eth_call', []), '0x2a');
+  assert.deepEqual(x.asked.slice(-2), ['b.example eth_chainId', 'b.example eth_call']);
+  // a node never checked is asked before its first read, and eth_chainId itself is returned as answered
+  assert.equal(await createRpc([B], { fetchImpl: (u, i) => ok(JSON.parse(i.body).method === 'eth_chainId' ? '0x1' : '0x2a') }).call('eth_call', []), '0x2a', 'without a chainId nothing changes');
+  const only = createRpc([B], { fetchImpl: async (u, i) => ok(JSON.parse(i.body).method === 'eth_chainId' ? '0x1' : '0x2a'), chainId: '0xc4' });
+  assert.equal(await only.call('eth_chainId'), '0x1');
+  await assert.rejects(only.call('eth_call', []), RpcDownError);
 });
 
 test('site names: token.area.processor on X Layer (area 2), with or without .tape', () => {

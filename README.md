@@ -18,6 +18,9 @@ withdrawn by pull. Full rules and every refusal: [SPEC.md](SPEC.md).
 | `contracts/src/FrontDesk.sol` | the desk |
 | `contracts/test/` | unit, attack, fuzz and invariant tests; `fork/K1.fork.t.sol` runs against the real hub on a fork; `fork/Session1.fork.t.sol` rehearses the first mainnet session on a fork |
 | `web/seal.js` | browser sealing (X25519, HKDF-SHA256, XChaCha20-Poly1305), TAP-10 v2 payloads |
+| `web/src/` | the note page (`index.html`, `app.js`): seal a note in the browser, check it with the desk, send it from the visitor's wallet, show the receipt and the digest the hub stored; the demo inbox opens desk notes when the page has a demo key |
+| `web/src/checker.html`, `web/src/checker.js` | the site checker: reads a site name on X Layer, shows what the site still needs, and lets the holder switch the desk on from their own wallet |
+| `web/build.mjs` | builds each page into one self-contained HTML file (same inputs, same bytes), prints its size and sha256, and refuses a config without a pinned site endpoint or with a link that is not https |
 | `k1/` | the fork check: seal with `web/seal.js`, deliver through the desk on a fork, open with the TapeKit reference module |
 | `ci/setup.sh` | pinned toolchain, every download checked against its publisher's sha256 |
 | `ci/check-deploy-inputs.sh`, `ci/mutants.py`, `ci/k1-removal.sh` | deploy input checks (checksummed addresses); the removal tests of the unit suite and of K1 |
@@ -38,6 +41,11 @@ withdrawn by pull. Full rules and every refusal: [SPEC.md](SPEC.md).
   allowance must cover the simulated deploy transaction. Also scheduled once a day against the latest block.
 - `mutants` (when the contract changes, or on demand): every guard of the desk is taken out one at a time and the
   tests must fail each time.
+- `page` (when `web/`, the contracts, `k1/config.json` or `ci/` change, on `main` and on the page branch): unit tests of
+  the page code, the build twice with the same bytes, the shipped code against the TAP-10 vectors, and the visitor
+  journey and the site checker in headless Chrome on a fork of X Layer mainnet, with a test wallet on an anvil dev
+  account that holds no circuit. Each page guard is then taken out in turn and its probe must fail, and the journey
+  must fail on the inbox check with the desk's `hub.send` taken out.
 - `deploy-desk`: manual mainnet deployment, never run automatically.
 
 A site holder who sells, lends or deposits the site NFT should withdraw the site's share first: the unpaid share goes

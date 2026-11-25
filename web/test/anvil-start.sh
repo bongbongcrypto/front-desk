@@ -16,7 +16,14 @@ for _ in $(seq 1 90); do
   cid=$(curl -sf -H 'content-type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}' \
     http://127.0.0.1:8545 2>/dev/null | jq -r .result 2>/dev/null || true)
   if [[ "$cid" == 0xc4 ]]; then
-    echo "anvil fork of chain 196 at block $FORK_BLOCK is up"
+    # the journey runs on the pinned block: a fork at any other block is refused before anything is mined
+    bn=$(curl -sf -H 'content-type: application/json' --data '{"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]}'       http://127.0.0.1:8545 | jq -r .result)
+    [[ "$bn" =~ ^0x[0-9a-fA-F]+$ ]] || { echo "anvil gave no block number ($bn)"; exit 1; }
+    if (( bn != FORK_BLOCK )); then
+      echo "anvil fork is at block $((bn)), not the pinned FORK_BLOCK $FORK_BLOCK"
+      exit 1
+    fi
+    echo "anvil fork of chain 196 at block $((bn)) is up (eth_blockNumber equals the pinned FORK_BLOCK)"
     exit 0
   fi
   sleep 1

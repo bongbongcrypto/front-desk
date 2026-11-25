@@ -1,6 +1,8 @@
 // JSON-RPC client for the page. Tries each node in order; a network error, a timeout, an HTTP error, a rate limit or
 // an empty answer moves on to the next node. A revert is an answer, not a failure: it is returned as RevertError and
 // never retried elsewhere. When every node fails the caller gets RpcDownError: the value is unknown, never zero.
+// With a chainId, a node is read from after it answered that chain id, and a node a call fails over to is asked
+// again; a node that answers another chain is skipped like a dead one.
 
 export class RevertError extends Error {
   constructor(data, message) {
@@ -51,10 +53,12 @@ function isRevert(error) {
 
 let nextId = 1;
 
-export function createRpc(urls, { timeoutMs = 10000, fetchImpl } = {}) {
+export function createRpc(urls, { timeoutMs = 10000, fetchImpl, chainId = null } = {}) {
   const doFetch = fetchImpl ?? ((...a) => fetch(...a));
   let preferred = 0;
   const state = { lastUrl: null };
+  const expect = chainId === null ? null : String(chainId).toLowerCase();
+  const checked = new Set(); // nodes whose eth_chainId answer was the expected chain
 
   async function once(url, method, params) {
     const ctl = new AbortController();
@@ -82,6 +86,16 @@ export function createRpc(urls, { timeoutMs = 10000, fetchImpl } = {}) {
     }
   }
 
+  async function chainOk(i, url) {
+    const id = await once(url, 'eth_chainId', []);
+    const wrong = String(id).toLowerCase() !== expect; // guard: a node on another chain is not read from
+    if (wrong) {
+      checked.delete(i);
+      throw new Error(`${new URL(url).host} answers for chain ${id}, not ${expect}`);
+    }
+    checked.add(i);
+  }
+
   async function call(method, params = []) {
     const tried = [];
     let last = 'no node configured';
@@ -93,7 +107,14 @@ export function createRpc(urls, { timeoutMs = 10000, fetchImpl } = {}) {
       const url = urls[i];
       tried.push(new URL(url).host);
       try {
+        // eth_chainId itself is returned as answered, so the caller can name a wrong chain; any other read needs a
+        // node that answered the expected chain, and a node this call fails over to is asked again
+        if (expect && method !== 'eth_chainId' && (k > 0 || !checked.has(i))) await chainOk(i, url);
         const r = await once(url, method, params);
+        if (expect && method === 'eth_chainId') {
+          if (String(r).toLowerCase() === expect) checked.add(i);
+          else checked.delete(i);
+        }
         preferred = i;
         state.lastUrl = url;
         return r;

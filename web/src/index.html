@@ -166,14 +166,16 @@ footer p { overflow-wrap: anywhere; }
       <h2 id="public-title">What is public</h2>
       <ul>
         <li>Your note is sealed in this browser before it leaves.</li>
-        <li>It opens with the site owner's key. On this demo site it also opens with a published demo key, on purpose.</li>
+        <li>It opens with the site owner's key.</li>
+        <li data-demo>On this demo site it also opens with a published demo key, on purpose.</li>
         <li>The transaction, the paying account and the postage are public on X Layer.</li>
         <li>The desk cannot open notes. It holds no key.</li>
       </ul>
     </section>
     <section class="sheet" aria-labelledby="reader-title">
       <h2 id="reader-title">Who opens notes</h2>
-      <p>The site owner reads desk notes in their TapeSend (TAP-10) inbox. This page opens notes itself with its own sealing module. CI checks that module byte for byte against the TapeKit reference module at a pinned commit.</p>
+      <p>The site owner reads desk notes in their TapeSend (TAP-10) inbox. This page seals notes with its own module, and CI checks that module byte for byte against the TapeKit reference module at a pinned commit.</p>
+      <p data-demo>This demo page also opens desk notes in the demo inbox below, with the published demo key.</p>
       <p>Reader status, checked 2026-11-25: the TapeKit reference reader accepts X Layer hub implementation 0xdcc5…f9c6 and drops messages under the current one, 0xf6b8…9261 (<a href="https://github.com/TapeOutProtocol/TapeKit/blob/ebf861bced437b99f20b71deb1445340ea018206/send/module/src/chain.js#L76" rel="noreferrer">chain.js line 76</a>, <a href="https://github.com/TapeOutProtocol/TapeKit/blob/ebf861bced437b99f20b71deb1445340ea018206/apps/tapesend/src/data/tapesend.ts#L448-L455" rel="noreferrer">tapesend.ts lines 448 to 455</a>). A reader that accepts the current implementation: not found.</p>
     </section>
   </aside>
@@ -192,7 +194,7 @@ footer p { overflow-wrap: anywhere; }
 </section>
 
 <section id="receipt" class="sheet result receipt" hidden aria-labelledby="receipt-title">
-  <div class="postmark" aria-hidden="true"><span>Delivered<br>X Layer<br><span id="postmark-date"></span></span></div>
+  <div class="postmark" aria-hidden="true"><span>Delivered<br><span id="postmark-net"></span><br><span id="postmark-date"></span></span></div>
   <h2 id="receipt-title">Receipt</h2>
   <dl class="figures">
     <dt>Transaction</dt><dd><a id="r-tx" rel="noreferrer"></a></dd>
@@ -209,7 +211,7 @@ footer p { overflow-wrap: anywhere; }
   <p><button id="receipt-retry" type="button" hidden>Check again</button></p>
 </section>
 
-<section id="inbox" class="inbox" aria-labelledby="inbox-title">
+<section id="inbox" class="inbox" aria-labelledby="inbox-title" data-demo>
   <h2 id="inbox-title">Demo inbox</h2>
   <p>This inbox is public on purpose. Every note to this demo site is also sealed to a published demo key, so anyone can watch a note open in the browser. A real site has no demo key: its notes open with the owner's key.</p>
   <button id="inbox-refresh" type="button">Refresh inbox</button>

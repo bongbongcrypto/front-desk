@@ -191,6 +191,8 @@ function pageConfig(file) {
     explorerTx: site.explorerTx === null ? null : String(site.explorerTx),
     test: site.test ? String(site.test) : false,
     testSenders: (site.testSenders || []).map((a) => addr(a, 'testSenders')),
+    // the network the receipt's postmark names, set from the test flag and never from the config text
+    networkLabel: site.test ? 'CI fork' : 'X Layer',
   };
   if (cfg.chainId !== 196) die('chain id must be 196');
   return cfg;

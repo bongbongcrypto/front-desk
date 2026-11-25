@@ -14,7 +14,9 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as abi from '../src/abi.js';
 import { sha256 } from '@noble/hashes/sha2.js';
+import { keccak_256 } from '@noble/hashes/sha3.js';
 import { digestOf, fromHex, toHex } from '../seal.js';
+import { revertDataOf } from '../src/rpc.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PAGE = path.resolve(process.env.PAGE ?? path.join(here, '..', 'dist', 'test', 'index.html'));
@@ -28,6 +30,7 @@ const PORT = Number(process.env.PAGE_PORT ?? 8080);
 const tapekit = process.env.TAPEKIT_DIR ?? path.join(here, '..', '..', 'lib', 'tapekit');
 const ref = await import(pathToFileURL(path.join(tapekit, 'send', 'module', 'src', 'index.js')).href);
 fs.mkdirSync(OUT, { recursive: true });
+const K1 = JSON.parse(fs.readFileSync(path.join(here, '..', '..', 'k1', 'config.json'), 'utf8'));
 
 // the gateway's site CSP (TapeKit sw-gateway/serve.js SITE_CSP at the pinned commit)
 const SITE_CSP = [
@@ -57,6 +60,12 @@ async function anvil(method, params = []) {
   return j.result;
 }
 const call = (to, data) => anvil('eth_call', [{ to, data }, 'latest']);
+// the whole JSON-RPC answer, error included (anvil() turns an error into a thrown string)
+async function anvilRaw(method, params = []) {
+  const r = await fetch(ANVIL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: rid++, method, params }) });
+  return r.json();
+}
+const selector = (sig) => toHex(keccak_256(new TextEncoder().encode(sig))).slice(0, 10);
 
 // ------------------------------------------------------------------ page server
 
@@ -231,29 +240,41 @@ function shim(mode, account = FORK.visitor) {
     if (j.error) { const e = new Error(j.error.message); e.code = j.error.code; e.data = j.error.data; throw e; }
     return j.result;
   };
-  const provider = {
+  const reject = () => { const e = new Error('User rejected the request.'); e.code = 4001; return e; };
+  // window.__fdWallet lists every method asked of any wallet, window.__fdWalletLog names the wallet too ("A eth_accounts").
+  // A probe can move the wallet to another account (window.__fdAccount) or network (window.__fdChainId), and can make
+  // the wallet refuse every send (window.__fdRejectSend); window.__fdSendFrom keeps the from of the last send asked.
+  const make = (tag) => ({
     isFrontDeskTest: true,
     async request({ method, params }) {
       (window.__fdWallet = window.__fdWallet || []).push(method);
-      if (method === 'eth_requestAccounts' || method === 'eth_accounts') return [ACCOUNT];
-      // window.__fdChainId lets a probe move the wallet to another network in the middle of a flow
+      (window.__fdWalletLog = window.__fdWalletLog || []).push(tag + ' ' + method);
+      if (method === 'eth_requestAccounts' || method === 'eth_accounts') return [window.__fdAccount || ACCOUNT];
       if (method === 'eth_chainId') return window.__fdChainId || (MODE === 'wrong-chain' ? '0x1' : '0xc4');
       if (method === 'wallet_switchEthereumChain' || method === 'wallet_addEthereumChain') {
         if (MODE === 'wrong-chain' || window.__fdChainId) { const e = new Error('User rejected the network switch.'); e.code = 4001; throw e; }
         return null;
       }
-      if (method === 'eth_sendTransaction' && MODE === 'reject') { const e = new Error('User rejected the request.'); e.code = 4001; throw e; }
-      if (method === 'eth_sendTransaction' && MODE === 'slow-reject') {
-        // holds the confirm step open until the probe sets window.__fdRelease, then rejects: nothing is sent
-        await new Promise((r) => { const t = setInterval(() => { if (window.__fdRelease) { clearInterval(t); r(); } }, 100); });
-        const e = new Error('User rejected the request.'); e.code = 4001; throw e;
+      if (method === 'eth_sendTransaction') {
+        window.__fdSendFrom = String((params && params[0] && params[0].from) || '').toLowerCase();
+        if (MODE === 'reject' || MODE === 'two-wallets' || window.__fdRejectSend) throw reject();
+        if (MODE === 'slow-reject') {
+          // holds the confirm step open until the probe sets window.__fdRelease, then rejects: nothing is sent
+          await new Promise((r) => { const t = setInterval(() => { if (window.__fdRelease) { clearInterval(t); r(); } }, 100); });
+          throw reject();
+        }
       }
       return rpc(method, params);
     },
     on() {}, removeListener() {},
-  };
-  const info = Object.freeze({ uuid: '5f1c2d3e-0000-4000-8000-00000000f00d', name: 'Test wallet (CI fork)', icon: 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22/%3E', rdns: 'ci.frontdesk.test' });
-  const announce = () => window.dispatchEvent(new CustomEvent('eip6963:announceProvider', { detail: Object.freeze({ info, provider }) }));
+  });
+  // MODE two-wallets announces wallet A and then wallet B; both refuse every send, so a probe sees which one was asked
+  const wallets = MODE === 'two-wallets' ? [['A', 'Test wallet A (CI fork)'], ['B', 'Test wallet B (CI fork)']] : [['A', 'Test wallet (CI fork)']];
+  const announced = wallets.map(([tag, name], n) => ({
+    provider: make(tag),
+    info: Object.freeze({ uuid: '5f1c2d3e-0000-4000-8000-00000000f00' + n, name, icon: 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22/%3E', rdns: 'ci.frontdesk.test.' + tag.toLowerCase() }),
+  }));
+  const announce = () => { for (const w of announced) window.dispatchEvent(new CustomEvent('eip6963:announceProvider', { detail: Object.freeze(w) })); };
   window.addEventListener('eip6963:requestProvider', announce);
   announce();
 })();`;
@@ -296,6 +317,26 @@ const click = (id) => ev(`(() => { const e = document.getElementById(${JSON.stri
 const state = () => ev(`document.getElementById('status').dataset.state`);
 
 const shotsTaken = [];
+// a script-free copy of the page for a local design scan: field values written into the markup, every script, CSP
+// meta, on* attribute and modulepreload link taken out; styles stay
+const SNAPSHOT = `(() => {
+  const root = document.documentElement.cloneNode(true);
+  const live = [...document.querySelectorAll('textarea, input, select')];
+  const copy = [...root.querySelectorAll('textarea, input, select')];
+  live.forEach((el, i) => {
+    const c = copy[i];
+    if (!c) return;
+    if (el.tagName === 'TEXTAREA') c.textContent = el.value;
+    else if (el.tagName === 'INPUT') c.setAttribute('value', el.value);
+    else [...c.options].forEach((o, k) => { if (k === el.selectedIndex) o.setAttribute('selected', ''); else o.removeAttribute('selected'); });
+  });
+  for (const el of root.querySelectorAll('script')) el.remove();
+  for (const el of root.querySelectorAll('meta[http-equiv]')) if (/content-security-policy/i.test(el.getAttribute('http-equiv'))) el.remove();
+  for (const el of root.querySelectorAll('link')) if (/modulepreload/i.test(el.getAttribute('rel') || '')) el.remove();
+  for (const el of [root, ...root.querySelectorAll('*')]) for (const a of [...el.attributes]) if (/^on/i.test(a.name)) el.removeAttribute(a.name);
+  return '<!doctype html>' + String.fromCharCode(10) + root.outerHTML;
+})()`;
+const snapsTaken = [];
 async function shot(name) {
   if (!SHOTS) return;
   for (const [w, h, dpr, mobile] of [[1280, 900, 1, false], [390, 844, 2, true]]) {
@@ -307,6 +348,9 @@ async function shot(name) {
     const f = path.join(OUT, `${name}-${w}.png`);
     fs.writeFileSync(f, Buffer.from(shotRes.data, 'base64'));
     shotsTaken.push(path.basename(f));
+    const snap = path.join(OUT, `snap-${name}-${w}.html`);
+    fs.writeFileSync(snap, await ev(SNAPSHOT));
+    snapsTaken.push(path.basename(snap));
   }
   await s('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
 }
@@ -315,10 +359,10 @@ async function shot(name) {
 
 const results = [];
 let failedAt = null;
-// RUN_ONE=<name> runs that one step or probe (the mutant run); every other one is recorded as skipped
-const RUN_ONE = process.env.RUN_ONE || null;
+// RUN_ONE=<name>[,<name>...] runs those steps or probes (the mutant runs); every other one is recorded as skipped
+const RUN_ONE = process.env.RUN_ONE ? new Set(process.env.RUN_ONE.split(',')) : null;
 async function step(name, fn) {
-  if (RUN_ONE && name !== RUN_ONE) {
+  if (RUN_ONE && !RUN_ONE.has(name)) {
     results.push({ step: name, result: 'skipped' });
     return;
   }
@@ -345,7 +389,7 @@ async function step(name, fn) {
 // every probe's result. Probes run after the steps of their mode and are skipped once a step has failed.
 let probeFailed = false;
 async function probe(name, fn) {
-  if (RUN_ONE && name !== RUN_ONE) {
+  if (RUN_ONE && !RUN_ONE.has(name)) {
     results.push({ step: name, result: 'skipped' });
     return;
   }
@@ -366,7 +410,7 @@ async function probe(name, fn) {
     } catch {}
   } finally {
     resetNet();
-    await ev(`window.__fdChainId = null; window.__fdRelease = true; true`).catch(() => {});
+    await ev(`window.__fdChainId = null; window.__fdRelease = true; window.__fdAccount = null; window.__fdRejectSend = false; true`).catch(() => {});
   }
 }
 const must = (cond, msg) => {
@@ -385,10 +429,32 @@ const NOTE = `Hello from the CI journey ${new Date().toISOString()}. This is a t
 const REPLY = '@frontdesk-test';
 const DEMO_SECRET = sha256(new TextEncoder().encode(FORK.demoKeyLabel));
 const SITE_SECRET = sha256(new TextEncoder().encode(FORK.siteKeyLabel));
-const ctx = { sealed: null, count0: null, idx: null };
+const ctx = { sealed: null, count0: null, idx: null, hash: null };
+// the demo key derived from the published label, used to show a note on a page without a demo key does not open with it
+const DEMO_LABEL_SECRET = sha256(new TextEncoder().encode('front-desk/demo-inbox-key/v1'));
+// a send has ended in one of these states
+const SEND_ENDED = `(() => { const s = document.getElementById('status').dataset.state; return ['included', 'digest-mismatch', 'failed', 'pending-unknown', 'hub-refused', 'rejected', 'wallet-error', 'rpc-down'].includes(s) || /^(site-off|unknown-site|no-key|key-changed|postage-low|postage-high|rate-limited|duplicate|desk-)/.test(s) ? s : ''; })()`;
+// the note a send left in the hub: its inbox entry and the payload of its Sent log, read from anvil
+async function sentPayload(idx) {
+  const entry = abi.decode.inboxAt(await call(FORK.hub, abi.calldata('inboxAt', FORK.site, idx)));
+  const bn = abi.toQuantity(entry.blockNumber);
+  const logs = await anvil('eth_getLogs', [{ fromBlock: bn, toBlock: bn, address: FORK.hub, topics: [abi.TOPIC.Sent[0], FORK.site] }]);
+  const sent = logs.map(abi.decodeSent).find((x) => x && x.inboxIndex === idx);
+  must(sent, `no Sent log for inbox entry ${idx}`);
+  must(digestOf(fromHex(sent.ref), sent.payload) === lower(entry.digest), 'Sent payload does not hash to the inbox digest');
+  return { entry, sent };
+}
+const deskFrom = () => toHex(fromHex('0x' + '00'.repeat(11) + 'c4' + FORK.deskContainer.slice(2).toLowerCase()));
+// the page shows no demo copy and no demo inbox (a config without a demo key)
+async function demoCopy() {
+  const bits = await ev(`document.querySelectorAll('[data-demo]').length`);
+  const inbox = await ev(`!!(document.getElementById('inbox') || document.getElementById('inbox-list') || document.getElementById('inbox-refresh'))`);
+  const hit = /demo key|demo inbox|published demo/i.exec(await ev('document.body.innerText'));
+  return bits || inbox || hit ? `${bits} [data-demo] elements, inbox section ${inbox ? 'present' : 'absent'}, text "${hit ? hit[0] : ''}"` : '';
+}
 
 function finish() {
-  const summary = { expect: EXPECT, failedAt, results, shots: shotsTaken, pageBytes: pageBytes.length, rpcCalls: net.methods.length };
+  const summary = { expect: EXPECT, failedAt, results, shots: shotsTaken, snapshots: snapsTaken, pageBytes: pageBytes.length, rpcCalls: net.methods.length };
   fs.writeFileSync(path.join(OUT, 'journey.json'), JSON.stringify(summary, null, 2));
   const lines = [`## Page journey (${EXPECT})`, '', ...results.map((r) => `- ${r.step}: ${r.result}${r.detail ? ` (${String(r.detail).slice(0, 300)})` : ''}`), ''];
   if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n');
@@ -402,7 +468,13 @@ function finish() {
     const name = EXPECT.slice('fail-at:'.length);
     const r = results.find((x) => x.step === name);
     if (r && r.result === 'fail') {
-      console.log(`mutant run: "${name}" fails on the mutated page (caught)`);
+      // the failure must be the guarded check's own message, not a boot error or a rate limit
+      const want = process.env.EXPECT_DETAIL;
+      if (want && !new RegExp(want).test(String(r.detail))) {
+        console.error(`mutant run: "${name}" failed, but not with /${want}/: ${r.detail}`);
+        process.exit(1);
+      }
+      console.log(`mutant run: "${name}" fails on the mutated page (caught): ${String(r.detail).slice(0, 400)}`);
       process.exit(0);
     }
     console.error(`mutant run: "${name}" ended as ${r ? r.result : 'missing'}: the check does not bite`);
@@ -422,7 +494,6 @@ function finish() {
 
 // the site checker on the fork: the demo site by name, bad names, a non-holder refused, the holder switching on
 if (process.env.CHECK === 'checker' || process.env.CHECK === 'checker-mainnet') {
-  const K1 = JSON.parse(fs.readFileSync(path.join(here, '..', '..', 'k1', 'config.json'), 'utf8'));
   const BINDING = '0x68809fd2fb343aa57d0aeb7f33defe477c9666f9';
   const v = (id) => ev(`document.getElementById(${JSON.stringify(id)}).dataset.v`);
   const mark = () => ev(`document.getElementById('status').dataset.state = 'clicked'`);
@@ -537,7 +608,12 @@ if (process.env.CHECK === 'checker' || process.env.CHECK === 'checker-mainnet') 
     must(m, 'no config block');
     const c = JSON.parse(m[1]);
     must(c.site && lower(c.site.endpoint) === lower(FORK.site), `config block site endpoint ${c.site && c.site.endpoint}, expected ${FORK.site}`);
-    return `config block pins endpoint ${c.site.endpoint}`;
+    // the same keys the build writes (this checker's own config is a build), and the mainnet network label
+    const own = JSON.parse(/<script type="application\/json" id="fd-config">([^<]*)<\/script>/.exec(pageBytes.toString('utf8'))[1]);
+    const keys = (o) => Object.keys(o).sort().join(',');
+    must(keys(c) === keys(own), `config block keys ${keys(c)}, build keys ${keys(own)}`);
+    must(c.networkLabel === 'X Layer', `config block networkLabel ${c.networkLabel}`);
+    return `config block pins endpoint ${c.site.endpoint}, keys equal the build's, networkLabel ${c.networkLabel}`;
   });
   await probe('checker-floor-edited-during-check', async () => {
     await holderChecked();
@@ -596,6 +672,32 @@ if (process.env.CHECK === 'checker' || process.env.CHECK === 'checker-mainnet') 
     must(end === 'switch-unknown', `ended in ${end} on a receipt for another transaction: ${await text('status')}`);
     return await text('status');
   });
+  const switchReady = async () => {
+    await holderChecked();
+    await mark();
+    must((await click('switch-check')) === 'clicked', 'switch-check disabled');
+    must((await settled(20000, 'the switch-on check did not end')) === 'switch-ok', `check ended in ${await state()}: ${await text('status')}`);
+    must(!(await ev(`document.getElementById('switch-send').disabled`)), 'switch-on is not enabled after a passing check');
+  };
+  const switchButtons = async () => `switch-on ${(await ev(`document.getElementById('switch-send').disabled`)) ? 'disabled' : 'enabled'}, switch-on check ${(await ev(`document.getElementById('switch-check').disabled`)) ? 'disabled' : 'enabled'}`;
+  await probe('checker-bad-name-clears-switch', async () => {
+    await switchReady();
+    // a name set without an input event (a restored form or autofill), then a check that refuses the name
+    await ev(`document.getElementById('name').value = '4.9.12'; true`);
+    await mark();
+    must((await click('check')) === 'clicked', 'check disabled');
+    const end = await settled(20000, 'the check of the bad name did not end');
+    const b = await switchButtons();
+    must(end === 'bad-name' && b === 'switch-on disabled, switch-on check disabled', `ended in ${end} with ${b}: the switch-on for ${FORK.siteName} stayed ready after a check of 4.9.12`);
+    return `${await text('status')} (${b})`;
+  });
+  await probe('checker-name-edit-clears-switch', async () => {
+    await switchReady();
+    await fill('name', '1.2.999999');
+    const b = await switchButtons();
+    must(b === 'switch-on disabled, switch-on check disabled', `after the name was edited to 1.2.999999: ${b}, so the switch-on for ${FORK.siteName} could still be sent`);
+    return `name edited, ${b}`;
+  });
   finish();
 }
 
@@ -611,8 +713,52 @@ if (process.env.CHECK === 'not-configured') {
     await waitFor(`document.body.dataset.wallet === 'none'`, 5000, 'the no-wallet line did not show');
     const line = await text('wallet-line');
     must(!/seal/i.test(line) && /once the desk is deployed/.test(line), `wallet line on the build without a desk: ${line}`);
+    must((await text('postmark-net')) === 'X Layer', `mainnet postmark names ${await text('postmark-net')}`);
     await shot('00-not-configured');
     return await text('status');
+  });
+  finish();
+}
+
+// the note page built for a site with no demo key (demoKeyLabel ""): a note is sealed to the site key alone, opens with
+// it and not with the published demo key, and the page shows no demo copy and no demo inbox
+if (process.env.CHECK === 'no-demo') {
+  await step('no-demo', async () => {
+    await nextMinute();
+    const count0 = abi.decode.uint(await call(FORK.hub, abi.calldata('inboxCount', FORK.site)));
+    await loadPage('wallet');
+    await waitFor(`document.getElementById('status').dataset.state === 'ready'`, 20000, 'not ready');
+    const before = await demoCopy();
+    must(!before, `demo copy on a page without a demo key: ${before}`);
+    must(pageErrors.length === 0, `page errors: ${pageErrors.join(' | ')}`);
+    await fill('note', NOTE + ' No demo key.');
+    await fill('reply', REPLY);
+    await shot('10-no-demo-form');
+    await waitFor(`!document.getElementById('send').disabled`, 5000, 'send stayed disabled');
+    must((await click('send')) === 'clicked', 'send disabled');
+    const end = await waitFor(SEND_ENDED, 60000, 'the send did not finish');
+    must(end === 'included' && (await ev(`document.getElementById('r-match').dataset.match`)) === 'yes', `send ended in ${end}, match "${await ev(`document.getElementById('r-match').dataset.match`)}": ${await text('status')}`);
+    must((await text('sealed-slots')) === "1: the site owner's key", `key slots: ${await text('sealed-slots')}`);
+    must((await text('postmark-net')) === 'CI fork', `postmark names ${await text('postmark-net')}`);
+    const idx = BigInt(await text('r-index'));
+    must(idx === count0, `receipt index ${idx}, inbox count before ${count0}`);
+    const { sent } = await sentPayload(idx);
+    const args = { payload: sent.payload, to: FORK.site, from: deskFrom(), hub: FORK.hub, ref: sent.ref, chainId: 196 };
+    const note = ref.decodeContent(ref.openPayload({ ...args, secretKey: SITE_SECRET }).content);
+    must(note.kind === 'message' && note.body.includes(NOTE + ' No demo key.'), 'site key: opened text differs');
+    let demoOpened = null;
+    try {
+      ref.openPayload({ ...args, secretKey: DEMO_LABEL_SECRET });
+      demoOpened = 'opened';
+    } catch (e) {
+      demoOpened = `refused: ${e && e.message ? e.message : String(e)}`;
+    }
+    must(demoOpened !== 'opened', 'the note opened with the key of the published demo label on a page without a demo key');
+    const after = await demoCopy();
+    must(!after, `demo copy after the receipt: ${after}`);
+    must(pageErrors.length === 0, `page errors: ${pageErrors.join(' | ')}`);
+    await shot('10-no-demo-receipt');
+    return `entry ${idx} opens with the site key; the demo label key ${demoOpened}; no demo copy or inbox; postmark "${await text('postmark-net')}"`;
   });
   finish();
 }
@@ -658,6 +804,7 @@ await step('reject', async () => {
 });
 
 await step('send', async () => {
+  await nextMinute();
   ctx.count0 = abi.decode.uint(await call(FORK.hub, abi.calldata('inboxCount', FORK.site)));
   await loadPage('wallet');
   await waitFor(`document.getElementById('status').dataset.state === 'ready'`, 20000, 'not ready');
@@ -665,10 +812,7 @@ await step('send', async () => {
   await fill('reply', REPLY);
   await waitFor(`!document.getElementById('send').disabled`, 5000, 'send stayed disabled');
   must((await click('send')) === 'clicked', 'send disabled');
-  const end = await waitFor(
-    `(() => { const s = document.getElementById('status').dataset.state; return ['included', 'digest-mismatch', 'failed', 'pending-unknown', 'hub-refused', 'rejected', 'wallet-error', 'rpc-down'].includes(s) || /^(site-off|unknown-site|no-key|key-changed|postage-low|postage-high|rate-limited|duplicate|desk-)/.test(s) ? s : ''; })()`,
-    60000, 'the send did not finish',
-  );
+  const end = await waitFor(SEND_ENDED, 60000, 'the send did not finish');
   ctx.sealed = await text('sealed-digest');
   must(['included', 'digest-mismatch'].includes(end), `send ended in state ${end}: ${await text('status')}`);
   return `ended in ${end}`;
@@ -679,6 +823,7 @@ await step('receipt', async () => {
   must((await text('r-digest-sealed')) === ctx.sealed, 'receipt shows another sealed digest');
   must(/^0x[0-9a-f]{64}$/.test(await text('r-tx')), 'no transaction hash');
   ctx.idx = BigInt(await text('r-index'));
+  ctx.hash = lower(await text('r-tx'));
   must((await text('r-postage')) === '0.0005 OKB' && (await text('r-site')) === '0.0004 OKB' && (await text('r-desk')) === '0.0001 OKB', 'postage split differs');
   must(lower(await text('r-sender')) === `${lower(FORK.visitor)} (test send)`, `receipt payer line: ${await text('r-sender')}`);
   await shot('03-receipt');
@@ -738,12 +883,17 @@ await step('refusals', async () => {
 });
 
 await step('wrong-network', async () => {
+  await nextMinute(); // so a send that got past the network checks would not be stopped by the rate limit instead
   await loadPage('wrong-chain');
   await waitFor(`document.getElementById('status').dataset.state === 'ready'`, 20000, 'not ready');
   await fill('note', NOTE);
   must((await click('send')) === 'clicked', 'send disabled');
-  await waitFor(`document.getElementById('status').dataset.state === 'wrong-network'`, 20000, 'the wrong network state did not show');
-  return await text('status');
+  // the send has ended once the state is not a busy one and the fields are unlocked again
+  const end = await waitFor(`(() => { const s = document.getElementById('status').dataset.state; return ${JSON.stringify(BUSY_STATES)}.includes(s) || document.getElementById('note').disabled ? '' : s; })()`, 60000, 'the send did not end');
+  const sent = await walletSent();
+  must(!sent, `eth_sendTransaction was requested with the wallet on chain 1 (ended in ${end})`);
+  must(end === 'wrong-network', `ended in ${end}, not wrong-network: ${await text('status')}`);
+  return `${await text('status')} (eth_sendTransaction not requested)`;
 });
 
 await step('impl-differs', async () => {
@@ -891,6 +1041,101 @@ await probe('digest-forged', async () => {
   const end = await settled(60000, 'the send did not end');
   const m = await ev(`document.getElementById('r-match').dataset.match`);
   must(end === 'digest-mismatch' && m === 'no', `ended in ${end} with match "${m}" while the inbox answered another digest`);
+  return await text('status');
+});
+
+await probe('postmark-label', async () => {
+  await loadPage('none'); // the label is set when the page loads
+  const label = await text('postmark-net');
+  must(label === 'CI fork', `the test build's postmark names "${label}", while its banner says its sends are not on X Layer`);
+  return `postmark: Delivered / ${label}`;
+});
+
+// the product claim, on the fork: the visitor holds no circuit and has no code, its own hub.send into the site's inbox is
+// refused with NotHolder, and the same visitor's note through the desk was delivered
+const DIRECT_FROM = FORK.visitor; // the sender of the direct hub.send below
+const encodeSend = (circuits, tokenId, to, refWord, payload) => {
+  const body = toHex(payload).slice(2);
+  return selector('send(address,uint256,bytes32,bytes32,bytes)') + [circuits, BigInt(tokenId), to, refWord, 160n, BigInt(payload.length)].map(abi.word).join('') + body.padEnd(Math.ceil(body.length / 64) * 64, '0');
+};
+await probe('product-claim', async () => {
+  must(ctx.hash && ctx.idx !== null, 'no note was sent through the desk in this run');
+  must(selector('send(address,uint256,bytes32,bytes32,bytes)') === '0xa181b579', 'hub send selector differs from the one seen on the live hub');
+  must(selector('NotHolder()') === '0x7623fb52', 'NotHolder selector differs');
+  const { sent } = await sentPayload(ctx.idx);
+  const tries = [];
+  for (const [what, circuits, tokenId] of [['site circuit', K1.site.circuits, K1.site.tokenId], ['desk circuit', K1.desk.circuits, K1.desk.tokenId]]) {
+    const j = await anvilRaw('eth_call', [{ from: DIRECT_FROM, to: FORK.hub, data: encodeSend(circuits, tokenId, FORK.site, abi.ZERO32, sent.payload) }, 'latest']);
+    const data = j.error ? lower(revertDataOf(j.error) ?? '') : null;
+    must(data === '0x7623fb52', `direct hub.send from ${DIRECT_FROM} with the ${what} did not revert NotHolder: ${JSON.stringify(j).slice(0, 240)}`);
+    tries.push(`${what}: reverted NotHolder (0x7623fb52)`);
+  }
+  // control: the same call from the desk, the holder of the desk circuit, is accepted, so the call shape is right
+  const control = await anvilRaw('eth_call', [{ from: FORK.desk, to: FORK.hub, data: encodeSend(K1.desk.circuits, K1.desk.tokenId, FORK.site, abi.ZERO32, sent.payload) }, 'latest']);
+  must(typeof control.result === 'string' && /^0x[0-9a-f]{64}$/.test(control.result), `control: the desk's own hub.send was not accepted: ${JSON.stringify(control).slice(0, 240)}`);
+  for (const [what, circuits] of [['site', K1.site.circuits], ['desk', K1.desk.circuits]]) {
+    const bal = BigInt(await call(circuits, selector('balanceOf(address)') + abi.word(DIRECT_FROM)));
+    must(bal === 0n, `${DIRECT_FROM} holds ${bal} tokens of the ${what} circuits contract ${circuits}`);
+  }
+  const code = await anvil('eth_getCode', [DIRECT_FROM, 'latest']);
+  must(code === '0x', `${DIRECT_FROM} has code ${String(code).slice(0, 20)}`);
+  const rc = await anvil('eth_getTransactionReceipt', [ctx.hash]);
+  must(rc && rc.status === '0x1' && lower(rc.from) === lower(DIRECT_FROM) && lower(rc.to) === lower(FORK.desk), `the note through the desk: receipt ${JSON.stringify(rc).slice(0, 200)}`);
+  const line = `visitor ${DIRECT_FROM} (no code, 0 site circuits, 0 desk circuits) | direct hub.send: ${tries.join('; ')} | through the desk: tx ${ctx.hash} status 0x1, inbox index ${ctx.idx} | control: the desk's own hub.send answers index ${BigInt(control.result)}`;
+  log(`product claim: ${line}`);
+  return line;
+});
+
+await probe('wallet-pick-change', async () => {
+  await nextMinute();
+  await readyWithNote('two-wallets', NOTE + ' Wallet choice probe.');
+  await waitFor(`!document.getElementById('wallet-pick').hidden && document.getElementById('wallet-pick').options.length === 2`, 5000, 'the wallet picker did not list two wallets');
+  must((await ev(`document.getElementById('wallet-pick').value`)) === '0', 'wallet A is not picked at load');
+  must((await click('connect')) === 'clicked', 'connect disabled');
+  await waitFor(`document.body.dataset.wallet === 'connected'`, 10000, 'wallet A did not connect');
+  await ev(`(() => { const p = document.getElementById('wallet-pick'); p.value = '1'; p.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+  const line = await text('wallet-line');
+  const after = await ev(`document.body.dataset.wallet`);
+  must(after !== 'connected' && !/^Connected/.test(line), `the connection to wallet A was kept after wallet B was picked: ${line}`);
+  await ev(`window.__fdWallet = []; window.__fdWalletLog = []; true`);
+  must((await click('send')) === 'clicked', 'send disabled');
+  const end = await settled(60000, 'the send did not end');
+  const asked = (await ev(`window.__fdWalletLog || []`)).filter((l) => l.endsWith(' eth_sendTransaction')).map((l) => l.split(' ')[0]);
+  must(asked.join(',') === 'B', `eth_sendTransaction was asked of wallet ${asked.join(',') || 'none'}; wallet B was picked (ended in ${end})`);
+  return `wallet B picked after A was connected: the connection dropped, Send connected B and asked B (ended in ${end})`;
+});
+
+await probe('account-changed-after-connect', async () => {
+  await nextMinute();
+  await readyWithNote('wallet', NOTE + ' Account probe.');
+  must((await click('connect')) === 'clicked', 'connect disabled');
+  await waitFor(`document.body.dataset.wallet === 'connected'`, 10000, 'the wallet did not connect');
+  await ev(`window.__fdAccount = ${JSON.stringify(lower(FORK.deployer))}; window.__fdRejectSend = true; window.__fdWallet = []; window.__fdSendFrom = null; true`);
+  must((await click('send')) === 'clicked', 'send disabled');
+  const end = await settled(60000, 'the send did not end');
+  const asked = await walletSent();
+  const from = await ev(`window.__fdSendFrom`);
+  must(!(asked && from === lower(FORK.visitor)), `the wallet was asked to send from the old account ${from} after it moved to ${lower(FORK.deployer)} (ended in ${end})`);
+  must(asked ? from === lower(FORK.deployer) && lower(await text('sealed-as')) === lower(FORK.deployer) : end === 'account-changed', `ended in ${end}, send ${asked ? `asked from ${from}, sealed as ${await text('sealed-as')}` : 'not asked'}`);
+  return asked ? `the page read the account again and sealed and asked from ${from} (ended in ${end})` : `account-changed, nothing asked`;
+});
+
+await probe('account-changed-before-send', async () => {
+  await nextMinute();
+  await readyWithNote('wallet', NOTE + ' Account race probe.');
+  let moved = false;
+  net.before = async (method, req) => {
+    const tx = req?.params?.[0] ?? {};
+    if (!moved && method === 'eth_call' && calldataOf(req).startsWith(abi.FN.submit[0]) && lower(tx.from ?? '') === lower(FORK.visitor)) {
+      moved = true;
+      await ev(`window.__fdAccount = ${JSON.stringify(lower(FORK.deployer))}; window.__fdRejectSend = true; true`);
+    }
+  };
+  must((await click('send')) === 'clicked', 'send disabled');
+  const end = await settled(60000, 'the send did not end');
+  const sent = await walletSent();
+  must(moved, 'the desk check of the send was not seen');
+  must(end === 'account-changed' && !sent, `ended in ${end}; eth_sendTransaction ${sent ? 'was requested' : 'was not requested'} after the wallet moved to another account`);
   return await text('status');
 });
 
