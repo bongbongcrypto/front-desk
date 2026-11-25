@@ -44,7 +44,9 @@ withdrawn by pull. Full rules and every refusal: [SPEC.md](SPEC.md).
 - `page` (when `web/`, the contracts, `k1/config.json` or `ci/` change, on `main` and on the page branch): unit tests of
   the page code, the build twice with the same bytes, the shipped code against the TAP-10 vectors, and the visitor
   journey and the site checker in headless Chrome on a fork of X Layer mainnet, with a test wallet on an anvil dev
-  account that holds no circuit. Each page guard is then taken out in turn and its probe must fail, and the journey
+  account that holds no circuit. The built page is then published to SiteRegistry on the fork as the site holder
+  (`web/test/publish.py`), read back the way the TapeKit kernel reads it, and must hash to the build's sha256; gas
+  and cost are logged. Each page guard is then taken out in turn and its probe must fail, and the journey
   must fail on the inbox check with the desk's `hub.send` taken out.
 - `deploy-desk`: manual mainnet deployment, never run automatically.
 

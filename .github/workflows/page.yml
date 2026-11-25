@@ -115,6 +115,11 @@ jobs:
       - name: Published checker (mainnet config) in headless Chrome
         if: ${{ !cancelled() }}
         run: CHECK=checker-mainnet OUT=web/test/out/checker-mainnet PAGE=web/dist/checker.html node web/test/journey.mjs
+      - name: Publish the built page (mainnet config) to SiteRegistry on the fork as the site holder, read it back, log gas
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          python3 -I web/test/publish.py | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Mutant runs (each guard taken out in turn, its probe must fail with its own message)
         if: ${{ !cancelled() }}
         run: bash web/test/page-mutant.sh
