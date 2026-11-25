@@ -138,6 +138,8 @@ jobs:
       - name: DOM snapshots are script-free (one per screenshot, no script, no on* attribute), and the check bites
         if: ${{ !cancelled() }}
         run: |
+          # without pipefail a pipe ends with the status of tee, so a failed check would pass this step
+          set -euo pipefail
           # bite: a planted snapshot with a script must fail this step through the pipe into tee
           mkdir -p "$RUNNER_TEMP/dom-bite/planted"
           printf '<p>planted</p><script>1</script>\n' > "$RUNNER_TEMP/dom-bite/planted/snap-planted.html"
