@@ -362,7 +362,7 @@ await step('receipt', async () => {
   must(/^0x[0-9a-f]{64}$/.test(await text('r-tx')), 'no transaction hash');
   ctx.idx = BigInt(await text('r-index'));
   must((await text('r-postage')) === '0.0005 OKB' && (await text('r-site')) === '0.0004 OKB' && (await text('r-desk')) === '0.0001 OKB', 'postage split differs');
-  must(lower(await text('r-sender')) === lower(FORK.visitor), 'receipt payer is not the visitor');
+  must(lower(await text('r-sender')) === `${lower(FORK.visitor)} (test send)`, `receipt payer line: ${await text('r-sender')}`);
   await shot('03-receipt');
   return `tx ${await text('r-tx')}, inbox index ${ctx.idx}`;
 });
