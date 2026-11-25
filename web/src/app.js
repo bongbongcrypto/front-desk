@@ -455,13 +455,15 @@ async function showReceipt(hash, receipt, sealed) {
   setText('r-postage', okb(d.postage));
   setText('r-site', okb(d.siteShare));
   setText('r-desk', okb(d.deskShare));
-  setText('r-sender', rc.sender);
+  setText('r-sender', TEST_SENDERS.has(lower(rc.sender)) ? `${rc.sender} (test send)` : rc.sender);
   setText('postmark-date', new Date().toISOString().slice(0, 10));
   const box = $('receipt');
   box.hidden = false;
   box.classList.remove('show');
   void box.offsetWidth; // restart the postmark
   box.classList.add('show');
+  box.scrollIntoView({ block: 'start' });
+  desk('deliveries').then(decode.uint).then((n) => setText('count-deliveries', n.toString())).catch(() => setText('count-deliveries', 'could not read'));
   if (match) setStatus('included', `Delivered. Inbox index ${d.inboxIndex}, digest ${sealed.digest}.`);
   else setStatus('digest-mismatch', `The transaction was included, but the inbox entry at index ${d.inboxIndex} does not match the sealed note.`);
   await loadInbox(d.inboxIndex).catch(inboxError);

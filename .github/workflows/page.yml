@@ -80,7 +80,7 @@ jobs:
             if (cut("web/dist/index.html") !== cut("web/dist/test/index.html")) { console.error("test build differs beyond its config"); process.exit(1); }
             console.log("test build = mainnet build except the config block");
           ' | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Journey in headless Chrome (no wallet, rejected, send, receipt, demo inbox, RPC fallback)
+      - name: Journey in headless Chrome (no wallet, rejected, send, receipt, demo inbox, refusals, wrong network, RPC fallback)
         run: OUT=web/test/out/journey PAGE=web/dist/test/index.html node web/test/journey.mjs
       - name: Removal test (hub.send taken out, the journey must fail on the inbox step)
         run: bash web/test/page-removal.sh

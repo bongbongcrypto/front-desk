@@ -196,8 +196,11 @@ function shim(mode) {
     async request({ method, params }) {
       (window.__fdWallet = window.__fdWallet || []).push(method);
       if (method === 'eth_requestAccounts' || method === 'eth_accounts') return [ACCOUNT];
-      if (method === 'eth_chainId') return '0xc4';
-      if (method === 'wallet_switchEthereumChain' || method === 'wallet_addEthereumChain') return null;
+      if (method === 'eth_chainId') return MODE === 'wrong-chain' ? '0x1' : '0xc4';
+      if (method === 'wallet_switchEthereumChain' || method === 'wallet_addEthereumChain') {
+        if (MODE === 'wrong-chain') { const e = new Error('User rejected the network switch.'); e.code = 4001; throw e; }
+        return null;
+      }
       if (method === 'eth_sendTransaction' && MODE === 'reject') { const e = new Error('User rejected the request.'); e.code = 4001; throw e; }
       return rpc(method, params);
     },
@@ -399,6 +402,30 @@ await step('inbox', async () => {
   await ev(`${li}.scrollIntoView()`);
   await shot('04-inbox-opened');
   return `entry ${ctx.idx} from the desk container, digest ${entry.digest}, opened by the reference module with the demo key and the site key (${opened.demo} characters), payer ${rc.sender}`;
+});
+
+await step('refusals', async () => {
+  // same page, same visitor, right after the send: postage below the floor, then the rate limit
+  await fill('postage', '0.0001');
+  must((await click('seal')) === 'clicked', 'seal button disabled');
+  await waitFor(`document.getElementById('status').dataset.state === 'postage-low'`, 20000, 'postage below the floor was not explained');
+  const low = await text('status');
+  must(/0\.0001 OKB .* 0\.0005 OKB/.test(low), `postage-low text: ${low}`);
+  await fill('postage', '0.0005');
+  must((await click('seal')) === 'clicked', 'seal button disabled');
+  await waitFor(`document.getElementById('status').dataset.state === 'rate-limited'`, 20000, 'the rate limit was not explained');
+  const rate = await text('status');
+  must(/next note is allowed at \d/.test(rate), `rate-limited text: ${rate}`);
+  return `${low} | ${rate}`;
+});
+
+await step('wrong-network', async () => {
+  await loadPage('wrong-chain');
+  await waitFor(`document.getElementById('status').dataset.state === 'ready'`, 20000, 'not ready');
+  await fill('note', NOTE);
+  must((await click('send')) === 'clicked', 'send disabled');
+  await waitFor(`document.getElementById('status').dataset.state === 'wrong-network'`, 20000, 'the wrong network state did not show');
+  return await text('status');
 });
 
 await step('rpc-fallback', async () => {
