@@ -350,17 +350,29 @@ test('switchOn calldata and refusals for the checker', () => {
 
 // ------------------------------------------------------------------ review round 2
 
-test('a Sent log over the hub limit of 16,000 payload bytes is refused before it is decoded', () => {
+const SENT_TOPICS = [abi.TOPIC.Sent[0], SITE, '0x' + w('0xd09abd74ca548c7a0de26e20125f35605ff35517'), abi.ZERO32];
+const sentBody = (n) => 'ab'.repeat(n).padEnd(Math.ceil(n / 32) * 64, '0');
+const sentLog = (len, n, off = 96n, first = 1n) => ({ topics: SENT_TOPICS, data: '0x' + w(first) + w(2n) + w(off) + w(BigInt(len)) + sentBody(n) });
+
+// two refusals, each with a mutant in page-mutant.sh: the declared payload length (16,001-byte case) and the data size
+// (2 MiB case)
+test('a Sent log with a declared 16,001-byte payload is refused (hub limit 16,000)', () => {
   assert.equal(abi.MAX_SENT_PAYLOAD, MAX_PAYLOAD, 'the page limit for a logged payload differs from the sealing limit');
-  const topics = [abi.TOPIC.Sent[0], SITE, '0x' + w('0xd09abd74ca548c7a0de26e20125f35605ff35517'), abi.ZERO32];
-  const body = (n) => 'ab'.repeat(n).padEnd(Math.ceil(n / 32) * 64, '0');
-  const sent = (len, n) => ({ topics, data: '0x' + w(1n) + w(2n) + w(96n) + w(BigInt(len)) + body(n) });
-  assert.equal(abi.decodeSent(sent(16000, 16000)).payload.length, 16000, 'a payload at the limit no longer decodes');
-  assert.throws(() => abi.decodeSent(sent(16001, 16001)), /limit/, 'a 16,001-byte payload was decoded');
-  // a real 2 MiB answer: refused on its size, before its words are split or a buffer is built
+  assert.equal(abi.decodeSent(sentLog(16000, 16000)).payload.length, 16000, 'a payload at the limit no longer decodes');
+  assert.throws(() => abi.decodeSent(sentLog(16001, 16001)), /limit/, 'a 16,001-byte payload was decoded');
+  // offset 0 points the length at the first word (16,001), and the data stays at the size limit (4 words + 16,000
+  // bytes), so the data-size refusal does not see it: the declared length alone must refuse it
+  const inside = sentLog(0, 16000, 0n, 16001n);
+  assert.equal(inside.data.length, 2 + 2 * (32 * 4 + 16000));
+  assert.throws(() => abi.decodeSent(inside), /payload of 16001 bytes is over the hub limit/, 'a declared 16,001-byte payload inside data at the size limit was decoded');
+});
+
+test('a Sent log with 2 MiB of data is refused on its size before it is decoded', () => {
+  // a real 2 MiB answer that declares a 1-byte payload: refused on its size, before its words are split or a buffer is built
   const t0 = Date.now();
-  assert.throws(() => abi.decodeSent(sent(1, 2 * 1024 * 1024)), /limit/, 'a Sent log with 2 MiB of data was decoded');
+  assert.throws(() => abi.decodeSent(sentLog(1, 2 * 1024 * 1024)), /data over the hub limit/, 'a Sent log with 2 MiB of data was decoded');
   assert.ok(Date.now() - t0 < 1000, `took ${Date.now() - t0} ms`);
+  assert.throws(() => abi.decodeSent(sentLog(1, 16001)), /data over the hub limit/, 'a Sent log one word over the size limit was decoded');
 });
 
 test('a Sent log with a bad payload offset or length is refused', () => {

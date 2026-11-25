@@ -14,7 +14,7 @@ const lower = (s) => String(s).toLowerCase();
 const short = (h) => (typeof h === 'string' && h.length > 14 ? `${h.slice(0, 8)}…${h.slice(-6)}` : String(h));
 const CHAIN_HEX = '0x' + CFG.chainId.toString(16);
 const rpc = createRpc(CFG.rpc, { chainId: CHAIN_HEX });
-// each configured node on its own (no failover), so a send can be confirmed on every node and not on one node's word
+// each configured node on its own (no failover), so a send is checked on every node that answers, not on one node's word
 const NODES = CFG.rpc.map((url) => ({ host: new URL(url).host, rpc: createRpc([url], { chainId: CHAIN_HEX }) }));
 // the network the receipt names: X Layer on the published page, the CI fork on a test build
 const NET = CFG.networkLabel || (CFG.test ? 'CI fork' : 'X Layer');
@@ -414,7 +414,8 @@ async function enoughBalance(sealed) {
 }
 
 // right before the wallet is asked to send, the hub implementation, the wallet's network and its account are read
-// again. A change, or a read that fails, stops the send: nothing is sent on a value that could not be confirmed.
+// again. A change, or a read that fails, stops the send: nothing is sent on a value that could not be confirmed. Then
+// each node is asked on its own (nodesAgree), whose line for the screen is returned.
 async function confirmBeforeSend(sealed) {
   let impl;
   try {
@@ -450,30 +451,44 @@ async function confirmBeforeSend(sealed) {
   return await nodesAgree(sealed);
 }
 
-// every configured node is asked on its own for the hub implementation and the site's key and floor, and each answer
-// must equal what the note was sealed and priced with. One node that lies cannot pick the key a note is sealed to or
-// the postage it pays. A node that cannot answer stops the send too: the values are then unknown.
+// every configured node is asked on its own for the hub implementation and the site's key and floor. Each node that
+// answers must equal what the note was sealed and priced with, so one node that lies cannot pick the key a note is
+// sealed to or the postage it pays. A node that does not answer (network error, timeout, refused by the browser, bad
+// JSON, another chain, a node-side refusal) does not block and is named on screen: both hosts are run by one operator,
+// so the check guards against one faulty host, and a send should not wait on both. No answer at all stops the send.
+// Returns the line shown before the wallet is asked and on the receipt, or false when nothing may be sent.
 async function nodesAgree(sealed) {
-  for (const node of NODES) { // guard: the site key, floor and hub implementation agree on every node
-    let impl;
-    let acc;
-    try {
-      impl = decode.address(await node.rpc.call('eth_getStorageAt', [CFG.hub, IMPL_SLOT, 'latest']));
-      acc = decode.accepting(await node.rpc.call('eth_call', [{ to: CFG.desk, data: calldata('accepting', S.site) }, 'latest']));
-    } catch (e) {
-      setStatus('node-unconfirmed', `The site key and floor could not be confirmed on ${node.host} just before sending, so nothing was sent. ${explainError(e).text}`);
-      return false;
-    }
+  const silent = [];
+  let confirmed = 0;
+  for (const node of NODES) {
     const differs = [];
-    if (lower(impl) !== lower(CFG.hubImplementation)) differs.push(`hub implementation ${impl}`);
-    if (lower(acc.key) !== lower(sealed.key)) differs.push(`site key ${acc.key}`);
-    if (acc.floor !== sealed.floor || acc.floor !== S.floor) differs.push(`floor ${okb(acc.floor)}`);
+    try {
+      const impl = decode.address(await node.rpc.call('eth_getStorageAt', [CFG.hub, IMPL_SLOT, 'latest']));
+      if (lower(impl) !== lower(CFG.hubImplementation)) differs.push(`hub implementation ${impl}`); // guard: node implementation
+      if (!differs.length) {
+        const acc = decode.accepting(await node.rpc.call('eth_call', [{ to: CFG.desk, data: calldata('accepting', S.site) }, 'latest']));
+        if (lower(acc.key) !== lower(sealed.key)) differs.push(`site key ${acc.key}`); // guard: node key
+        if (acc.floor !== sealed.floor || acc.floor !== S.floor) differs.push(`floor ${okb(acc.floor)}`); // guard: node floor
+      }
+    } catch (e) {
+      // a revert is an answer: the desk read of this site failed on this node while it worked at load
+      if (e instanceof RevertError) differs.push(`a refusal to read the site (${decodeRevert(e.data).name})`);
+      else if (e instanceof RpcDownError || e instanceof RpcError) {
+        silent.push(node.host); // guard: a node that does not answer is named and not counted
+        continue;
+      } else differs.push(`an answer that could not be read (${e && e.message ? e.message : String(e)})`);
+    }
     if (differs.length) {
       setStatus('node-disagrees', `${node.host} reports ${differs.join(', ')}, not what this note was sealed and priced with. The nodes disagree, so nothing was sent. Reload the page to read the site again.`);
       return false;
     }
+    confirmed++;
   }
-  return true;
+  if (confirmed === 0) { // guard: at least one node confirms
+    setStatus('node-unconfirmed', `No X Layer node confirmed the site key and floor just before sending (${silent.join(' and ')} did not answer), so nothing was sent. Try again in a moment.`);
+    return false;
+  }
+  return `Checked on ${confirmed} of ${NODES.length} node${NODES.length === 1 ? '' : 's'}${silent.length ? `; ${silent.join(' and ')} did not answer` : ''}`;
 }
 
 async function onSend() {
@@ -503,8 +518,9 @@ async function onSend() {
     const sim = await simulate(sealed, S.account);
     if (!sim.ok) return;
     await estimateGas(sealed, S.account);
-    if (!(await confirmBeforeSend(sealed))) return;
-    setStatus('confirm', 'Confirm the transaction in your wallet.');
+    const checkedOn = await confirmBeforeSend(sealed);
+    if (!checkedOn) return;
+    setStatus('confirm', `${checkedOn}. Confirm the transaction in your wallet.`);
     try {
       hash = await S.provider.request({
         method: 'eth_sendTransaction',
@@ -520,7 +536,7 @@ async function onSend() {
       return;
     }
     if (typeof hash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(hash)) throw new Error(`the wallet returned no transaction hash (${String(hash).slice(0, 80)})`);
-    S.lastSend = { hash: lower(hash), sealed, receipt: null };
+    S.lastSend = { hash: lower(hash), sealed, receipt: null, checkedOn };
     startReceipt(S.lastSend);
     await settle(S.lastSend);
   } catch (e) {
@@ -540,6 +556,7 @@ function startReceipt(send) {
   for (const id of ['r-block', 'r-index', 'r-digest-hub', 'r-match', 'r-postage', 'r-site', 'r-desk', 'r-sender']) setText(id, 'not read yet');
   $('r-match').dataset.match = '';
   setText('r-digest-sealed', send.sealed.digest);
+  setText('r-nodes', send.checkedOn);
   const a = $('r-tx');
   a.textContent = send.hash;
   if (CFG.explorerTx) a.href = CFG.explorerTx + send.hash;

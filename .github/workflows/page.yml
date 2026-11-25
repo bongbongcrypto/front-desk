@@ -97,7 +97,7 @@ jobs:
       - name: Published build (mainnet config) starts in Chrome and says it is not switched on
         if: ${{ !cancelled() }}
         run: CHECK=not-configured OUT=web/test/out/mainnet PAGE=web/dist/index.html node web/test/journey.mjs
-      - name: Journey in headless Chrome (no wallet, rejected, send, receipt, demo inbox, refusals, wrong network, implementation warning, unknown receipt, RPC fallback)
+      - name: Journey in headless Chrome (no wallet, rejected, send, receipt, demo inbox, refusals, wrong network, implementation warning, unknown receipt, RPC fallback for reads, node check before a send)
         if: ${{ !cancelled() }}
         run: OUT=web/test/out/journey PAGE=web/dist/test/index.html node web/test/journey.mjs
       - name: Note page without a demo key (third build), sealed to the site key alone, no demo copy
@@ -129,7 +129,7 @@ jobs:
           fi
           grep -q 'site already has files on the fork (pathCount 1)' "$RUNNER_TEMP/publish-again.log" || { cat "$RUNNER_TEMP/publish-again.log"; echo "the second run failed, but not on the pathCount check"; exit 1; }
           echo "second publish on the same fork refused with exit 1: site already has files (pathCount 1)" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Mutant runs (each guard taken out in turn, its probe must fail with its own message)
+      - name: Mutant runs (each mutant in page-mutant.sh changes page code, the journey or the fork start; its named probe or test must fail with its own message)
         if: ${{ !cancelled() }}
         run: bash web/test/page-mutant.sh
       - name: Removal test (hub.send taken out, the journey must fail on the inbox step)

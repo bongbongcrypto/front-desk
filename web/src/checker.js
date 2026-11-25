@@ -13,8 +13,10 @@ const lower = (s) => String(s).toLowerCase();
 const CHAIN_HEX = '0x' + CFG.chainId.toString(16);
 const ZERO_ADDR = '0x' + '0'.repeat(40);
 const rpc = createRpc(CFG.rpc, { chainId: CHAIN_HEX });
-// each configured node on its own (no failover): a switch-on check must pass on every node, not on one node's word
+// each configured node on its own (no failover): every node that answers must agree on a switch-on check
 const NODES = CFG.rpc.map((url) => ({ host: new URL(url).host, rpc: createRpc([url], { chainId: CHAIN_HEX }) }));
+// the network a pending switch-on names: X Layer on the published checker, the CI fork on a test build (as the note page)
+const NET = CFG.networkLabel || (CFG.test ? 'CI fork' : 'X Layer');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // TapeKit kernel/src/config.js L2_CONTRACTS at the pinned commit (shared by Base and X Layer)
 const FACTORY = '0x1f09daefa827f02cbb40967cc91b259763760761';
@@ -310,18 +312,36 @@ async function onSwitchCheck() {
     if (!(await implPinned())) return;
     if (!(await connect())) return;
     const data = calldata('switchOn', target.circuits, target.token, floor);
-    // the desk check runs on every configured node, and each one must accept it
-    for (const node of NODES) { // guard: the switch-on check passes on every node
+    // the desk check runs on each configured node on its own. Every node that answers must give the same result. A
+    // node that does not answer (network error, timeout, refused by the browser, bad JSON, another chain, a node-side
+    // refusal) does not block and is named; no answer at all keeps switching on closed
+    const answers = [];
+    const silent = [];
+    for (const node of NODES) { // guard: the switch-on check runs on every node that answers
       try {
-        await node.rpc.call('eth_call', [{ from: S.account, to: CFG.desk, data }, 'latest']);
+        answers.push({ host: node.host, result: lower(await node.rpc.call('eth_call', [{ from: S.account, to: CFG.desk, data }, 'latest'])), revert: null });
       } catch (e) {
-        if (e instanceof RevertError) {
-          const x = explainSwitchOn(decodeRevert(e.data), { account: S.account, holder: target.holder });
-          setStatus(x.state, x.text);
-        } else setStatus('node-unconfirmed', `The desk check could not run on ${node.host}, so switching on stays closed: ${readFailure(e)}.`);
-        return;
+        if (e instanceof RevertError) answers.push({ host: node.host, result: null, revert: e.data || '' });
+        else silent.push(node.host); // guard: a checker node that does not answer is named and not counted
       }
     }
+    if (!answers.length) { // guard: at least one node runs the switch-on check
+      setStatus('node-unconfirmed', `The desk check could not run on any node (${silent.join(' and ')} did not answer), so switching on stays closed. Try again in a moment.`);
+      return;
+    }
+    const split = answers.find((a) => a.result !== answers[0].result || a.revert !== answers[0].revert);
+    if (split) { // guard: the nodes that answer give the same result
+      const say = (a) => (a.revert === null ? 'would accept it' : `refuses it (${decodeRevert(a.revert || null).name})`);
+      setStatus('node-disagrees', `The nodes disagree on this switch-on: ${answers[0].host} says the desk ${say(answers[0])}, ${split.host} says it ${say(split)}. Switching on stays closed.`);
+      return;
+    }
+    const refused = answers.find((a) => a.revert !== null);
+    if (refused) {
+      const x = explainSwitchOn(decodeRevert(refused.revert || null), { account: S.account, holder: target.holder });
+      setStatus(x.state, x.text);
+      return;
+    }
+    const checkedOn = `Checked on ${answers.length} of ${NODES.length} node${NODES.length === 1 ? '' : 's'}${silent.length ? `; ${silent.join(' and ')} did not answer` : ''}`;
     // the check ran for the floor read when it started; a field that changed since then needs a new check
     if ($('floor').value !== floorText) {
       setStatus('floor-changed', `The floor changed while the check ran for ${formatOkb(floor)} OKB. Check it again. Nothing was sent.`);
@@ -333,7 +353,7 @@ async function onSwitchCheck() {
       return;
     }
     S.ready = { data, floor, account: S.account, target };
-    setStatus('switch-ok', `The desk would accept this switch-on from ${S.account} with a floor of ${formatOkb(floor)} OKB. Send it from your wallet.`);
+    setStatus('switch-ok', `The desk would accept this switch-on from ${S.account} with a floor of ${formatOkb(floor)} OKB. ${checkedOn}. Send it from your wallet.`);
   } finally {
     S.busy = false;
     buttons();
@@ -398,7 +418,7 @@ async function onSwitchSend() {
     hash = lower(hash);
     $('switch-tx').hidden = false;
     setText('switch-tx', `Switch-on transaction: ${hash}`);
-    setStatus('switch-pending', `Sent. Waiting for X Layer to include ${hash}.`);
+    setStatus('switch-pending', `Sent. Waiting for ${NET} to include ${hash}.`);
     let receipt = null;
     for (let i = 0; i < 60 && !receipt; i++) {
       try {

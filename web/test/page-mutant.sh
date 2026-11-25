@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Mutant runs of the page. Each mutant replaces one guard (or the few guards that back each other up) with text that
-# removes it, builds the page from the mutated source, and runs the probe written for that guard, which must fail with
-# its own message. A substitution that matches nothing (or more than once) fails the run, and the source is restored
-# after every mutant. GitHub Actions only; runs on the fork the journeys used, after them. The fork-block mutant
-# restarts anvil, so it runs last and the removal test starts a fresh fork after it.
+# Mutant runs of the page. Each mutant makes one or more substitutions in one file, builds the page from the mutated
+# source where the file is page code, and runs the probe or unit test named for it, which must fail with its own
+# message. Most mutants take out one guard. Some take out a few checks that back each other up, because each one alone
+# stops the send: network (3 checks) and account-connect (2). Some change the test or the harness instead of the page:
+# claim changes the journey's direct sender, fork-block changes anvil-start.sh. A substitution that matches nothing
+# (or more than once) fails the run, and every file is restored after every mutant. GitHub Actions only; runs on the
+# fork the journeys used, after them. The fork-block mutant restarts anvil, so it runs last and the removal test
+# starts a fresh fork after it.
 set -euo pipefail
 
 OUT=web/test/out/mutant
 mkdir -p "$OUT"
-FILES=(web/src/app.js web/src/checker.js web/src/rpc.js web/test/journey.mjs web/test/anvil-start.sh)
+FILES=(web/src/app.js web/src/checker.js web/src/rpc.js web/src/abi.js web/test/journey.mjs web/test/anvil-start.sh)
 keep() { echo "$RUNNER_TEMP/mutant-orig.$(echo "$1" | tr / _)"; }
 for f in "${FILES[@]}"; do cp "$f" "$(keep "$f")"; done
 restore() { for f in "${FILES[@]}"; do cp "$(keep "$f")" "$f"; done; }
@@ -60,7 +63,8 @@ page_mutant() {
   echo "::endgroup::"
 }
 
-# unit_mutant ID FILE TEST_PATTERN OLD NEW: the unit test named by TEST_PATTERN in page.test.mjs must fail on the mutant
+# unit_mutant ID FILE TEST_PATTERN OLD NEW: the unit test named by TEST_PATTERN in page.test.mjs must fail on the mutant.
+# With UNIT_SAYS set, its failure must also print that assertion message, which is logged as the caught line.
 unit_mutant() {
   local id=$1 file=$2 pattern=$3
   shift 3
@@ -73,6 +77,10 @@ unit_mutant() {
   fi
   grep -q "not ok .*$pattern" "$OUT/$id.log" || { cat "$OUT/$id.log"; echo "mutant $id: the run failed, but not on the named test"; exit 1; }
   grep -E 'not ok|Missing expected rejection|AssertionError' "$OUT/$id.log" | head -5
+  if [[ -n "${UNIT_SAYS:-}" ]]; then
+    grep -F -q -- "$UNIT_SAYS" "$OUT/$id.log" || { cat "$OUT/$id.log"; echo "mutant $id: the named test failed, but not with: $UNIT_SAYS"; exit 1; }
+    note "mutant $id caught line: $(grep -F -m1 -- "$UNIT_SAYS" "$OUT/$id.log" | sed 's/^ *//')"
+  fi
   restore
   CAUGHT=$((CAUGHT + 1))
   note "page mutant $id: caught by the unit test '$pattern'"
@@ -156,14 +164,42 @@ page_mutant checker-account-send checker "$CFG" checker checker-account-changed-
   "    if (!Array.isArray(accounts) || lower(accounts[0] || '') !== ready.account) {" '    if (false) { // mutant'
 
 # review round 2 fixes: the cross-node checks, the desk receipt, the derived endpoint, the lock after a switch-on
-page_mutant nodes-agree index "$CFG" '' node-key-forged node-key-forged '^ended in rejected; eth_sendTransaction was requested' web/src/app.js \
-  '  for (const node of NODES) { // guard: the site key, floor and hub implementation agree on every node' '  for (const node of []) { // mutant'
+# review round 3: the node rule before a send. Every node that answers must agree (key, floor, implementation); a
+# node that does not answer is named and does not block; no answer at all stops the send
+page_mutant node-key index "$CFG" '' node-key-forged node-key-forged '^ended in rejected; eth_sendTransaction was requested' web/src/app.js \
+  '        if (lower(acc.key) !== lower(sealed.key)) differs.push(`site key ${acc.key}`); // guard: node key' '        // mutant: the node key is not compared'
+page_mutant node-floor index "$CFG" '' node-floor-forged node-floor-forged '^ended in rejected; eth_sendTransaction was requested' web/src/app.js \
+  '        if (acc.floor !== sealed.floor || acc.floor !== S.floor) differs.push(`floor ${okb(acc.floor)}`); // guard: node floor' '        // mutant: the node floor is not compared'
+page_mutant node-impl index "$CFG" '' node-impl-forged node-impl-forged '^ended in rejected; eth_sendTransaction was requested' web/src/app.js \
+  '      if (lower(impl) !== lower(CFG.hubImplementation)) differs.push(`hub implementation ${impl}`); // guard: node implementation' '      // mutant: the node implementation is not compared'
+page_mutant node-count index "$CFG" '' node-one-silent node-one-silent '^ended in included; eth_sendTransaction was requested; the receipt says "Checked on 2 of 2 nodes"' web/src/app.js \
+  '        silent.push(node.host); // guard: a node that does not answer is named and not counted' '        confirmed++; // mutant: a silent node counted as confirmed'
+page_mutant node-silent-blocks index "$CFG" '' node-one-silent node-one-silent '^ended in node-unconfirmed; eth_sendTransaction was not requested' web/src/app.js \
+  '        silent.push(node.host); // guard: a node that does not answer is named and not counted' "        setStatus('node-unconfirmed', 'mutant: a silent node blocks the send'); return false;"
+page_mutant node-zero index "$CFG" '' node-all-silent node-all-silent '^ended in rejected; eth_sendTransaction was requested with no node answering' web/src/app.js \
+  '  if (confirmed === 0) { // guard: at least one node confirms' '  if (false) { // mutant'
 page_mutant desk-receipt index "$CFG" '' desk-receipt-forged desk-receipt-forged '^ended in included with match "yes" while the desk receipt names payer' web/src/app.js \
   '  if (lower(rc.sender) !== lower(sealed.from) || rc.postage !== sealed.value || rc.siteShare !== d.siteShare) { // guard: desk receipt equals this send' '  if (false) { // mutant'
 page_mutant checker-endpoint checker "$CFG" checker checker-endpoint-forged checker-endpoint-forged 'the config block pins the forged endpoint' web/src/checker.js \
   '  if (lower(kf.endpoint) !== derived) { // guard: the endpoint is derived from the container' '  if (false) { // mutant'
 page_mutant checker-nodes checker "$CFG" checker checker-node-forged-check checker-node-forged-check '^ended in switch-ok with switch-on enabled' web/src/checker.js \
-  '    for (const node of NODES) { // guard: the switch-on check passes on every node' '    for (const node of NODES.slice(0, 1)) { // mutant: the lying node alone'
+  '    for (const node of NODES) { // guard: the switch-on check runs on every node that answers' '    for (const node of NODES.slice(0, 1)) { // mutant: the lying node alone'
+page_mutant checker-disagree checker "$CFG" checker checker-node-forged-check checker-node-forged-check '^ended in switch-ok with switch-on enabled' web/src/checker.js \
+  '    if (split) { // guard: the nodes that answer give the same result' '    if (false) { // mutant'
+page_mutant checker-silent-name checker "$CFG" checker checker-one-silent checker-one-silent 'refused by CORS: .*Checked on 1 of 2 nodes\. Send it' web/src/checker.js \
+  '        else silent.push(node.host); // guard: a checker node that does not answer is named and not counted' '        else; // mutant: a silent node is not named'
+page_mutant checker-silent-blocks checker "$CFG" checker checker-one-silent checker-one-silent '^ended in node-unconfirmed with switch-on disabled' web/src/checker.js \
+  '        else silent.push(node.host); // guard: a checker node that does not answer is named and not counted' "        else { setStatus('node-unconfirmed', 'mutant: a silent node blocks the check'); return; }"
+page_mutant checker-node-zero checker "$CFG" checker checker-all-silent checker-all-silent '^ended in switch-ok with switch-on enabled with no node answering' web/src/checker.js \
+  '    if (!answers.length) { // guard: at least one node runs the switch-on check' '    if (false) { // mutant'
+
+# review round 3, A3: the decodeSent refusals in abi.js (unit tests), and the 500-log cap of the demo inbox
+UNIT_SAYS='a declared 16,001-byte payload inside data at the size limit was decoded' unit_mutant sent-length web/src/abi.js 'declared 16,001-byte payload is refused' \
+  '  if (len > MAX_SENT_PAYLOAD) throw' '  if (false) throw'
+UNIT_SAYS='a Sent log with 2 MiB of data was decoded' unit_mutant sent-size web/src/abi.js '2 MiB of data is refused' \
+  "typeof log.data !== 'string' || log.data.length > 2 + 2 * MAX_SENT_DATA)" "typeof log.data !== 'string')"
+page_mutant log-cap index "$CFG" '' inbox-log-cap inbox-log-cap '^the note opened from an answer of 501 logs' web/src/app.js \
+  '  if (Array.isArray(logs) && logs.length > MAX_BLOCK_LOGS) throw' '  if (false) throw'
 page_mutant checker-busy checker "$CFG" checker checker-busy-after-send checker-busy-after-send 'enabled while the check after the switch-on ran' web/src/checker.js \
   '    // still busy: Check and the name field stay locked until the check below and the read-back end' '    S.busy = false; // mutant'
 page_mutant checker-readback checker "$CFG" checker checker-readback-forged checker-readback-forged '^ended in switched-on while the desk read back the site for another token' web/src/checker.js \

@@ -154,10 +154,24 @@ on('Log.entryAdded', (p) => append(files.console, `log.${p.entry.level} [${p.ent
 // before(method, req, host): runs before a request is forwarded (a probe acts on the page at that moment); edit(method,
 // req, json, host): rewrites the node's answer. host is the RPC host asked (rpc.xlayer.tech or xlayerrpc.okx.com), so a
 // probe can make one node lie while the other tells the truth. The test wallet asks rpc.xlayer.tech. Both are cleared
-// after every probe.
-const net = { primaryDown: false, failInboxAt: false, fakeImpl: false, methods: [], calls: [], before: null, edit: null };
+// after every probe. down(method, req, host) makes a node not answer: it returns null (forward), 'refused' (network
+// error), 'cors' (an answer without CORS headers, so the browser refuses it), 'bad-json' or 'wrong-chain' (answers
+// chain 0x1); method is 'OPTIONS' for a CORS preflight. silenced lists what it did, as "host method mode".
+const net = { primaryDown: false, failInboxAt: false, fakeImpl: false, methods: [], calls: [], before: null, edit: null, down: null, silenced: [] };
 function resetNet() {
-  Object.assign(net, { primaryDown: false, failInboxAt: false, fakeImpl: false, before: null, edit: null });
+  Object.assign(net, { primaryDown: false, failInboxAt: false, fakeImpl: false, before: null, edit: null, down: null, silenced: [] });
+}
+const JSON_HEADERS = (cors) => [{ name: 'content-type', value: 'application/json' }, ...cors];
+async function silence(requestId, host, method, id, mode, cors) {
+  net.silenced.push(`${host} ${method} ${mode}`);
+  append(files.rpc, `SILENCED (${mode}) ${host} ${method}`);
+  if (mode === 'refused') return s('Fetch.failRequest', { requestId, errorReason: 'ConnectionRefused' });
+  if (mode === 'cors') {
+    if (method === 'OPTIONS') return s('Fetch.fulfillRequest', { requestId, responseCode: 204, responseHeaders: [] });
+    return s('Fetch.fulfillRequest', { requestId, responseCode: 200, responseHeaders: JSON_HEADERS([]), body: Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, result: '0xc4' })).toString('base64') });
+  }
+  const body = mode === 'wrong-chain' ? JSON.stringify({ jsonrpc: '2.0', id, result: '0x1' }) : '{"jsonrpc":"2.0","id":';
+  return s('Fetch.fulfillRequest', { requestId, responseCode: 200, responseHeaders: JSON_HEADERS(cors), body: Buffer.from(body).toString('base64') });
 }
 on('Fetch.requestPaused', async (p) => {
   const { requestId, request } = p;
@@ -171,7 +185,13 @@ on('Fetch.requestPaused', async (p) => {
     await s('Fetch.failRequest', { requestId, errorReason: 'ConnectionRefused' });
     return;
   }
+  const host = new URL(request.url).host;
   if (request.method === 'OPTIONS') {
+    const mode = net.down ? net.down('OPTIONS', null, host) : null;
+    if (mode === 'refused' || mode === 'cors') {
+      await silence(requestId, host, 'OPTIONS', null, mode, cors);
+      return;
+    }
     await s('Fetch.fulfillRequest', { requestId, responseCode: 204, responseHeaders: cors });
     return;
   }
@@ -186,6 +206,11 @@ on('Fetch.requestPaused', async (p) => {
   try {
     req = JSON.parse(body);
   } catch {}
+  const mode = net.down ? net.down(method, req, host) : null;
+  if (mode) {
+    await silence(requestId, host, method, req?.id ?? null, mode, cors);
+    return;
+  }
   // fault hooks: inbox reads answer 503 on every host (unknown, not zero); the hub implementation slot reads another address
   if (net.failInboxAt && method === 'eth_call' && String(req?.params?.[0]?.data ?? '').startsWith(abi.FN.inboxAt[0])) {
     append(files.rpc, `FAILED (inboxAt hook) ${new URL(request.url).host}`);
@@ -199,7 +224,6 @@ on('Fetch.requestPaused', async (p) => {
     return;
   }
   if (method === 'eth_call') net.calls.push(String(req?.params?.[0]?.data ?? ''));
-  const host = new URL(request.url).host;
   if (net.before) {
     try {
       await net.before(method, req, host);
@@ -588,8 +612,21 @@ if (process.env.CHECK === 'checker' || process.env.CHECK === 'checker-mainnet') 
     await fill('floor', '0.0006');
     must((await click('switch-check')) === 'clicked', 'switch-check disabled');
     await waitFor(`document.getElementById('status').dataset.state === 'switch-ok'`, 20000, 'the holder switch-on check did not pass');
-    must((await click('switch-send')) === 'clicked', 'switch-on disabled after a passing check');
-    await waitFor(`document.getElementById('status').dataset.state === 'switched-on'`, 30000, 'the switch-on did not finish');
+    must((await text('status')).includes('Checked on 2 of 2 nodes. Send it'), `switch-ok text: ${await text('status')}`);
+    // the pending line names the network this build is for (the CI fork here), as the note page does
+    let sentNow = false;
+    let pending = null;
+    net.before = async (method) => {
+      if (method === 'eth_sendTransaction') sentNow = true;
+      else if (sentNow && pending === null && method === 'eth_getTransactionReceipt') pending = await text('status');
+    };
+    try {
+      must((await click('switch-send')) === 'clicked', 'switch-on disabled after a passing check');
+      await waitFor(`document.getElementById('status').dataset.state === 'switched-on'`, 30000, 'the switch-on did not finish');
+    } finally {
+      net.before = null;
+    }
+    must(/^Sent\. Waiting for CI fork to include 0x[0-9a-f]{64}\.$/.test(pending ?? ''), `pending text: ${pending}`);
     const hash = /0x[0-9a-f]{64}/.exec(await text('switch-tx'))?.[0];
     must(hash, 'no switch-on hash on screen');
     const r = await anvil('eth_getTransactionReceipt', [hash]);
@@ -749,7 +786,34 @@ if (process.env.CHECK === 'checker' || process.env.CHECK === 'checker-mainnet') 
     must((await click('switch-check')) === 'clicked', 'switch-check disabled');
     const end = await settled(20000, 'the switch-on check did not end');
     const sendOn = !(await ev(`document.getElementById('switch-send').disabled`));
-    must(end === 'not-holder' && !sendOn, `ended in ${end} with switch-on ${sendOn ? 'enabled' : 'disabled'} for ${lower(FORK.visitor)}, who does not hold the site, after rpc.xlayer.tech alone said the desk would accept it`);
+    must(end === 'node-disagrees' && !sendOn, `ended in ${end} with switch-on ${sendOn ? 'enabled' : 'disabled'} for ${lower(FORK.visitor)}, who does not hold the site, after rpc.xlayer.tech alone said the desk would accept it`);
+    return await text('status');
+  });
+  // review round 3: a node that does not answer is named and does not block the switch-on check; no answer at all
+  // keeps switching on closed
+  await probe('checker-one-silent', async () => {
+    net.down = (method, req, host) => (host === 'xlayerrpc.okx.com' ? 'cors' : null);
+    await holderChecked();
+    await mark();
+    must((await click('switch-check')) === 'clicked', 'switch-check disabled');
+    const end = await settled(20000, 'the switch-on check did not end');
+    const sendOn = !(await ev(`document.getElementById('switch-send').disabled`));
+    const t = await text('status');
+    const asked = net.silenced.filter((x) => x.startsWith('xlayerrpc.okx.com ')).length;
+    must(asked > 0, `xlayerrpc.okx.com was not asked (ended in ${end})`);
+    must(end === 'switch-ok' && sendOn && t.includes('Checked on 1 of 2 nodes; xlayerrpc.okx.com did not answer. Send it'), `ended in ${end} with switch-on ${sendOn ? 'enabled' : 'disabled'} and xlayerrpc.okx.com refused by CORS: ${t}`);
+    return t;
+  });
+  await probe('checker-all-silent', async () => {
+    await holderChecked();
+    // armed after the check: from here on the checker's own client asks no chain id, so only the per-node checks do
+    net.down = (method, req, host) => (method === 'eth_chainId' ? (host === 'rpc.xlayer.tech' ? 'bad-json' : 'refused') : null);
+    await mark();
+    must((await click('switch-check')) === 'clicked', 'switch-check disabled');
+    const end = await settled(20000, 'the switch-on check did not end');
+    const sendOn = !(await ev(`document.getElementById('switch-send').disabled`));
+    const hosts = new Set(net.silenced.map((x) => x.split(' ')[0]));
+    must(end === 'node-unconfirmed' && !sendOn && hosts.size === 2, `ended in ${end} with switch-on ${sendOn ? 'enabled' : 'disabled'} with no node answering (silenced: ${net.silenced.join(', ')}): ${await text('status')}`);
     return await text('status');
   });
   await probe('checker-readback-forged', async () => {
@@ -940,6 +1004,7 @@ await step('receipt', async () => {
   must(BigInt(await text('r-index')) === ctx.idx, 'the receipt shows another inbox index');
   must((await text('r-postage')) === '0.0005 OKB' && (await text('r-site')) === '0.0004 OKB' && (await text('r-desk')) === '0.0001 OKB', 'postage split differs');
   must(lower(await text('r-sender')) === `${lower(FORK.visitor)} (test send)`, `receipt payer line: ${await text('r-sender')}`);
+  must((await text('r-nodes')) === 'Checked on 2 of 2 nodes', `receipt node line: ${await text('r-nodes')}`);
   await shot('03-receipt');
   return `tx ${await text('r-tx')}, inbox index ${ctx.idx}`;
 });
@@ -1283,16 +1348,16 @@ await probe('account-changed-before-send', async () => {
 // another site key or a higher floor; the page must not send on what that node alone reported.
 const LIAR = 'rpc.xlayer.tech';
 const ATTACKER_KEY = toHex(publicKeyOf(sha256(new TextEncoder().encode('front-desk/test/attacker-key'))));
-const oneNodeProbe = (name, forge, what) => probe(name, async () => {
+const oneNodeProbe = (name, forge, what, liar = LIAR) => probe(name, async () => {
   await nextMinute();
-  net.edit = (method, req, j, host) => (host === LIAR ? forge(method, req, j) : null);
+  net.edit = (method, req, j, host) => (host === liar ? forge(method, req, j) : null);
   await readyWithNote('wallet', NOTE + ` ${name} probe.`);
   await ev(`window.__fdWallet = []; window.__fdRejectSend = true; window.__fdSendValue = ''; true`);
   must((await click('send')) === 'clicked', 'send disabled');
   const end = await settled(60000, 'the send did not end');
   const sent = await walletSent();
   const value = await ev(`window.__fdSendValue`);
-  must(end === 'node-disagrees' && !sent, `ended in ${end}; eth_sendTransaction ${sent ? `was requested (value ${value})` : 'was not requested'} with ${what} that ${LIAR} alone reported`);
+  must(end === 'node-disagrees' && !sent, `ended in ${end}; eth_sendTransaction ${sent ? `was requested (value ${value})` : 'was not requested'} with ${what} that ${liar} alone reported`);
   return await text('status');
 });
 await oneNodeProbe('node-key-forged', (method, req, j) => {
@@ -1311,6 +1376,46 @@ await oneNodeProbe('node-floor-forged', (method, req, j) => {
   j.result = j.result.slice(0, 66) + abi.word(BigInt('0x' + j.result.slice(66, 130)) * 10n) + j.result.slice(130);
   return j;
 }, 'a floor ten times the desk floor');
+// review round 3, the node rule before a send. The second host reports another hub implementation: the page's own
+// reads go to rpc.xlayer.tech, so the per-node check is the one that sees it
+const SILENT = 'xlayerrpc.okx.com';
+const OTHER_IMPL = '0x' + 'beef'.repeat(10);
+await oneNodeProbe('node-impl-forged', (method, req, j) => {
+  if (method !== 'eth_getStorageAt' || typeof j.result !== 'string') return null;
+  j.result = '0x' + '0'.repeat(24) + OTHER_IMPL.slice(2);
+  return j;
+}, `hub implementation ${OTHER_IMPL}`, SILENT);
+
+// a node that does not answer is named and does not block: the note goes out and the receipt says 1 of 2
+await probe('node-one-silent', async () => {
+  await nextMinute();
+  net.down = (method, req, host) => (host === SILENT ? 'refused' : null);
+  await readyWithNote('wallet', NOTE + ' One node silent probe.');
+  must((await click('send')) === 'clicked', 'send disabled');
+  const end = await waitFor(SEND_ENDED, 60000, 'the send did not finish');
+  const sent = await walletSent();
+  const line = await text('r-nodes');
+  const asked = net.silenced.filter((x) => x.startsWith(SILENT + ' ')).length;
+  must(asked > 0, `${SILENT} was not asked (ended in ${end})`);
+  must(end === 'included' && sent && line === `Checked on 1 of 2 nodes; ${SILENT} did not answer`, `ended in ${end}; eth_sendTransaction ${sent ? 'was' : 'was not'} requested; the receipt says "${line}" with ${SILENT} refused (${asked} requests)`);
+  await shot('06c-one-node-silent');
+  return `${line}; ${await text('status')}`;
+});
+
+// no node answers the per-node check (one answers another chain id, the other bad JSON): nothing is sent
+await probe('node-all-silent', async () => {
+  await nextMinute();
+  await readyWithNote('wallet', NOTE + ' All nodes silent probe.');
+  await ev(`window.__fdWallet = []; window.__fdRejectSend = true; true`);
+  // armed once the page is ready: from here on the page's own client asks no chain id, so only the per-node checks do
+  net.down = (method, req, host) => (method === 'eth_chainId' ? (host === 'rpc.xlayer.tech' ? 'wrong-chain' : 'bad-json') : null);
+  must((await click('send')) === 'clicked', 'send disabled');
+  const end = await settled(60000, 'the send did not end');
+  const sent = await walletSent();
+  const hosts = new Set(net.silenced.map((x) => x.split(' ')[0]));
+  must(end === 'node-unconfirmed' && !sent && hosts.size === 2, `ended in ${end}; eth_sendTransaction ${sent ? 'was requested' : 'was not requested'} with no node answering (silenced: ${net.silenced.join(', ')}): ${await text('status')}`);
+  return await text('status');
+});
 
 await probe('desk-receipt-forged', async () => {
   // the desk receipt read at the receipt block names another payer; the page must not show a match
@@ -1400,6 +1505,28 @@ await probe('site-token-forged', async () => {
   const sealOn = !(await ev(`document.getElementById('seal').disabled`));
   must(end === 'site-mismatch' && !sealOn, `ended in ${end} with seal ${sealOn ? 'enabled' : 'disabled'} while the desk holds the endpoint for another token`);
   return await text('status');
+});
+
+await probe('inbox-log-cap', async () => {
+  // the node answers 501 Sent logs for the block of a desk note in the demo inbox; the page reads at most 500
+  await loadPage('none');
+  await waitFor(`!!document.querySelector('#inbox-list li[data-index] button')`, 30000, 'the demo inbox listed no desk note');
+  const idx = await ev(`document.querySelector('#inbox-list li[data-index] button').closest('li').dataset.index`);
+  const li = `document.querySelector('#inbox-list li[data-index="${idx}"]')`;
+  let logs = 0;
+  net.edit = (method, req, j) => {
+    if (method !== 'eth_getLogs' || !Array.isArray(j.result) || !j.result.length) return null;
+    j.result = Array.from({ length: 501 }, () => j.result[0]);
+    logs = j.result.length;
+    return j;
+  };
+  await ev(`(() => { for (const c of ${li}.querySelectorAll('.bubble, .claim, .sealed-peek')) c.remove(); ${li}.querySelector('button').click(); return true; })()`);
+  await waitFor(`!!${li}.querySelector('.claim')`, 20000, 'the note did not open or fail');
+  const claim = await ev(`${li}.querySelector('.claim').textContent`);
+  const opened = await ev(`!!${li}.querySelector('.bubble[data-opened="1"]')`);
+  must(logs === 501, `the eth_getLogs answer was not rewritten (${logs})`);
+  must(!opened && claim === 'Could not open: the node answered 501 logs for one block; more than 500 are not read', `the note ${opened ? 'opened' : 'did not open'} from an answer of 501 logs for one block: "${claim}"`);
+  return `#${idx}: ${claim}`;
 });
 
 finish();
