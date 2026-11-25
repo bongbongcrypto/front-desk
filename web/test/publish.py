@@ -155,7 +155,7 @@ class Rpc:
         self.id += 1
         req = urllib.request.Request(self.url, data=json.dumps(
             {'jsonrpc': '2.0', 'id': self.id, 'method': method, 'params': params}).encode(),
-            headers={'content-type': 'application/json', 'user-agent': 'front-desk-ci'})
+            headers={'content-type': 'application/json', 'user-agent': 'rpc-client'})
         with urllib.request.urlopen(req, timeout=60) as r:
             j = json.load(r)
         if 'error' in j:
