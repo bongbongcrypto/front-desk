@@ -305,6 +305,12 @@ async function clickStep(id, force = false) {
   return outcome(id);
 }
 
+// the click's own answer from the status line: on a row the chain reads as done, the row keeps showing done, so a
+// probe that clicks a done step reads the status line, where the click's refusal or rejection is written
+async function statusOutcome() {
+  return ev(`(() => { const el = document.getElementById('status'); const asked = (window.__fdWallet || []).includes('eth_sendTransaction'); return 'ended in ' + el.dataset.state + '; eth_sendTransaction was ' + (asked ? '' : 'not ') + 'requested; ' + el.textContent; })()`);
+}
+
 const shotsTaken = [];
 const SNAPSHOT = `(() => {
   const root = document.documentElement.cloneNode(true);
@@ -449,7 +455,8 @@ const PROBES = {
     pass: /^ended in already-done; eth_sendTransaction was not requested; This account holds a NAND transistor for the desk circuit/,
     run: async () => {
       await reject();
-      return clickStep('desk-mint', true);
+      await clickStep('desk-mint', true);
+      return statusOutcome();
     },
   },
   'sim-refused': {
@@ -498,7 +505,8 @@ const PROBES = {
     pass: /^ended in already-done; eth_sendTransaction was not requested; The container of the desk circuit #\d+ is already opened/,
     run: async () => {
       await reject();
-      return clickStep('desk-open', true);
+      await clickStep('desk-open', true);
+      return statusOutcome();
     },
   },
   'reload-pending': {
