@@ -1,0 +1,29 @@
+{
+  "note": "Owner console settings. Chain constants (chain id, hub, hub implementation, session 1 processor and opener) come from k1/config.json, the code rule from contracts/script/DeployDesk.s.sol and the desk creation code from the forge artifact built in the same job. Gas values are per-step ceilings used for the planned spend against the cap; the real gas is read from each receipt.",
+  "rpc": ["https://rpc.xlayer.tech", "https://xlayerrpc.okx.com"],
+  "capWei": "350000000000000000",
+  "floorWei": "500000000000000",
+  "desk": { "shareBps": 2000, "minPostageWei": "500000000000000", "rateInterval": 60 },
+  "factory": "0x1f09daefa827f02cbb40967cc91b259763760761",
+  "cpuIndex": 12,
+  "binding": "0x68809fd2fb343aa57d0aeb7f33defe477c9666f9",
+  "bindingImplementation": "0x5ebf29b80789e548907c707530c3c7607c4347df",
+  "registry": "0xd6efb7adcc9c83dc4924ad56f6a8e4e969b9adb6",
+  "registryImplementation": "0xa85c4143d1d4a77f54b8e4ecc9e6d1418afea45f",
+  "consent": "{\"v\":1,\"kind\":\"message\",\"subject\":\"Front Desk\",\"body\":\"This site takes notes through this desk.\"}",
+  "gas": {
+    "mint": 300000,
+    "tapeout": 800000,
+    "open": 1500000,
+    "key": 300000,
+    "deploy": 3500000,
+    "handover": 300000,
+    "switchOn": 300000,
+    "consent": 500000,
+    "fund": 30000,
+    "withdraw": 200000,
+    "bind": 500000,
+    "chunk": 7000000
+  },
+  "test": false
+}

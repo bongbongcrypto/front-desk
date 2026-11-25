@@ -1,0 +1,156 @@
+// Unit tests of the owner console helpers (no network, no browser): selectors against values read from the live
+// dispatch and from forge, calldata layout, EIP-55, the expected balance drop of a receipt (the l1Fee term with a fake
+// receipt where it is above 0), token ids and withdrawals from receipt logs, file chunks and registry answers.
+//   node --test web/test/console.test.mjs
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  SEL, TOPICS, callData, encodeArgs, deskArgs, consentPayload, checksum, checksummedOrNull, expectedDrop, FeeUnknown,
+  mintedTokenIds, withdrawnAmount, chunksOf, CHUNK, decodeFileInfo, dynAt, bytesOf, hexOf, utf8, siteName, NETLIST,
+  XLAYER_CHAIN_BIT, sha256Hex,
+} from '../src/console-abi.js';
+import { word } from '../src/abi.js';
+import { copyProblems } from '../build.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const A = '0x10af08dc3a03076d6e58054392c357ba22873c24';
+const B = '0x536add8f30f03b69f6fbf29d425a816a0dc50106';
+
+test('selectors read from the live contracts and the TapeKit kernel', () => {
+  // bind from the DomainBinding dispatch (11-26), fileInfo and readRange as web/test/publish.py, ERC-721 standard ones
+  assert.equal(SEL.bind, '0x69e292ce');
+  assert.equal(SEL.fileInfo, '0x6c609107');
+  assert.equal(SEL.readRange, '0x15a4cae2');
+  assert.equal(SEL.ownerOf, '0x6352211e');
+  assert.equal(SEL.balanceOf721, '0x70a08231');
+  assert.equal(SEL.safeTransferFrom, '0x42842e0e');
+  assert.equal(SEL.balanceOf1155, '0x00fdd58e');
+  assert.equal(TOPICS.Transfer, '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef');
+  assert.equal(TOPICS.FileSet, '0x13b9b0f05b22c496a9d9a29e7041c56c04670dc98ab327448870f18eb07b6773');
+  assert.equal(SEL.deskCodeLength, SEL.circuitCodeLength, 'the desk and the hub name the code rule getter the same way');
+});
+
+test('calldata: static words and dynamic bytes', () => {
+  const name = utf8('4.2.12.tape');
+  const d = callData('bind', name, A, 1n);
+  assert.equal(d.slice(0, 10), '0x69e292ce');
+  const body = d.slice(10);
+  assert.equal(body.slice(0, 64), word(96n), 'string offset after three head words');
+  assert.equal(body.slice(64, 128), word(A));
+  assert.equal(body.slice(128, 192), word(1n));
+  assert.equal(body.slice(192, 256), word(BigInt(name.length)));
+  assert.equal(body.slice(256), hexOf(name).padEnd(64, '0'));
+  // two dynamic arguments: the second offset counts the first one's body
+  const two = encodeArgs([utf8('ab'), utf8('x'.repeat(33))]);
+  assert.equal(two.slice(0, 64), word(64n));
+  assert.equal(two.slice(64, 128), word(64n + 64n));
+  assert.equal(two.length / 2, 64 + 64 + 32 + 64);
+  // tape-out: the 7-byte netlist of one NAND, nIn 0, nOut 1
+  const t = callData('tapeout', NETLIST, 0n, 1n).slice(10);
+  assert.equal(t.slice(0, 64), word(96n));
+  assert.equal(t.slice(192, 256), word(7n));
+  assert.equal(t.slice(256), '0'.repeat(64));
+  assert.equal(XLAYER_CHAIN_BIT, 4n);
+});
+
+test('desk constructor words are in the constructor order', () => {
+  const w = deskArgs({ hub: A, owner: B, circuits: A, tokenId: 7n, shareBps: 2000, minPostage: 500000000000000n, rateInterval: 60, codeLength: 295, prefixLength: 242, prefix: '0x' + 'f5'.repeat(32) });
+  assert.equal(w.length, 10 * 64);
+  const at = (i) => w.slice(64 * i, 64 * i + 64);
+  assert.equal(at(0), word(A));
+  assert.equal(at(1), word(B));
+  assert.equal(at(3), word(7n));
+  assert.equal(at(4), word(2000n));
+  assert.equal(at(5), word(500000000000000n));
+  assert.equal(at(6), word(60n));
+  assert.equal(at(7), word(295n));
+  assert.equal(at(8), word(242n));
+  assert.equal(at(9), 'f5'.repeat(32));
+});
+
+test('consent payload is a public TAP-10 message', () => {
+  const p = consentPayload('{"v":1}');
+  assert.deepEqual([...p.slice(0, 4)], [0x54, 0x53, 0x02, 0x00]);
+  assert.equal(new TextDecoder().decode(p.slice(4)), '{"v":1}');
+});
+
+test('EIP-55 checksums (EIP vectors) and the visitor field', () => {
+  for (const v of ['0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed', '0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359', '0xdbF03B407c01E7cD3CBea99509d93f8DDDC8C6FB', '0xD1220A0cf47c7B9Be7A2E6BA89F429762e7b9aDb']) {
+    assert.equal(checksum(v.toLowerCase()), v);
+    assert.equal(checksummedOrNull(v), v.toLowerCase());
+    assert.equal(checksummedOrNull(v.toLowerCase()), null, 'an all-lowercase address is refused');
+  }
+  assert.equal(checksummedOrNull('0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAeD'), null, 'one wrong case is refused');
+  assert.equal(checksummedOrNull(''), null);
+});
+
+const receipt = (o) => ({ gasUsed: '0x5208', effectiveGasPrice: '0x3b9aca00', ...o });
+
+test('expected drop: value plus gasUsed x effectiveGasPrice, no l1Fee field', () => {
+  const r = expectedDrop(receipt({}), 10n);
+  assert.equal(r.gas, 21000n * 1000000000n);
+  assert.equal(r.l1, 0n);
+  assert.equal(r.drop, 10n + 21000n * 1000000000n);
+  assert.equal(expectedDrop(receipt({ l1Fee: '0x0' }), 10n).drop, 10n + 21000n * 1000000000n);
+});
+
+test('l1Fee above 0 is in the expected drop', () => {
+  const r = expectedDrop(receipt({ l1Fee: '0x2710', l1BaseFeeScalar: '0x0', daFootprintGasScalar: '0x190' }), 5n);
+  assert.equal(r.l1, 10000n);
+  assert.equal(r.drop, 5n + 21000n * 1000000000n + 10000n, 'the l1Fee of a fake receipt is part of the expected balance drop');
+});
+
+test('received amounts lower the expected drop, below zero for a withdrawal', () => {
+  const r = expectedDrop(receipt({}), 0n, 10n ** 18n);
+  assert.equal(r.drop, 21000n * 1000000000n - 10n ** 18n);
+});
+
+test('an unreadable l1Fee or a non-zero operator fee makes the fee unknown', () => {
+  assert.throws(() => expectedDrop(receipt({ l1Fee: 'abc' }), 0n), FeeUnknown);
+  assert.throws(() => expectedDrop(receipt({ operatorFeeScalar: '0x1' }), 0n), FeeUnknown);
+  assert.throws(() => expectedDrop(receipt({ operatorFeeConstant: '0x5' }), 0n), FeeUnknown);
+  assert.equal(expectedDrop(receipt({ operatorFeeScalar: '0x0', operatorFeeConstant: '0x0' }), 0n).drop, 21000n * 1000000000n);
+  assert.throws(() => expectedDrop({ gasUsed: null, effectiveGasPrice: '0x1' }, 0n), /gasUsed/);
+});
+
+const pad = (a) => '0x' + word(a);
+test('token ids minted to the owner from a tape-out receipt', () => {
+  const log = (address, from, to, id) => ({ address, topics: [TOPICS.Transfer, pad(from), pad(to), pad(BigInt(id))], data: '0x' });
+  const zero = '0x' + '0'.repeat(40);
+  const r = { logs: [log(A, zero, B, 41), log(B, zero, B, 9), log(A, B, A, 3), { address: A, topics: [TOPICS.Transfer, pad(zero), pad(B)], data: '0x' + word(5n) }] };
+  assert.deepEqual(mintedTokenIds(r, A, B), [41n], 'the processor mint to the owner, not another contract, a transfer or an ERC-20 shaped log');
+  assert.deepEqual(mintedTokenIds({}, A, B), []);
+});
+
+test('withdrawal amount is the last data word of the desk record', () => {
+  const t = '0x' + 'ab'.repeat(32);
+  const r = { logs: [{ address: A, topics: [t, '0x' + '1'.repeat(64)], data: '0x' + word(B) + word(1234n) }, { address: B, topics: [t], data: '0x' + word(9n) }] };
+  assert.equal(withdrawnAmount(r, A, t), 1234n);
+  assert.equal(withdrawnAmount({ logs: [] }, A, t), null);
+  assert.throws(() => withdrawnAmount({ logs: [r.logs[0], r.logs[0]] }, A, t), /two withdrawal records/);
+});
+
+test('file chunks and the registry answers', () => {
+  const bytes = new Uint8Array(CHUNK * 2 + 5).map((_, i) => i & 0xff);
+  const parts = chunksOf(bytes);
+  assert.deepEqual(parts.map((p) => p.length), [CHUNK, CHUNK, 5]);
+  const ct = utf8('text/html; charset=utf-8');
+  const sha = sha256Hex(bytes);
+  const info = '0x' + word(BigInt(bytes.length)) + word(160n) + sha + word(1700000000n) + word(3n) + word(BigInt(ct.length)) + hexOf(ct).padEnd(64, '0');
+  const i = decodeFileInfo(info);
+  assert.equal(i.size, BigInt(bytes.length));
+  assert.equal(i.sha256, sha);
+  assert.equal(i.chunkCount, 3n);
+  assert.equal(i.contentType, 'text/html; charset=utf-8');
+  assert.throws(() => dynAt(bytesOf('0x' + word(64n) + word(1000n)), 0), /runs past/);
+  assert.equal(siteName(41n, 12), '41.2.12.tape');
+});
+
+test('console sources and config pass the copy rules', () => {
+  for (const f of ['web/src/console.js', 'web/src/console-abi.js', 'web/src/console.html', 'web/console.config.json']) {
+    assert.deepEqual(copyProblems(fs.readFileSync(path.join(ROOT, f), 'utf8')), [], f);
+  }
+});

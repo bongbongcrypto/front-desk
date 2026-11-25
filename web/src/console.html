@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Front Desk: owner console</title>
+<meta name="description" content="The desk owner's session steps on X Layer, one wallet signature per step.">
+<style>
+:root {
+  /* tokens: the same set as the note page and the checker */
+  --canvas: #e4ddd5;
+  --sheet: #ffffff;
+  --ink: #151515;
+  --ink-2: #4f4f4f;
+  --stamp: #dd3508;
+  --red-text: #b02a06;
+  --tag: #d7cabb;
+  --rule: #4f4f4f;
+  --ok: #1d5c2e;
+  --font-ui: "Instrument Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "Fragment Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+  --radius: 8px;
+  --gap: 24px;
+}
+* { box-sizing: border-box; }
+html { background: var(--canvas); color: var(--ink); font: 16px/1.5 var(--font-ui); }
+body { margin: 0; padding: 32px 24px 64px; }
+.wrap { max-width: 1120px; margin: 0 auto; }
+h1 { font-size: clamp(28px, 4vw, 44px); line-height: 1.1; margin: 8px 0 12px; letter-spacing: -0.01em; max-width: 20ch; }
+h2 { font-size: 18px; margin: 0 0 12px; }
+h3 { font-size: 16px; margin: 0; }
+p { margin: 0 0 12px; }
+.mark { font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; font-size: 13px; margin: 0; }
+.lede { color: var(--ink-2); max-width: 64ch; }
+.test { display: inline-block; background: var(--tag); padding: 4px 10px; border-radius: var(--radius); font-size: 14px; margin-top: 8px; }
+.sheet { background: var(--sheet); border-radius: var(--radius); padding: 24px; margin-top: var(--gap); }
+.mono { font-family: var(--font-mono); overflow-wrap: anywhere; }
+label { display: block; font-weight: 600; font-size: 14px; margin: 0 0 6px; }
+label .hint { font-weight: 400; color: var(--ink-2); }
+input { width: 100%; font: inherit; font-family: var(--font-mono); font-size: 14px; color: var(--ink); background: var(--sheet); border: 1px solid var(--rule); border-radius: var(--radius); padding: 10px 12px; }
+input[type="file"] { font-family: var(--font-ui); padding: 8px; }
+input:focus, button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+button { font: inherit; font-weight: 600; cursor: pointer; border-radius: var(--radius); padding: 8px 16px; border: 1px solid var(--ink); background: var(--sheet); color: var(--ink); white-space: nowrap; }
+button.pill { background: var(--ink); color: var(--sheet); border-radius: 999px; padding: 10px 28px; }
+button:disabled { cursor: not-allowed; opacity: 0.45; }
+.status { overflow-wrap: anywhere; margin: 16px 0 0; padding: 12px 16px; background: var(--sheet); border-radius: var(--radius); border: 1px solid var(--rule); }
+.status[data-state="node-disagrees"], .status[data-state="node-unconfirmed"], .status[data-state="balance-mismatch"], .status[data-state="readback-failed"], .status[data-state="locked"], .status[data-state="sim-refused"], .status[data-state="fee-unknown"] { border-color: var(--red-text); color: var(--red-text); }
+.rows { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 20px; font-size: 14px; margin: 0; }
+.rows dt { color: var(--ink-2); }
+.rows dd { margin: 0; font-family: var(--font-mono); overflow-wrap: anywhere; }
+.fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; margin-top: 16px; }
+.actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 12px; align-items: center; }
+.steps { list-style: none; margin: 0; padding: 0; counter-reset: none; }
+.steps > li { display: grid; grid-template-columns: 40px minmax(0, 1fr) 140px auto; gap: 8px 16px; align-items: start; padding: 14px 0; }
+.steps > li + li { border-top: 1px solid var(--tag); }
+.steps .n { font-family: var(--font-mono); font-size: 14px; color: var(--ink-2); padding-top: 2px; }
+.steps .call { font-size: 13px; color: var(--ink-2); margin: 2px 0 0; }
+.steps .amt { font-size: 14px; margin: 4px 0 0; }
+.steps .line { font-size: 14px; margin: 6px 0 0; overflow-wrap: anywhere; }
+.steps .line:empty { display: none; }
+.badge { font-size: 13px; font-weight: 600; padding: 3px 0; overflow-wrap: anywhere; }
+li[data-state="done"] .badge { color: var(--ok); }
+li[data-state="ready"] .badge { color: var(--ink); }
+li[data-state="node-disagrees"] .badge, li[data-state="node-unconfirmed"] .badge, li[data-state="balance-mismatch"] .badge, li[data-state="readback-failed"] .badge, li[data-state="locked"] .badge, li[data-state="sim-refused"] .badge, li[data-state="over-cap"] .badge, li[data-state="low-balance"] .badge, li[data-state="fee-unknown"] .badge { color: var(--red-text); }
+li[data-state="node-disagrees"] .line, li[data-state="node-unconfirmed"] .line, li[data-state="balance-mismatch"] .line, li[data-state="readback-failed"] .line, li[data-state="locked"] .line, li[data-state="sim-refused"] .line, li[data-state="fee-unknown"] .line { color: var(--red-text); }
+li[data-state="waiting"] .badge, li[data-state="not-yet"] .badge, li[data-state="reading"] .badge { color: var(--ink-2); }
+.wallet { font-size: 14px; color: var(--ink-2); margin: 8px 0 0; overflow-wrap: anywhere; }
+.warn { border: 1px solid var(--red-text); color: var(--red-text); background: var(--sheet); padding: 12px 16px; border-radius: var(--radius); margin: 12px 0; }
+footer { margin-top: 48px; padding-top: 16px; border-top: 1px solid var(--rule); font-size: 13px; color: var(--ink-2); }
+footer p { overflow-wrap: anywhere; }
+[hidden] { display: none !important; }
+@media (max-width: 860px) {
+  body { padding: 20px 16px 48px; }
+  .sheet { padding: 18px; }
+  .fields { grid-template-columns: minmax(0, 1fr); }
+  .rows { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .rows dd { margin-bottom: 8px; }
+  .steps > li { grid-template-columns: 32px minmax(0, 1fr); }
+  .steps > li .badge { grid-column: 2; }
+  .steps > li button { grid-column: 2; justify-self: start; }
+}
+</style>
+<!--FD_CONFIG-->
+</head>
+<body data-ready="0" data-state="loading" data-wallet="none">
+<div class="wrap">
+<header>
+  <p class="mark">Front Desk</p>
+  <h1>Owner console</h1>
+  <p class="lede">The desk owner's session on X Layer. Each step reads the chain, checks the call with the node, and asks your wallet for one signature. Nothing is sent without your click and your signature. A failed read is shown as unknown, never as zero.</p>
+  <p id="test-label" class="test" hidden></p>
+</header>
+
+<section class="sheet" id="wallet-block">
+  <h2>Wallet</h2>
+  <div class="actions">
+    <button id="connect" class="pill" type="button">Connect wallet</button>
+    <button id="refresh" type="button" disabled>Read the chain again</button>
+  </div>
+  <dl class="rows" style="margin-top: 16px">
+    <dt>Account</dt><dd id="w-account">not connected</dd>
+    <dt>Balance</dt><dd id="w-balance">unknown</dd>
+    <dt>Cap</dt><dd id="w-cap"></dd>
+    <dt>Planned spend from here</dt><dd id="w-plan">unknown</dd>
+    <dt>Nodes</dt><dd id="w-nodes"></dd>
+  </dl>
+</section>
+
+<p id="status" class="status" role="status" aria-live="polite" data-state="loading">Reading X Layer.</p>
+
+<section class="sheet" id="session1">
+  <h2>Session 1: circuits, key, desk, switch-on</h2>
+  <div class="fields">
+    <div>
+      <label for="site-key">Site TapeSend key <span class="hint">(32-byte X25519 public key, for step 7)</span></label>
+      <input id="site-key" spellcheck="false" autocomplete="off" placeholder="0x...">
+    </div>
+    <div>
+      <label for="visitor">Visitor account <span class="hint">(checksummed address, for step 12)</span></label>
+      <input id="visitor" spellcheck="false" autocomplete="off" placeholder="0x...">
+    </div>
+  </div>
+  <ol id="steps" class="steps" style="margin-top: 16px">
+    <li id="row-desk-mint" data-state="reading"><span class="n">1</span><div><h3>Desk: buy one NAND transistor</h3><p class="call mono">transistors.mint(NAND, 1)</p><p class="amt mono" id="amt-desk-mint">mintPrice + protocolFee</p><p class="line" id="line-desk-mint"></p></div><span class="badge" id="badge-desk-mint">reading</span><button id="go-desk-mint" type="button" disabled>Buy</button></li>
+    <li id="row-desk-tapeout" data-state="reading"><span class="n">2</span><div><h3>Desk: tape out</h3><p class="call mono">processor.tapeout(0x00000000000000, 0, 1)</p><p class="amt mono" id="amt-desk-tapeout">TAPEOUT_FEE</p><p class="line" id="line-desk-tapeout"></p></div><span class="badge" id="badge-desk-tapeout">reading</span><button id="go-desk-tapeout" type="button" disabled>Tape out</button></li>
+    <li id="row-desk-open" data-state="reading"><span class="n">3</span><div><h3>Desk: open the container</h3><p class="call mono">opener.open(processor, deskId)</p><p class="amt mono" id="amt-desk-open">FEE</p><p class="line" id="line-desk-open"></p></div><span class="badge" id="badge-desk-open">reading</span><button id="go-desk-open" type="button" disabled>Open</button></li>
+    <li id="row-site-mint" data-state="reading"><span class="n">4</span><div><h3>Site: buy one NAND transistor</h3><p class="call mono">transistors.mint(NAND, 1)</p><p class="amt mono" id="amt-site-mint">mintPrice + protocolFee</p><p class="line" id="line-site-mint"></p></div><span class="badge" id="badge-site-mint">reading</span><button id="go-site-mint" type="button" disabled>Buy</button></li>
+    <li id="row-site-tapeout" data-state="reading"><span class="n">5</span><div><h3>Site: tape out</h3><p class="call mono">processor.tapeout(0x00000000000000, 0, 1)</p><p class="amt mono" id="amt-site-tapeout">TAPEOUT_FEE</p><p class="line" id="line-site-tapeout"></p></div><span class="badge" id="badge-site-tapeout">reading</span><button id="go-site-tapeout" type="button" disabled>Tape out</button></li>
+    <li id="row-site-open" data-state="reading"><span class="n">6</span><div><h3>Site: open the container</h3><p class="call mono">opener.open(processor, siteId)</p><p class="amt mono" id="amt-site-open">FEE</p><p class="line" id="line-site-open"></p></div><span class="badge" id="badge-site-open">reading</span><button id="go-site-open" type="button" disabled>Open</button></li>
+    <li id="row-site-key" data-state="reading"><span class="n">7</span><div><h3>Publish the site key</h3><p class="call mono">hub.publishKey(processor, siteId, 1, 0, key, 1 &lt;&lt; 2)</p><p class="amt mono" id="amt-site-key">0 OKB</p><p class="line" id="line-site-key"></p></div><span class="badge" id="badge-site-key">reading</span><button id="go-site-key" type="button" disabled>Publish key</button></li>
+    <li id="row-deploy" data-state="reading"><span class="n">8</span><div><h3>Deploy the desk</h3><p class="call mono">creation code and 10 constructor words</p><p class="amt mono" id="amt-deploy">0 OKB</p><p class="line" id="line-deploy"></p></div><span class="badge" id="badge-deploy">reading</span><button id="go-deploy" type="button" disabled>Deploy</button></li>
+    <li id="row-handover" data-state="reading"><span class="n">9</span><div><h3>Hand the desk circuit to the desk</h3><p class="call mono">processor.safeTransferFrom(owner, desk, deskId)</p><p class="amt mono" id="amt-handover">0 OKB</p><p class="line" id="line-handover">Undone by the desk owner's retire(to) alone, which ends that desk.</p></div><span class="badge" id="badge-handover">reading</span><button id="go-handover" type="button" disabled>Hand over</button></li>
+    <li id="row-switch-on" data-state="reading"><span class="n">10</span><div><h3>Switch the demo site on</h3><p class="call mono">desk.switchOn(processor, siteId, floor)</p><p class="amt mono" id="amt-switch-on">0 OKB</p><p class="line" id="line-switch-on"></p></div><span class="badge" id="badge-switch-on">reading</span><button id="go-switch-on" type="button" disabled>Switch on</button></li>
+    <li id="row-consent" data-state="reading"><span class="n">11</span><div><h3>Consent message, site to desk</h3><p class="call mono">hub.send(processor, siteId, desk.deskEndpoint(), 0x0, 0x54530200 + JSON)</p><p class="amt mono" id="amt-consent">0 OKB</p><p class="line" id="line-consent"></p></div><span class="badge" id="badge-consent">reading</span><button id="go-consent" type="button" disabled>Send consent</button></li>
+    <li id="row-fund" data-state="reading"><span class="n">12</span><div><h3>Fund the visitor account</h3><p class="call mono">plain transfer of 2 x postage</p><p class="amt mono" id="amt-fund">2 x postage</p><p class="line" id="line-fund"></p></div><span class="badge" id="badge-fund">reading</span><button id="go-fund" type="button" disabled>Fund</button></li>
+    <li id="row-note" data-state="reading"><span class="n">13</span><div><h3>Note from the visitor</h3><p class="call mono">desk.submit(site, ref, payload, siteKey), sent from the note page</p><p class="amt mono" id="amt-note">postage</p><p class="line" id="line-note"></p></div><span class="badge" id="badge-note">reading</span></li>
+    <li id="row-withdraw-site" data-state="reading"><span class="n">14</span><div><h3>Withdraw the site share</h3><p class="call mono">desk.withdrawSite(site, owner)</p><p class="amt mono" id="amt-withdraw-site">0 OKB</p><p class="line" id="line-withdraw-site"></p></div><span class="badge" id="badge-withdraw-site">reading</span><button id="go-withdraw-site" type="button" disabled>Withdraw</button></li>
+    <li id="row-withdraw-desk" data-state="reading"><span class="n">15</span><div><h3>Withdraw the desk share</h3><p class="call mono">desk.withdrawDesk(owner)</p><p class="amt mono" id="amt-withdraw-desk">0 OKB</p><p class="line" id="line-withdraw-desk"></p></div><span class="badge" id="badge-withdraw-desk">reading</span><button id="go-withdraw-desk" type="button" disabled>Withdraw</button></li>
+  </ol>
+</section>
+
+<section class="sheet" id="session2">
+  <h2>Session 2: gateway name and site files</h2>
+  <ol class="steps">
+    <li id="row-bind" data-state="reading"><span class="n">B</span><div><h3>Bind the gateway name</h3><p class="call mono" id="bind-call">binding.bind(name, container, months)</p><p class="amt mono" id="amt-bind">months x monthlyFee</p><p class="line" id="line-bind"></p></div><span class="badge" id="badge-bind">reading</span><button id="go-bind" type="button" disabled>Bind</button></li>
+    <li id="row-file" data-state="reading"><span class="n">F</span><div><h3>Publish a site file</h3><p class="call mono" id="file-call">registry.putFile, then appendChunk per 24,000 bytes</p><p class="amt mono" id="amt-file">0 OKB per chunk</p><p class="line" id="line-file"></p></div><span class="badge" id="badge-file">reading</span><button id="go-file" type="button" disabled>Send chunk</button></li>
+  </ol>
+  <div class="fields">
+    <div>
+      <label for="months">Months <span class="hint">(1 to 120)</span></label>
+      <input id="months" inputmode="numeric" spellcheck="false" autocomplete="off" value="1">
+    </div>
+    <div>
+      <label for="file-pick">File for index.html <span class="hint">(the built page)</span></label>
+      <input id="file-pick" type="file">
+    </div>
+    <div>
+      <label for="file-sha">Its sha256 from the build log <span class="hint">(64 hex digits)</span></label>
+      <input id="file-sha" spellcheck="false" autocomplete="off">
+    </div>
+    <div>
+      <label for="paste">Recover a step <span class="hint">(paste a transaction hash, or a circuit token id)</span></label>
+      <input id="paste" spellcheck="false" autocomplete="off">
+      <div class="actions"><button id="paste-use" type="button" disabled>Use it</button></div>
+    </div>
+  </div>
+  <p id="file-line" class="wallet"></p>
+</section>
+
+<footer>
+  <p id="foot-addresses"></p>
+  <p>This console is served from the project's own pages and never from the gateway. It keeps transaction hashes in this browser's storage and nothing else. Every transaction is one click and one signature in your wallet.</p>
+</footer>
+</div>
+<p id="boot-error" class="warn" hidden></p>
+<!--FD_CODE-->
+<script type="module">
+// Loader: the console code ships as one gzip block (built in CI, sha256 in the build log). Each module becomes a blob
+// URL, dependencies before dependents, and the entry module starts the console.
+const fail = (msg) => { const e = document.getElementById('boot-error'); e.textContent = msg; e.hidden = false; document.body.dataset.state = 'boot-error'; };
+try {
+  if (typeof DecompressionStream === 'undefined') throw new Error('This browser cannot unpack the console code. Use a current browser.');
+  const b64 = document.getElementById('fd-code').textContent.trim();
+  const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  const text = await new Response(new Blob([bin]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+  const pack = JSON.parse(text);
+  const urls = {};
+  for (const id of pack.order) {
+    const src = pack.code[id].replace(/(["'])fd:(\d+)\1/g, (m, q, n) => {
+      if (!urls[n]) throw new Error('module order is broken');
+      return q + urls[n] + q;
+    });
+    urls[id] = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+  }
+  await import(urls[pack.entry]);
+} catch (e) {
+  fail('The console code did not start: ' + (e && e.message ? e.message : String(e)));
+}
+</script>
+</body>
+</html>

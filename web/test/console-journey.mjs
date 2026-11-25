@@ -1,0 +1,841 @@
+// Owner console journey in headless Chrome against an anvil fork of X Layer (GitHub Actions only, no npm packages).
+// - serves the built console on 127.0.0.1, and each mutant build at /m/<id>;
+// - reroutes the console's two RPC hosts to anvil with CDP request interception; a probe can make one host lie, answer
+//   what cannot be read, revert, or not answer;
+// - injects an EIP-1193 / EIP-6963 test wallet that forwards to anvil for a throwaway owner account (anvil
+//   impersonates it; no key exists), funded with exactly the cap;
+// - session 1: the 14 console transactions in the brief's order, the visitor's note (transaction 13) sent by this
+//   harness, every red probe with its mutant run first inside an anvil snapshot, then the real console;
+// - session 2 on the same fork: the gateway name, the built page published chunk by chunk, then replaced;
+// - every check is read from anvil directly and logged on its own line; screenshots at 1280 and 390 with script-free
+//   DOM snapshots.
+// A failing check prints "CONSOLE FAIL [name]" and the run exits 1.
+//   PAGE=web/dist/console.html MUTANTS=web/dist/console-mutants SESSION1=k1/out/session1.json \
+//   ARTIFACT=out/FrontDesk.sol/FrontDesk.json FILE_A=web/dist/index.html FILE_B=web/dist/test-replace/index.html \
+//   OUT=web/test/out/console node web/test/console-journey.mjs
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { keccak_256 } from '@noble/hashes/sha3.js';
+import * as abi from '../src/abi.js';
+import { publicKeyOf, toHex } from '../seal.js';
+import { SEL, TOPICS, callData, checksum, utf8, hexOf, bytesOf, decodeFileInfo, dynAt, siteName, mintedTokenIds, sha256Hex } from '../src/console-abi.js';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(here, '..', '..');
+const env = (k, d) => process.env[k] ?? d;
+const PAGE = path.resolve(env('PAGE', path.join(ROOT, 'web', 'dist', 'console.html')));
+const MUTANTS = path.resolve(env('MUTANTS', path.join(ROOT, 'web', 'dist', 'console-mutants')));
+const OUT = path.resolve(env('OUT', path.join(here, 'out', 'console')));
+// session1.json numbers of 16 digits or more are read as text, so no wei amount goes through a float
+const S1 = JSON.parse(fs.readFileSync(path.resolve(env('SESSION1', path.join(ROOT, 'k1', 'out', 'session1.json'))), 'utf8').replace(/:(\s*)(\d{16,})/g, ':$1"$2"'));
+const ARTIFACT = JSON.parse(fs.readFileSync(path.resolve(env('ARTIFACT', path.join(ROOT, 'out', 'FrontDesk.sol', 'FrontDesk.json'))), 'utf8'));
+const FILE_A = path.resolve(env('FILE_A', path.join(ROOT, 'web', 'dist', 'index.html')));
+const FILE_B = path.resolve(env('FILE_B', path.join(ROOT, 'web', 'dist', 'test-replace', 'index.html')));
+const ANVIL = env('ANVIL', 'http://127.0.0.1:8545');
+const CHROME = env('CHROME', 'google-chrome');
+const PORT = Number(env('PAGE_PORT', 8081));
+fs.mkdirSync(OUT, { recursive: true });
+
+const RPC_HOSTS = ['https://rpc.xlayer.tech/', 'https://xlayerrpc.okx.com/'];
+const XL = 'rpc.xlayer.tech';
+const OKX = 'xlayerrpc.okx.com';
+const lower = (s) => String(s).toLowerCase();
+const files = { console: path.join(OUT, 'console.log'), rpc: path.join(OUT, 'rpc.log'), checks: path.join(OUT, 'checks.log') };
+for (const f of Object.values(files)) fs.writeFileSync(f, '');
+const append = (f, line) => fs.appendFileSync(f, line + '\n');
+const log = (line) => {
+  console.log('[console] ' + line);
+  append(files.checks, line);
+};
+const pageHtml = fs.readFileSync(PAGE, 'utf8');
+const CFG = JSON.parse(/<script type="application\/json" id="fd-config">([^<]*)<\/script>/.exec(pageHtml)[1]);
+const P = CFG.processor;
+
+// ------------------------------------------------------------------ anvil
+
+let rid = 1;
+async function anvilRaw(method, params = []) {
+  const r = await fetch(ANVIL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: rid++, method, params }) });
+  return r.json();
+}
+async function anvil(method, params = []) {
+  const j = await anvilRaw(method, params);
+  if (j.error) throw new Error(`${method}: ${JSON.stringify(j.error)}`);
+  return j.result;
+}
+const call = (to, data) => anvil('eth_call', [{ to, data }, 'latest']);
+const uintAt = async (to, data) => abi.decode.uint(await call(to, data));
+const addrAt = async (to, data) => lower(abi.decode.address(await call(to, data)));
+const boolAt = async (to, data) => abi.decode.bool(await call(to, data));
+const balance = async (a, block = 'latest') => BigInt(await anvil('eth_getBalance', [a, block]));
+const addressOf = (label) => '0x' + hexOf(keccak_256(utf8(label))).slice(-40);
+
+// ------------------------------------------------------------------ the console server
+
+const mutantIds = fs.existsSync(MUTANTS) ? fs.readdirSync(MUTANTS).filter((n) => n.endsWith('.html')).map((n) => n.slice(0, -5)) : [];
+const server = http.createServer((req, res) => {
+  const send = (bytes) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff' });
+    res.end(bytes);
+  };
+  if (req.method === 'GET' && (req.url === '/' || req.url === '/console.html')) return send(pageHtml);
+  const m = /^\/m\/([a-z0-9-]+)$/.exec(req.url);
+  if (req.method === 'GET' && m && mutantIds.includes(m[1])) return send(fs.readFileSync(path.join(MUTANTS, m[1] + '.html')));
+  res.writeHead(404).end();
+});
+await new Promise((r) => server.listen(PORT, '127.0.0.1', r));
+
+// ------------------------------------------------------------------ Chrome and CDP
+
+const profile = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP ?? '/tmp', 'chrome-console-'));
+const chrome = spawn(CHROME, [
+  '--headless=new', '--remote-debugging-port=9223', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
+  '--no-sandbox', '--disable-gpu', '--remote-allow-origins=*', '--disable-extensions', 'about:blank',
+], { stdio: ['ignore', 'ignore', fs.openSync(path.join(OUT, 'chrome.log'), 'w')] });
+let wsUrl = null;
+for (let i = 0; i < 100 && !wsUrl; i++) {
+  try {
+    wsUrl = (await (await fetch('http://127.0.0.1:9223/json/version')).json()).webSocketDebuggerUrl;
+  } catch {
+    await new Promise((r) => setTimeout(r, 200));
+  }
+}
+if (!wsUrl) {
+  console.error('CONSOLE FAIL [setup]: Chrome did not open its debugging port');
+  process.exit(1);
+}
+const ws = new WebSocket(wsUrl);
+await new Promise((res, rej) => {
+  ws.onopen = res;
+  ws.onerror = rej;
+});
+let cid = 1;
+const pending = new Map();
+const handlers = new Map();
+ws.onmessage = (ev) => {
+  const m = JSON.parse(ev.data);
+  if (m.id && pending.has(m.id)) {
+    const { res, rej } = pending.get(m.id);
+    pending.delete(m.id);
+    if (m.error) rej(new Error(`${m.error.message} ${m.error.data ?? ''}`));
+    else res(m.result);
+  } else if (m.method && handlers.has(m.method)) {
+    for (const h of handlers.get(m.method)) Promise.resolve(h(m.params, m.sessionId)).catch((e) => append(files.console, `HANDLER ERROR ${m.method}: ${e.message}`));
+  }
+};
+const cdp = (method, params = {}, sessionId) => new Promise((res, rej) => {
+  const id = cid++;
+  pending.set(id, { res, rej });
+  ws.send(JSON.stringify({ id, method, params, sessionId }));
+});
+const on = (method, fn) => handlers.set(method, [...(handlers.get(method) ?? []), fn]);
+const { targetId } = await cdp('Target.createTarget', { url: 'about:blank' });
+const { sessionId } = await cdp('Target.attachToTarget', { targetId, flatten: true });
+const s = (method, params) => cdp(method, params, sessionId);
+
+const pageErrors = [];
+on('Runtime.consoleAPICalled', (p) => append(files.console, `console.${p.type}: ${p.args.map((a) => a.value ?? a.description ?? '').join(' ')}`));
+on('Runtime.exceptionThrown', (p) => {
+  const t = `EXCEPTION ${p.exceptionDetails.text} ${p.exceptionDetails.exception?.description ?? ''}`;
+  pageErrors.push(t);
+  append(files.console, t);
+});
+
+// edit(method, req, json, host) rewrites a node's answer; down(method, req, host) makes a node not answer: 'refused'
+// (network error), 'bad-json' or 'wrong-chain' (answers chain 0x1). Both are cleared after every probe run.
+const net = { edit: null, down: null, methods: 0 };
+const resetNet = () => Object.assign(net, { edit: null, down: null });
+const CORS = [
+  { name: 'access-control-allow-origin', value: '*' },
+  { name: 'access-control-allow-methods', value: 'POST' },
+  { name: 'access-control-allow-headers', value: 'content-type' },
+];
+const JSON_HEADERS = [{ name: 'content-type', value: 'application/json' }, ...CORS];
+on('Fetch.requestPaused', async (p) => {
+  const { requestId, request } = p;
+  const host = new URL(request.url).host;
+  if (request.method === 'OPTIONS') {
+    const mode = net.down ? net.down('OPTIONS', null, host) : null;
+    if (mode === 'refused') {
+      append(files.rpc, `SILENCED (refused) ${host} OPTIONS`);
+      return s('Fetch.failRequest', { requestId, errorReason: 'ConnectionRefused' });
+    }
+    return s('Fetch.fulfillRequest', { requestId, responseCode: 204, responseHeaders: CORS });
+  }
+  let body = request.postData;
+  if (body === undefined && request.hasPostData) body = (await s('Fetch.getRequestPostData', { requestId })).postData;
+  let req = null;
+  try {
+    req = JSON.parse(body);
+  } catch {}
+  const method = req?.method ?? '?';
+  net.methods++;
+  const mode = net.down ? net.down(method, req, host) : null;
+  if (mode) {
+    append(files.rpc, `SILENCED (${mode}) ${host} ${method} ${String(req?.params?.[0]?.data ?? '').slice(0, 10)}`);
+    if (mode === 'refused') return s('Fetch.failRequest', { requestId, errorReason: 'ConnectionRefused' });
+    const out = mode === 'wrong-chain' ? JSON.stringify({ jsonrpc: '2.0', id: req?.id ?? null, result: '0x1' }) : '{"jsonrpc":"2.0","id":';
+    return s('Fetch.fulfillRequest', { requestId, responseCode: 200, responseHeaders: JSON_HEADERS, body: Buffer.from(out).toString('base64') });
+  }
+  const r = await fetch(ANVIL, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+  let text = await r.text();
+  if (net.edit) {
+    try {
+      const out = net.edit(method, req, JSON.parse(text), host);
+      if (out) {
+        text = JSON.stringify(out);
+        append(files.rpc, `EDITED ${host} ${method} -> ${text.slice(0, 200)}`);
+      }
+    } catch (e) {
+      append(files.rpc, `edit hook error: ${e.message}`);
+    }
+  }
+  append(files.rpc, `${host} ${method} ${String(req?.params?.[0]?.data ?? '').slice(0, 10)} -> ${text.slice(0, 160)}`);
+  return s('Fetch.fulfillRequest', { requestId, responseCode: 200, responseHeaders: JSON_HEADERS, body: Buffer.from(text).toString('base64') });
+});
+await s('Page.enable');
+await s('Runtime.enable');
+await s('DOM.enable');
+await s('Fetch.enable', { patterns: RPC_HOSTS.map((u) => ({ urlPattern: u + '*', requestStage: 'Request' })) });
+
+// the test wallet: one account, chain 196; window.__fdRejectSend refuses every send, __fdAddWei adds wei to the next
+// send's value, __fdSwapCtor swaps constructor words 4 and 6 of a creation transaction; __fdWallet lists the methods
+function shim(account) {
+  return `(() => {
+  const ACCOUNT = ${JSON.stringify(lower(account))};
+  let id = 1;
+  const rpc = async (method, params) => {
+    const r = await fetch('https://rpc.xlayer.tech', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: id++, method, params: params || [] }) });
+    const j = await r.json();
+    if (j.error) { const e = new Error(j.error.message); e.code = j.error.code; e.data = j.error.data; throw e; }
+    return j.result;
+  };
+  const provider = {
+    isFrontDeskTest: true,
+    async request({ method, params }) {
+      (window.__fdWallet = window.__fdWallet || []).push(method);
+      if (method === 'eth_requestAccounts' || method === 'eth_accounts') return [window.__fdAccount || ACCOUNT];
+      if (method === 'eth_chainId') return window.__fdChainId || '0xc4';
+      if (method === 'wallet_switchEthereumChain') return null;
+      if (method === 'eth_sendTransaction') {
+        const tx = Object.assign({}, params[0]);
+        if (window.__fdRejectSend) { const e = new Error('User rejected the request.'); e.code = 4001; throw e; }
+        if (window.__fdAddWei) { tx.value = '0x' + (BigInt(tx.value || '0x0') + BigInt(window.__fdAddWei)).toString(16); window.__fdAddWei = 0; }
+        if (window.__fdSwapCtor && !tx.to) {
+          const d = String(tx.data);
+          const tail = d.slice(-640);
+          const w = [];
+          for (let i = 0; i < 10; i++) w.push(tail.slice(64 * i, 64 * i + 64));
+          const t = w[4]; w[4] = w[6]; w[6] = t;
+          tx.data = d.slice(0, -640) + w.join('');
+          window.__fdSwapCtor = false;
+        }
+        window.__fdSentValue = tx.value;
+        return rpc(method, [tx]);
+      }
+      return rpc(method, params);
+    },
+    on() {}, removeListener() {},
+  };
+  const info = Object.freeze({ uuid: '5f1c2d3e-0000-4000-8000-00000000c0de', name: 'Test wallet (CI fork)', icon: 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22/%3E', rdns: 'ci.frontdesk.console' });
+  const announce = () => window.dispatchEvent(new CustomEvent('eip6963:announceProvider', { detail: Object.freeze({ info, provider }) }));
+  window.addEventListener('eip6963:requestProvider', announce);
+  announce();
+})();`;
+}
+
+async function ev(expression) {
+  const r = await s('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+  if (r.exceptionDetails) throw new Error(`evaluate: ${r.exceptionDetails.exception?.description ?? r.exceptionDetails.text}`);
+  return r.result.value;
+}
+async function waitFor(expression, ms, what) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    try {
+      const v = await ev(expression);
+      if (v) return v;
+    } catch {}
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  const st = await ev(`document.getElementById('status').dataset.state + ': ' + document.getElementById('status').textContent`).catch(() => 'unknown');
+  throw new Error(`${what} (console status ${st})`);
+}
+const fill = (id, value) => ev(`(() => { const e = document.getElementById(${JSON.stringify(id)}); e.value = ${JSON.stringify(value)}; e.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+
+// ------------------------------------------------------------------ accounts and inputs
+
+const OWNER = addressOf('front-desk/console/owner');
+const VISITOR = addressOf('front-desk/console/visitor');
+const SITE_KEY = lower(toHex(publicKeyOf(sha256(utf8('front-desk/console/site-key')))));
+const CAP = 350000000000000000n;
+const STORE_KEY = `front-desk-console/196/${OWNER}`;
+
+await s('Page.addScriptToEvaluateOnNewDocument', { source: shim(OWNER) });
+await s('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+
+async function open(urlPath = '/') {
+  // the old document is marked first, so the wait below cannot read its ready flag
+  await ev(`document.body && (document.body.dataset.ready = "old"); true`).catch(() => {});
+  await s('Page.navigate', { url: `http://127.0.0.1:${PORT}${urlPath}` });
+  await waitFor(`document.body && document.body.dataset.ready === '1'`, 60000, `console at ${urlPath} did not finish loading`);
+  const boot = await ev(`document.body.dataset.state`);
+  if (boot === 'boot-error') throw new Error(`console at ${urlPath} did not start: ${await ev(`document.getElementById('boot-error').textContent`)}`);
+  await ev(`document.getElementById('connect').click(); true`);
+  await waitFor(`document.body.dataset.wallet === 'connected' && document.body.dataset.busy === '0' && ['connected', 'locked'].includes(document.getElementById('status').dataset.state)`, 90000, `console at ${urlPath} did not connect`);
+  await fill('site-key', SITE_KEY);
+  await fill('visitor', checksum(VISITOR));
+}
+const getStore = () => ev(`localStorage.getItem(${JSON.stringify(STORE_KEY)})`);
+const setStore = (v) => ev(`(() => { localStorage.clear(); const v = ${JSON.stringify(v)}; if (v !== null) localStorage.setItem(${JSON.stringify(STORE_KEY)}, v); return true; })()`);
+const hashes = async () => JSON.parse((await getStore()) || '[]');
+
+async function outcome(id) {
+  return ev(`(() => { const r = document.getElementById('row-${id}'); const asked = (window.__fdWallet || []).includes('eth_sendTransaction'); return 'ended in ' + r.dataset.state + '; eth_sendTransaction was ' + (asked ? '' : 'not ') + 'requested; ' + document.getElementById('line-${id}').textContent; })()`);
+}
+async function clickStep(id, force = false) {
+  await ev(`window.__fdWallet = []; true`);
+  const r = await ev(`(() => { const b = document.getElementById('go-${id}'); if (b.disabled && !${force}) return 'disabled'; b.disabled = false; b.click(); return 'clicked'; })()`);
+  if (r !== 'clicked') throw new Error(`step ${id}: the button is disabled (${await outcome(id)})`);
+  await waitFor(`document.body.dataset.busy === '0'`, 300000, `step ${id} did not end`);
+  return outcome(id);
+}
+
+const shotsTaken = [];
+const SNAPSHOT = `(() => {
+  const root = document.documentElement.cloneNode(true);
+  const live = [...document.querySelectorAll('input')];
+  const copy = [...root.querySelectorAll('input')];
+  live.forEach((el, i) => { if (copy[i] && el.type !== 'file') copy[i].setAttribute('value', el.value); });
+  for (const el of root.querySelectorAll('script')) el.remove();
+  for (const el of [root, ...root.querySelectorAll('*')]) for (const a of [...el.attributes]) if (/^on/i.test(a.name)) el.removeAttribute(a.name);
+  return '<!doctype html>' + String.fromCharCode(10) + root.outerHTML;
+})()`;
+async function shot(name) {
+  for (const [w, h, dpr, mobile] of [[1280, 900, 1, false], [390, 844, 2, true]]) {
+    await s('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: dpr, mobile });
+    await new Promise((r) => setTimeout(r, 400));
+    const m = await s('Page.getLayoutMetrics');
+    const size = m.cssContentSize ?? m.contentSize;
+    const shotRes = await s('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true, clip: { x: 0, y: 0, width: w, height: Math.ceil(size.height), scale: 1 } });
+    fs.writeFileSync(path.join(OUT, `${name}-${w}.png`), Buffer.from(shotRes.data, 'base64'));
+    fs.writeFileSync(path.join(OUT, `snap-${name}-${w}.html`), await ev(SNAPSHOT));
+    shotsTaken.push(`${name}-${w}.png`);
+  }
+  await s('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+}
+
+// ------------------------------------------------------------------ checks
+
+const results = [];
+let failed = null;
+async function check(name, fn) {
+  if (failed) {
+    results.push({ name, result: 'not run' });
+    return null;
+  }
+  try {
+    const detail = await fn();
+    results.push({ name, result: 'pass', detail: detail ?? '' });
+    log(`pass [${name}] ${detail ?? ''}`);
+    return detail;
+  } catch (e) {
+    failed = name;
+    results.push({ name, result: 'fail', detail: e.message });
+    console.error(`CONSOLE FAIL [${name}]: ${e.message}`);
+    try {
+      fs.writeFileSync(path.join(OUT, `fail-${name}.txt`), await ev('document.body.innerText'));
+    } catch {}
+    return null;
+  }
+}
+const must = (c, msg) => {
+  if (!c) throw new Error(msg);
+};
+const STEP_NO = { 'desk-mint': 1, 'desk-tapeout': 2, 'desk-open': 3, 'site-mint': 4, 'site-tapeout': 5, 'site-open': 6, 'site-key': 7, deploy: 8, handover: 9, 'switch-on': 10, consent: 11, fund: 12, 'withdraw-site': 14, 'withdraw-desk': 15 };
+const doStep = (id) => check(`step ${STEP_NO[id] ?? id} ${id}`, async () => {
+  const out = await clickStep(id);
+  must(/^ended in done; eth_sendTransaction was requested; /.test(out), out);
+  return out.replace(/^ended in done; eth_sendTransaction was requested; /, '');
+});
+
+// ------------------------------------------------------------------ red probes
+
+// Each probe runs twice. Red: the mutant build that takes out the probe's guard, inside an anvil snapshot that is
+// reverted after, must end as `caught` says (and not as `pass` says). Green: the real console must end as `pass` says.
+// A probe with keep leaves its green run on the fork (it is that step of the session); the others are reverted.
+const reject = () => ev(`window.__fdRejectSend = true; true`);
+const isCall = (req, data, to) => req && req.method === 'eth_call' && lower(req.params?.[0]?.data ?? '') === data && (!to || lower(req.params?.[0]?.to ?? '') === to);
+const PROTOCOL_FEE = SEL.protocolFee;
+const MINT_PRICE = SEL.mintPrice;
+let transistors = null;
+const forgedFee = (host) => (method, req, json, h) => {
+  if (h !== host || !isCall(req, PROTOCOL_FEE, transistors)) return null;
+  return { ...json, result: '0x' + abi.word(abi.decode.uint(json.result) * 2n) };
+};
+const ctx = {};
+const PROBES = {
+  'fee-one-wei-over': {
+    mutant: 'balance', caught: /^ended in done; eth_sendTransaction was requested/,
+    pass: /^ended in balance-mismatch; eth_sendTransaction was requested; The balance fell by .* \(\d+ wei\) .*but this transaction accounts for/,
+    run: async () => {
+      await ev(`window.__fdAddWei = 1; true`);
+      return clickStep('desk-mint');
+    },
+  },
+  'node-fee-forged': {
+    mutant: 'node-value', caught: /^ended in rejected; eth_sendTransaction was requested/,
+    pass: /^ended in node-disagrees; eth_sendTransaction was not requested; xlayerrpc\.okx\.com reports protocolFee /,
+    run: async () => {
+      await reject();
+      net.edit = forgedFee(OKX);
+      return clickStep('desk-mint');
+    },
+  },
+  'node-unreadable': {
+    // rpc.xlayer.tech is kept silent on the node check, so an honest node cannot mask the removed guard
+    mutant: 'node-unreadable', caught: /^ended in rejected; eth_sendTransaction was requested/,
+    pass: /^ended in node-disagrees; eth_sendTransaction was not requested; xlayerrpc\.okx\.com reports an answer that could not be read/,
+    run: async () => {
+      await reject();
+      net.down = (m, req, h) => (h === XL && m === 'eth_chainId' ? 'refused' : null);
+      net.edit = (m, req, json, h) => (h === OKX && isCall(req, PROTOCOL_FEE, transistors) ? { ...json, result: '0x1234' } : null);
+      return clickStep('desk-mint');
+    },
+  },
+  'node-revert': {
+    mutant: 'node-revert', caught: /^ended in rejected; eth_sendTransaction was requested/,
+    pass: /^ended in node-disagrees; eth_sendTransaction was not requested; xlayerrpc\.okx\.com reports a refusal to answer/,
+    run: async () => {
+      await reject();
+      net.down = (m, req, h) => (h === XL && m === 'eth_chainId' ? 'refused' : null);
+      net.edit = (m, req, json, h) => (h === OKX && isCall(req, PROTOCOL_FEE, transistors) ? { jsonrpc: '2.0', id: json.id, error: { code: 3, message: 'execution reverted', data: '0x' } } : null);
+      return clickStep('desk-mint');
+    },
+  },
+  'node-disagree-silent': {
+    mutant: 'disagree-silent', caught: /^ended in rejected; eth_sendTransaction was requested/,
+    pass: /^ended in node-disagrees; eth_sendTransaction was not requested; xlayerrpc\.okx\.com reports protocolFee /,
+    run: async () => {
+      await reject();
+      net.edit = forgedFee(OKX);
+      net.down = (m, req, h) => (h === OKX && isCall(req, MINT_PRICE, transistors) ? 'refused' : null);
+      return clickStep('desk-mint');
+    },
+  },
+  'node-all-silent': {
+    mutant: 'zero', caught: /^ended in rejected; eth_sendTransaction was requested/,
+    pass: /^ended in node-unconfirmed; eth_sendTransaction was not requested; No X Layer node confirmed this step/,
+    run: async () => {
+      await reject();
+      net.down = (m, req, h) => (m === 'eth_chainId' ? (h === XL ? 'wrong-chain' : 'bad-json') : null);
+      return clickStep('desk-mint');
+    },
+  },
+  'node-one-silent': {
+    mutant: 'silent-blocks', caught: /^ended in node-unconfirmed; eth_sendTransaction was not requested/, keep: true,
+    pass: /^ended in done; eth_sendTransaction was requested; Checked on 1 of 2 nodes; xlayerrpc\.okx\.com did not answer\. Paid /,
+    run: async () => {
+      net.down = (m, req, h) => (h === OKX ? 'refused' : null);
+      return clickStep('desk-mint');
+    },
+  },
+  'second-click-mint': {
+    mutant: 'held', caught: /^ended in rejected; eth_sendTransaction was requested/,
+    pass: /^ended in already-done; eth_sendTransaction was not requested; This account holds a NAND transistor for the desk circuit/,
+    run: async () => {
+      await reject();
+      return clickStep('desk-mint', true);
+    },
+  },
+  'sim-refused': {
+    mutant: 'sim', caught: /^ended in rejected; eth_sendTransaction was requested/,
+    pass: /^ended in sim-refused; eth_sendTransaction was not requested; The node refused this call/,
+    run: async () => {
+      await reject();
+      net.edit = (m, req, json) => (m === 'eth_call' && req.params?.[0]?.from && String(req.params[0].data).startsWith(SEL.tapeout) ? { jsonrpc: '2.0', id: json.id, error: { code: 3, message: 'execution reverted', data: '0x1da42b26' } } : null);
+      return clickStep('desk-tapeout');
+    },
+  },
+  'storage-cleared': {
+    mutant: 'lock', caught: /^ended in rejected; eth_sendTransaction was requested/, keep: true,
+    pass: /^ended in locked; eth_sendTransaction was not requested; This account holds 1 circuit of this processor and the saved transactions explain 0\..*; after pasting the tape-out hash: unlocked, step 1 done; after pasting the purchase hash: 2 hashes saved$/,
+    run: async (mutant, url) => {
+      const saved = await hashes();
+      await setStore(null);
+      await open(url);
+      if (mutant) await reject();
+      let out = await clickStep('desk-mint', true);
+      if (mutant) return out;
+      await shot('s1-locked');
+      const kindOf = async (h) => {
+        const tx = await anvil('eth_getTransactionByHash', [h]);
+        return lower(tx.input).slice(0, 10);
+      };
+      const byKind = {};
+      for (const h of saved) byKind[await kindOf(h)] = h;
+      await fill('paste', byKind[SEL.tapeout]);
+      await ev(`document.getElementById('paste-use').click(); true`);
+      await waitFor(`document.body.dataset.busy === '0' && document.getElementById('status').dataset.state !== 'checking'`, 60000, 'paste did not end');
+      const unlocked = (await ev(`document.body.dataset.locked`)) === '0' && (await ev(`document.getElementById('status').dataset.state`)) === 'paste-ok';
+      const d1 = await ev(`document.getElementById('row-desk-mint').dataset.state`);
+      out += `; after pasting the tape-out hash: ${unlocked ? 'unlocked' : 'still locked'}, step 1 ${d1}`;
+      await fill('paste', byKind[SEL.mint]);
+      await ev(`document.getElementById('paste-use').click(); true`);
+      await waitFor(`document.body.dataset.busy === '0' && ['paste-ok', 'paste-bad'].includes(document.getElementById('status').dataset.state)`, 60000, 'paste did not end');
+      out += `; after pasting the purchase hash: ${(await hashes()).length} hashes saved`;
+      return out;
+    },
+  },
+  'second-click-open': {
+    // without the console guard the contract refuses too (0x1da42b26 on an opened container), so the probe reads
+    // the console's own answer: the step is reported done before any call, and the wallet is not asked
+    mutant: 'opened', caught: /^ended in sim-refused; eth_sendTransaction was not requested/,
+    pass: /^ended in already-done; eth_sendTransaction was not requested; The container of the desk circuit #\d+ is already opened/,
+    run: async () => {
+      await reject();
+      return clickStep('desk-open', true);
+    },
+  },
+  'reload-pending': {
+    mutant: 'pending', caught: /^ended in rejected; eth_sendTransaction was requested/, keep: true,
+    pass: /^ended in pending-blocks; eth_sendTransaction was not requested; Transaction 0x[0-9a-f]{64} for this kind of step is still pending.*; after mining: step 5 done, 2 tape-out transactions, 1 site circuit$/,
+    run: async (mutant, url) => {
+      const before = await hashes();
+      await anvil('evm_setAutomine', [false]);
+      try {
+        await ev(`window.__fdWallet = []; document.getElementById('go-site-tapeout').click(); true`);
+        await waitFor(`document.getElementById('row-site-tapeout').dataset.state === 'pending'`, 60000, 'the tape-out did not go pending');
+        const sent = (await hashes()).filter((h) => !before.includes(h));
+        must(sent.length === 1, `${sent.length} new hashes saved for the pending tape-out`);
+        await open(url);
+        if (mutant) await reject();
+        let out = await clickStep('site-tapeout', true);
+        if (mutant) {
+          // the pending tape-out of the mutant run leaves the pool before the snapshot is reverted
+          const drop = await anvilRaw('anvil_dropTransaction', [sent[0]]);
+          if (drop.error) await anvil('anvil_dropAllTransactions', []);
+          return out;
+        }
+        await anvil('evm_setAutomine', [true]);
+        await anvil('evm_mine', []);
+        await open('/');
+        const st = await ev(`document.getElementById('row-site-tapeout').dataset.state`);
+        let tapeouts = 0;
+        for (const h of await hashes()) {
+          const tx = await anvil('eth_getTransactionByHash', [h]);
+          if (lower(tx.input).startsWith(SEL.tapeout)) tapeouts++;
+        }
+        const held = await uintAt(P, callData('balanceOf721', OWNER));
+        out += `; after mining: step 5 ${st}, ${tapeouts} tape-out transactions, ${held - 1n} site circuit`;
+        return out;
+      } finally {
+        await anvil('evm_setAutomine', [true]);
+      }
+    },
+  },
+  'ctor-swap': {
+    mutant: 'readback', caught: /^ended in done; eth_sendTransaction was requested; .*hand-over enabled yes$/,
+    pass: /^ended in readback-failed; eth_sendTransaction was requested; The desk at 0x[0-9a-f]{40} does not read back as deployed: deskShareBps is 60, not 2000; rateInterval is 2000, not 60.*hand-over enabled no$/,
+    run: async (mutant) => {
+      await ev(`window.__fdSwapCtor = true; true`);
+      const out = await clickStep('deploy');
+      if (!mutant) await shot('s1-readback-failed');
+      const enabled = !(await ev(`document.getElementById('go-handover').disabled`));
+      return `${out}; hand-over enabled ${enabled ? 'yes' : 'no'}`;
+    },
+  },
+};
+const probeLog = [];
+async function probe(name) {
+  const p = PROBES[name];
+  return check(`probe ${name}`, async () => {
+    must(mutantIds.includes(p.mutant), `no mutant build ${p.mutant} in ${MUTANTS}`);
+    const store = await getStore();
+    // red: the mutant, inside a snapshot
+    const snap = await anvil('evm_snapshot', []);
+    let red;
+    try {
+      await open(`/m/${p.mutant}`);
+      red = await p.run(true, `/m/${p.mutant}`);
+    } finally {
+      resetNet();
+      await anvil('evm_setAutomine', [true]);
+      await anvil('evm_revert', [snap]);
+      await ev(`document.body && (document.body.dataset.ready = "old"); true`).catch(() => {});
+      await s('Page.navigate', { url: `http://127.0.0.1:${PORT}/` });
+      await waitFor(`document.body && document.body.dataset.ready === '1'`, 60000, 'console did not reload');
+      await setStore(store);
+    }
+    must(!p.pass.test(red), `mutant ${p.mutant} passes probe ${name}: the probe does not bite (${red})`);
+    must(p.caught.test(red), `mutant ${p.mutant} failed probe ${name}, but not as expected (${p.caught}): ${red}`);
+    log(`MUTANT ${p.mutant} caught by probe ${name}: ${red}`);
+    probeLog.push({ probe: name, mutant: p.mutant, red });
+    // green: the real console
+    const snap2 = p.keep ? null : await anvil('evm_snapshot', []);
+    let green;
+    try {
+      await open('/');
+      green = await p.run(false, '/');
+    } finally {
+      resetNet();
+      await ev(`window.__fdRejectSend = false; window.__fdAddWei = 0; window.__fdSwapCtor = false; true`).catch(() => {});
+      if (!p.keep) {
+        await anvil('evm_revert', [snap2]);
+        await setStore(store);
+      }
+      await open('/');
+    }
+    must(p.pass.test(green), `${name} on the real console: ${green}`);
+    probeLog[probeLog.length - 1].green = green;
+    return green;
+  });
+}
+
+// ------------------------------------------------------------------ session 1
+
+const T0 = Date.now();
+await check('setup: fork, accounts, cap', async () => {
+  const client = await anvil('web3_clientVersion');
+  const chain = await anvil('eth_chainId');
+  const bn = BigInt(await anvil('eth_blockNumber'));
+  must(lower(client).startsWith('anvil') && chain === '0xc4', `not the anvil fork of chain 196: ${client} ${chain}`);
+  must(bn === BigInt(S1.forkBlock), `fork at block ${bn}, session1.json at ${S1.forkBlock}`);
+  for (const a of [OWNER, VISITOR]) must((await anvil('eth_getCode', [a, 'latest'])) === '0x', `${a} has code`);
+  await anvil('anvil_setBalance', [OWNER, abi.toQuantity(CAP)]);
+  await anvil('anvil_setBalance', [VISITOR, '0x0']);
+  await anvil('evm_mine', []);
+  await anvil('anvil_impersonateAccount', [OWNER]);
+  await anvil('anvil_impersonateAccount', [VISITOR]);
+  must((await balance(OWNER)) === CAP, 'owner balance is not the cap');
+  transistors = await addrAt(P, SEL.transistors);
+  must(lower(S1.processor) === P && lower(S1.transistors) === transistors, 'session1.json names another processor');
+  return `anvil ${client}, chain 196 at block ${bn}; owner ${OWNER} (keccak of a public label, impersonated, no key) funded with exactly ${CAP} wei (0.35 OKB), no code; visitor ${VISITOR} at 0; site key ${SITE_KEY} (throwaway, from a public label); console build ${PAGE} with creation code keccak ${CFG.creationKeccak}; ${mutantIds.length} mutant builds`;
+});
+await check('console starts and reads the fees', async () => {
+  await open('/');
+  await shot('s1-start');
+  const fees = await ev(`document.getElementById('amt-desk-mint').textContent + ' | ' + document.getElementById('amt-desk-tapeout').textContent + ' | ' + document.getElementById('amt-desk-open').textContent`);
+  must(fees.includes(`(${S1.transistorCostWei} wei)`) && fees.includes(`(${S1.tapeoutFeeWei} wei)`) && fees.includes(`(${S1.openFeeWei} wei)`), `amounts on screen ${fees}`);
+  return `amounts on screen equal session1.json: ${fees}`;
+});
+
+// step 1 and its probes
+for (const n of ['fee-one-wei-over', 'node-fee-forged', 'node-unreadable', 'node-revert', 'node-disagree-silent', 'node-all-silent']) await probe(n);
+await probe('node-one-silent'); // this is step 1 itself, with one node not answering
+await check('step 1 desk-mint', async () => {
+  must((await uintAt(transistors, callData('balanceOf1155', OWNER, 0n))) === 1n, 'the owner does not hold one NAND');
+  must((await uintAt(transistors, callData('owed', OWNER))) === 0n, 'owed(owner) is not 0: the payment was not exact');
+  return 'the owner holds one NAND transistor, owed(owner) 0 (exact payment)';
+});
+await probe('second-click-mint');
+// step 2
+await probe('sim-refused');
+await doStep('desk-tapeout');
+await probe('storage-cleared');
+// step 3
+await doStep('desk-open');
+await probe('second-click-open');
+// steps 4 and 5
+await doStep('site-mint');
+await probe('reload-pending'); // this is step 5 itself, sent, reloaded while pending, then mined
+await doStep('site-open');
+await doStep('site-key');
+// step 8
+await probe('ctor-swap');
+await doStep('deploy');
+await doStep('handover');
+await doStep('switch-on');
+await doStep('consent');
+await doStep('fund');
+
+// the session's transactions as the chain has them
+async function sessionTxs() {
+  const out = [];
+  for (const h of await hashes()) {
+    const tx = await anvil('eth_getTransactionByHash', [h]);
+    const rc = await anvil('eth_getTransactionReceipt', [h]);
+    out.push({ hash: h, tx, rc, to: tx.to ? lower(tx.to) : null, sel: lower(tx.input).slice(0, 10), value: BigInt(tx.value), gas: BigInt(rc.gasUsed), cost: BigInt(rc.gasUsed) * BigInt(rc.effectiveGasPrice), block: BigInt(rc.blockNumber) });
+  }
+  return out.sort((a, b) => (a.block < b.block ? -1 : a.block > b.block ? 1 : 0));
+}
+const W = {};
+await check('step 13 note from the visitor (harness)', async () => {
+  const txs = await sessionTxs();
+  const dep = txs.find((t) => t.to === null);
+  W.desk = lower(dep.rc.contractAddress);
+  const tapes = txs.filter((t) => t.sel === SEL.tapeout);
+  W.deskId = mintedTokenIds(tapes[0].rc, P, OWNER)[0];
+  W.siteId = mintedTokenIds(tapes[1].rc, P, OWNER)[0];
+  W.siteContainer = await addrAt(CFG.hub, callData('accountOf', P, W.siteId));
+  W.site = lower(abi.decode.bytes32(await call(CFG.hub, callData('endpointOf', W.siteContainer))));
+  const acc = abi.decode.accepting(await call(W.desk, callData('accepting', W.site)));
+  must(acc.ok && lower(acc.key) === SITE_KEY, `the desk does not accept for the site: ${JSON.stringify(acc, (k, v) => (typeof v === 'bigint' ? String(v) : v))}`);
+  const count0 = await uintAt(CFG.hub, callData('inboxCount', W.site));
+  const note = new Uint8Array(410);
+  note.set([0x54, 0x53, 0x02, 0x01]);
+  const h = await anvil('eth_sendTransaction', [{ from: VISITOR, to: W.desk, data: abi.encodeSubmit(W.site, abi.ZERO32, note, SITE_KEY), value: abi.toQuantity(acc.floor) }]);
+  const rc = await anvil('eth_getTransactionReceipt', [h]);
+  must(rc && rc.status === '0x1', `the note reverted: ${JSON.stringify(rc)}`);
+  must((await uintAt(CFG.hub, callData('inboxCount', W.site))) === count0 + 1n, 'the note is not in the site inbox');
+  W.note = { hash: h, gas: BigInt(rc.gasUsed), floor: acc.floor };
+  await open('/');
+  const row = await ev(`document.getElementById('row-note').dataset.state + ': ' + document.getElementById('line-note').textContent`);
+  must(row.startsWith('done'), `console row 13 ${row}`);
+  return `visitor sent desk.submit (410-byte note, postage ${acc.floor} wei) in ${h}, gasUsed ${rc.gasUsed}; site inbox ${count0} -> ${count0 + 1n}; console row 13 ${row}`;
+});
+await doStep('withdraw-site');
+await doStep('withdraw-desk');
+
+await check('session 1: fee fields equal session1.json', async () => {
+  const txs = await sessionTxs();
+  const mints = txs.filter((t) => t.to === transistors && t.sel === SEL.mint);
+  const tapes = txs.filter((t) => t.to === P && t.sel === SEL.tapeout);
+  const opens = txs.filter((t) => t.to === CFG.opener && t.sel === SEL.open);
+  must(mints.length === 2 && tapes.length === 2 && opens.length === 2, `${mints.length} mints, ${tapes.length} tape-outs, ${opens.length} openings`);
+  for (const t of mints) must(t.value === BigInt(S1.transistorCostWei), `mint value ${t.value}, transistorCostWei ${S1.transistorCostWei}`);
+  for (const t of tapes) must(t.value === BigInt(S1.tapeoutFeeWei), `tape-out value ${t.value}, tapeoutFeeWei ${S1.tapeoutFeeWei}`);
+  for (const t of opens) must(t.value === BigInt(S1.openFeeWei), `opening value ${t.value}, openFeeWei ${S1.openFeeWei}`);
+  const fees = [...mints, ...tapes, ...opens].reduce((a, t) => a + t.value, 0n);
+  must(fees === BigInt(S1.feesTwoCircuitsWei), `fees ${fees}, feesTwoCircuitsWei ${S1.feesTwoCircuitsWei}`);
+  return `transistorCostWei ${S1.transistorCostWei} (2 mint values), tapeoutFeeWei ${S1.tapeoutFeeWei} (2), openFeeWei ${S1.openFeeWei} (2), feesTwoCircuitsWei ${S1.feesTwoCircuitsWei} = sum of the six values sent`;
+});
+await check('session 1: 15 transactions (14 console, 1 harness)', async () => {
+  const txs = await sessionTxs();
+  must(txs.every((t) => t.rc.status === '0x1' && lower(t.tx.from) === OWNER), 'a saved transaction failed or is not from the owner');
+  const kinds = txs.map((t) => (t.to === null ? 'deploy' : t.tx.input === '0x' ? 'fund' : t.sel));
+  must(txs.length === 14, `${txs.length} console transactions saved: ${kinds.join(' ')}`);
+  must(txs.length + 1 === Number(S1.transactions), `14 + 1 is not session1.json transactions ${S1.transactions}`);
+  return `14 console transactions (${kinds.join(' ')}) plus the visitor's note = ${S1.transactions} = session1.json transactions`;
+});
+let realGas = '';
+await check('session 1: real gas within the rehearsal allowance', async () => {
+  const txs = await sessionTxs();
+  const total = txs.reduce((a, t) => a + t.gas, 0n) + W.note.gas;
+  const dep = txs.find((t) => t.to === null);
+  must(total <= BigInt(S1.gasAllowed), `total gasUsed ${total} over gasAllowed ${S1.gasAllowed}`);
+  must(dep.gas <= BigInt(S1.deployGasAllowed), `deploy gasUsed ${dep.gas} over deployGasAllowed ${S1.deployGasAllowed}`);
+  for (const t of txs) log(`gas ${t.to === null ? 'deploy' : t.tx.input === '0x' ? 'fund' : t.sel} ${t.hash}: gasUsed ${t.gas}, ceiling in the console config ${t.to === null ? CFG.gas.deploy : ''}`);
+  realGas = `total gasUsed ${total} for 15 transactions (allowance ${S1.gasAllowed}); deploy ${dep.gas} (allowance ${S1.deployGasAllowed}); per step ${txs.map((t) => t.gas).join(', ')}, note ${W.note.gas}`;
+  return realGas;
+});
+await check('session 1: deploy input is the forge creation code and cast abi-encode of the arguments', async () => {
+  const txs = await sessionTxs();
+  const dep = txs.find((t) => t.to === null);
+  const code = ARTIFACT.bytecode.object;
+  must(CFG.creationCode === code, 'the console build carries another creation code than the forge artifact');
+  const k = '0x' + hexOf(keccak_256(bytesOf(code)));
+  must(k === CFG.creationKeccak, `creation keccak ${k}, build ${CFG.creationKeccak}`);
+  const enc = spawnSync('cast', ['abi-encode', 'constructor(address,address,address,uint256,uint256,uint256,uint256,uint256,uint256,bytes32)', CFG.hub, OWNER, P, String(W.deskId), '2000', '500000000000000', '60', String(CFG.codeRule.length), String(CFG.codeRule.prefixLength), CFG.codeRule.prefix], { encoding: 'utf8' });
+  must(enc.status === 0, `cast abi-encode failed: ${enc.stderr}`);
+  must(lower(dep.tx.input) === code + enc.stdout.trim().slice(2), 'the deploy input is not creationCode followed by cast abi-encode of the arguments');
+  return `deploy input (${(dep.tx.input.length - 2) / 2} bytes) = forge creation code (keccak ${k}) + cast abi-encode(hub, owner, processor, ${W.deskId}, 2000, 500000000000000, 60, ${CFG.codeRule.length}, ${CFG.codeRule.prefixLength}, ${CFG.codeRule.prefix})`;
+});
+await check('session 1: the owner balance is the cap less what the chain says left it', async () => {
+  const txs = await sessionTxs();
+  let got = 0n;
+  for (const t of txs) {
+    if (t.sel === SEL.withdrawSite || t.sel === SEL.withdrawDesk) {
+      for (const l of t.rc.logs) if (lower(l.address) === W.desk) got += BigInt('0x' + l.data.slice(-64));
+    }
+  }
+  const spent = txs.reduce((a, t) => a + t.value + t.cost, 0n);
+  const now = await balance(OWNER);
+  must(now === CAP - spent + got, `owner balance ${now}, expected ${CAP} - ${spent} + ${got}`);
+  must((await balance(W.desk)) === 0n, 'the desk still holds OKB');
+  const vis = await balance(VISITOR);
+  return `owner ${now} wei = cap ${CAP} - values and gas ${spent} + withdrawn ${got}; desk balance 0; visitor keeps ${vis} wei; desk holds circuit #${W.deskId}: ${(await addrAt(P, callData('ownerOf', W.deskId))) === W.desk}`;
+});
+await check('session 1 screen', async () => {
+  await open('/');
+  const states = await ev(`[...document.querySelectorAll('#steps > li')].map((li) => li.id.slice(4) + ' ' + li.dataset.state).join(', ')`);
+  const notDone = states.split(', ').filter((x) => !x.endsWith(' done'));
+  must(states.split(', ').length === 15 && !notDone.length, `rows not done: ${notDone.join(', ')}`);
+  await shot('s1-done');
+  return states;
+});
+
+// ------------------------------------------------------------------ session 2
+
+await check('session 2: name check cpuAt(12)', async () => {
+  const cpu = await addrAt(CFG.factory, callData('cpuAt', BigInt(CFG.cpuIndex)));
+  must(cpu === P, `cpuAt(${CFG.cpuIndex}) is ${cpu}`);
+  return `factory ${CFG.factory} cpuAt(${CFG.cpuIndex}) = processor ${P}; site name ${siteName(W.siteId, CFG.cpuIndex)}`;
+});
+await check('session 2: bind the gateway name', async () => {
+  const name = siteName(W.siteId, CFG.cpuIndex);
+  const fee = await uintAt(CFG.binding, SEL.monthlyFee);
+  const paid0 = await uintAt(CFG.binding, callData('containerPaidUntil', W.siteContainer));
+  const t0 = BigInt((await anvil('eth_getBlockByNumber', ['latest', false])).timestamp);
+  const out = await clickStep('bind');
+  must(/^ended in done; eth_sendTransaction was requested; /.test(out), out);
+  const live = await boolAt(CFG.binding, callData('isLive', utf8(name), W.siteContainer));
+  const cLive = await boolAt(CFG.binding, callData('isContainerLive', W.siteContainer));
+  const paid1 = await uintAt(CFG.binding, callData('containerPaidUntil', W.siteContainer));
+  must(live && cLive, `isLive ${live}, isContainerLive ${cLive}`);
+  return `${name}: monthlyFee ${fee} wei, months 1, value ${fee}; isLive true, isContainerLive true; containerPaidUntil ${paid0} -> ${paid1} (block time ${t0}, +${paid1 - t0} s from then); console: ${out.slice(0, 300)}`;
+});
+async function publish(file, label) {
+  const bytes = fs.readFileSync(file);
+  const sha = sha256Hex(new Uint8Array(bytes));
+  const before = (await hashes()).length;
+  const { root } = await s('DOM.getDocument', { depth: 1 });
+  const { nodeId } = await s('DOM.querySelector', { nodeId: root.nodeId, selector: '#file-pick' });
+  await s('DOM.setFileInputFiles', { files: [file], nodeId });
+  await waitFor(`document.getElementById('file-line').textContent.includes(${JSON.stringify(sha)})`, 30000, 'the console did not read the file');
+  await fill('file-sha', sha);
+  const n = Math.ceil(bytes.length / 24000);
+  let out = '';
+  let clicks = 0;
+  for (; clicks < n + 1; clicks++) {
+    if (/Read back \d+ bytes/.test(out)) break;
+    out = await clickStep('file');
+    must(/^ended in done; eth_sendTransaction was requested; /.test(out), `chunk ${clicks + 1}: ${out}`);
+  }
+  must(clicks === n && /Read back \d+ bytes in \d+ chunks; sha256 [0-9a-f]{64} equals the file/.test(out), `${clicks} clicks for ${n} chunks: ${out}`);
+  // the read-back done here, from anvil, as the kernel does it
+  const info = decodeFileInfo(await call(CFG.registry, callData('fileInfo', W.siteContainer, utf8('index.html'))));
+  const back = new Uint8Array(Number(info.size));
+  for (let o = 0; o < back.length; o += 98304) {
+    const seg = dynAt(bytesOf(await call(CFG.registry, callData('readRange', W.siteContainer, utf8('index.html'), BigInt(o), 98304n))), 0);
+    back.set(seg, o);
+  }
+  const got = sha256Hex(back);
+  must(info.size === BigInt(bytes.length) && info.sha256 === sha && got === sha && Number(info.chunkCount) === n, `${label}: fileInfo size ${info.size} sha ${info.sha256} chunks ${info.chunkCount}, read back ${got}; file ${bytes.length} bytes ${sha}`);
+  const fileTxs = [];
+  for (const h of (await hashes()).slice(before)) {
+    const rc = await anvil('eth_getTransactionReceipt', [h]);
+    fileTxs.push(BigInt(rc.gasUsed));
+  }
+  must(fileTxs.length === n, `${fileTxs.length} new transactions for ${n} chunks`);
+  return `${label}: ${bytes.length} bytes, sha256 ${sha}, ${n} chunks in ${n} clicks; read back from the fork through fileInfo and readRange: size ${info.size}, chunkCount ${info.chunkCount}, sha256 ${got} equals the file; gasUsed per chunk ${fileTxs.join(', ')}, total ${fileTxs.reduce((a, b) => a + b, 0n)}`;
+}
+await check('session 2: publish the built page', () => publish(FILE_A, 'page'));
+await check('session 2: replace it with another build and read back the new bytes', async () => {
+  const a = fs.readFileSync(FILE_A);
+  const b = fs.readFileSync(FILE_B);
+  must(!a.equals(b), 'the replacement file is the same as the page');
+  const r = await publish(FILE_B, 'replacement');
+  return `${r} (the old file had ${a.length} bytes)`;
+});
+await check('session 2 screen', async () => {
+  await shot('s2-done');
+  must(!pageErrors.length, `page errors: ${pageErrors.join(' | ')}`);
+  return `no page errors; ${shotsTaken.length} screenshots`;
+});
+
+// ------------------------------------------------------------------ summary
+
+const summary = { failed, results, probes: probeLog, realGas, shots: shotsTaken, seconds: Math.round((Date.now() - T0) / 1000), rpcCalls: net.methods };
+fs.writeFileSync(path.join(OUT, 'console-journey.json'), JSON.stringify(summary, null, 2));
+const lines = ['## Owner console journey', '', ...results.map((r) => `- ${r.name}: ${r.result}${r.detail ? ` (${String(r.detail).slice(0, 400)})` : ''}`), ''];
+if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n');
+console.log(lines.join('\n'));
+ws.close();
+chrome.kill('SIGKILL');
+server.close();
+process.exit(failed ? 1 : 0);

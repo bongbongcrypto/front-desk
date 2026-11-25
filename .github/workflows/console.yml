@@ -1,0 +1,172 @@
+name: console
+
+# Owner console: parse, unit tests, the page builds byte-identical to main 47c7ead and a console build without creation
+# code come first, so a cheap failure ends the job before the toolchain and the fork. Then forge build, the Session1
+# rehearsal at the pinned block (writes k1/out/session1.json), the cross-check against forge and cast, the console
+# build, the mutant builds, and the console journey in headless Chrome on an anvil fork of X Layer mainnet with a
+# throwaway owner account funded with exactly 0.35 OKB: session 1 (14 console transactions, the visitor note from the
+# harness, every red probe with its mutant), then session 2 (gateway name, page published and replaced). $0: the fork
+# lives in the job, anvil impersonates accounts that have no key, nothing is sent to the chain.
+
+on:
+  push:
+    branches: [feat/console]
+    paths:
+      - 'web/src/console*'
+      - 'web/src/abi.js'
+      - 'web/src/rpc.js'
+      - 'web/build.mjs'
+      - 'web/console.config.json'
+      - 'web/test/console*'
+      - 'contracts/**'
+      - 'ci/**'
+      - '.github/workflows/console.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: console-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  console:
+    name: owner console on an X Layer fork
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RPC: https://rpc.xlayer.tech
+      FORK_BLOCK: '76800000'
+    steps:
+      - name: Check out (plain git)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init -q .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 1 origin "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%H %s'
+      - name: Install pinned Node and the web packages
+        run: bash ci/setup.sh node,web
+      - name: Parse (JavaScript, shell, JSON)
+        run: |
+          set -euo pipefail
+          for f in web/src/console.js web/src/console-abi.js web/src/abi.js web/src/rpc.js web/build.mjs web/test/console.test.mjs web/test/console-crosscheck.test.mjs web/test/console-journey.mjs; do
+            node --check "$f"
+          done
+          bash -n web/test/console-mutant.sh
+          bash -n web/test/anvil-start.sh
+          node -e 'for (const f of ["web/console.config.json", "k1/config.json"]) JSON.parse(require("fs").readFileSync(f, "utf8")); console.log("JSON parses")'
+      - name: Unit tests (console helpers, l1Fee term, copy rules)
+        run: node --test web/test/console.test.mjs
+      - name: Page builds are byte-identical to main 47c7ead
+        run: |
+          set -euo pipefail
+          node web/build.mjs --config web/site.config.json --out web/dist/index.html
+          node web/build.mjs --page checker --config web/site.config.json --out web/dist/checker.html
+          same() {
+            local got
+            got=$(sha256sum "$1" | cut -d' ' -f1)
+            if [[ "$got" != "$2" ]]; then echo "$1 sha256 $got differs from main 47c7ead $2"; exit 1; fi
+            echo "$1 sha256 $got equals main 47c7ead" | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+          same web/dist/index.html 365e9950c44264c88510cef24b3e96bb915245a327778609b9dbbea79f0e416b
+          same web/dist/checker.html 8df795f94f5b12e106f101c4507891e6ce5abf00e3f6a20bf38432e2aa24bbaa
+      - name: Console build without creation code (cheap build check)
+        run: node web/build.mjs --page console --config web/console.config.json --artifact none --out "$RUNNER_TEMP/stub/console.html"
+      - name: Install pinned Foundry
+        run: bash ci/setup.sh foundry
+      - name: Tools on the runner
+        run: |
+          set -euo pipefail
+          anvil --version
+          cast --version
+          google-chrome --version
+      - name: forge build
+        run: |
+          set -euo pipefail
+          forge build
+          test -s out/FrontDesk.sol/FrontDesk.json
+          mkdir -p k1/out
+      - name: Session1 rehearsal at the pinned block (writes k1/out/session1.json)
+        run: |
+          set -euo pipefail
+          forge test --match-path 'contracts/test/fork/Session1.fork.t.sol' --fork-url "$RPC" --fork-block-number "$FORK_BLOCK" \
+            --fork-retries 5 --fork-retry-backoff 2000 -vv
+          test -s k1/out/session1.json
+          cat k1/out/session1.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Cross-check console selectors, topics and calldata against forge inspect and cast
+        env:
+          REQUIRE_FOUNDRY: '1'
+        run: node --test web/test/console-crosscheck.test.mjs
+      - name: Build the console twice and compare, and the replacement page
+        run: |
+          set -euo pipefail
+          node web/build.mjs --page console --config web/console.config.json --artifact out/FrontDesk.sol/FrontDesk.json --out web/dist/console.html | tee -a "$GITHUB_STEP_SUMMARY"
+          node web/build.mjs --page console --config web/console.config.json --artifact out/FrontDesk.sol/FrontDesk.json --out "$RUNNER_TEMP/again/console.html" > /dev/null
+          cmp web/dist/console.html "$RUNNER_TEMP/again/console.html"
+          echo "console build is reproducible: $(cat web/dist/console.html.sha256)" | tee -a "$GITHUB_STEP_SUMMARY"
+          mkdir -p web/test/out
+          node -e '
+            const fs = require("fs");
+            const c = JSON.parse(fs.readFileSync("web/site.config.json", "utf8"));
+            c.test = "CI fork replacement build";
+            fs.writeFileSync("web/test/out/replace.config.json", JSON.stringify(c, null, 2));
+          '
+          node web/build.mjs --config web/test/out/replace.config.json --out web/dist/test-replace/index.html | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Mutant builds (one guard out each) and the l1Fee unit mutant
+        env:
+          ARTIFACT: out/FrontDesk.sol/FrontDesk.json
+        run: bash web/test/console-mutant.sh
+      - name: Start the fork
+        run: bash web/test/anvil-start.sh
+      - name: Console journey on the fork (session 1 with every red probe, then session 2)
+        env:
+          PAGE: web/dist/console.html
+          MUTANTS: web/dist/console-mutants
+          SESSION1: k1/out/session1.json
+          ARTIFACT: out/FrontDesk.sol/FrontDesk.json
+          FILE_A: web/dist/index.html
+          FILE_B: web/dist/test-replace/index.html
+          OUT: web/test/out/console
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT"
+          node web/test/console-journey.mjs 2>&1 | tee "$OUT/journey.log"
+      - name: DOM snapshots are script-free (one per screenshot, no script, no on* attribute), and the check bites
+        if: ${{ !cancelled() }}
+        run: |
+          # without pipefail a pipe ends with the status of tee, so a failed check would pass this step
+          set -euo pipefail
+          # bite: a planted snapshot with a script must fail this step through the pipe into tee
+          mkdir -p "$RUNNER_TEMP/dom-bite/planted"
+          printf '<p>planted</p><script>1</script>\n' > "$RUNNER_TEMP/dom-bite/planted/snap-planted.html"
+          if python3 -I web/test/dom-check.py "$RUNNER_TEMP/dom-bite" | tee "$RUNNER_TEMP/dom-bite.log"; then
+            echo "a planted snapshot with a script passed the DOM check step: the step does not fail on it"; exit 1
+          fi
+          echo "planted snapshot with a script fails the DOM check step (bite)" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I web/test/dom-check.py web/test/out | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Collect logs
+        if: always()
+        run: |
+          mkdir -p web/test/out
+          cp "$RUNNER_TEMP/anvil.log" web/test/out/ 2>/dev/null || true
+          cp k1/out/session1.json web/test/out/ 2>/dev/null || true
+      - name: Upload logs, the console build and DOM snapshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: console-${{ github.sha }}
+          path: |
+            web/test/out/
+            web/dist/console.html
+            web/dist/console.html.sha256
+            web/dist/console.html.manifest.json
+            web/dist/console-mutants/
+          retention-days: 7
+          if-no-files-found: warn

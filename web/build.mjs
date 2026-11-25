@@ -3,6 +3,7 @@
 //
 //   node web/build.mjs --config web/site.config.json --out web/dist/index.html
 //   node web/build.mjs --page checker --config web/site.config.json --out web/dist/checker.html
+//   node web/build.mjs --page console --config web/console.config.json --artifact out/FrontDesk.sol/FrontDesk.json --out web/dist/console.html
 //
 // What it does:
 // - reads the pinned chain constants from k1/config.json and the page settings from --config;
@@ -17,6 +18,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { keccak_256 } from '@noble/hashes/sha3.js';
 
 const WEB = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.dirname(WEB);
@@ -24,6 +26,7 @@ const ROOT = path.dirname(WEB);
 const PAGES = {
   index: [path.join(WEB, 'src', 'app.js'), path.join(WEB, 'src', 'index.html')],
   checker: [path.join(WEB, 'src', 'checker.js'), path.join(WEB, 'src', 'checker.html')],
+  console: [path.join(WEB, 'src', 'console.js'), path.join(WEB, 'src', 'console.html')],
 };
 
 const arg = (name, fallback) => {
@@ -204,9 +207,87 @@ function pageConfig(file) {
   return cfg;
 }
 
+// The owner console: chain constants from k1/config.json (hub, hub implementation, the session 1 processor and
+// opener), the code rule from DeployDesk.s.sol, the desk creation code from the forge artifact built in the same job
+// (`none` builds a console that carries no creation code and refuses the deploy step), the rest from --config.
+function consoleConfig(file, artifact) {
+  const k1 = JSON.parse(fs.readFileSync(path.join(ROOT, 'k1', 'config.json'), 'utf8'));
+  const c = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const addr = (v, what) => {
+    if (typeof v !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(v)) die(`${what} must be an address`);
+    return v.toLowerCase();
+  };
+  const wei = (v, what) => {
+    if (typeof v !== 'string' || !/^[1-9][0-9]{0,30}$/.test(v)) die(`${what} must be a whole number of wei as text`);
+    return v;
+  };
+  const HTTPS = /^https:\/\/[a-z0-9.-]+(\/[\w./-]*)?$/;
+  if (!Array.isArray(c.rpc) || !c.rpc.length || !c.rpc.every((u) => HTTPS.test(u))) die('rpc must be a list of https URLs');
+  const script = fs.readFileSync(path.join(ROOT, 'contracts', 'script', 'DeployDesk.s.sol'), 'utf8');
+  const pick = (re, what) => {
+    const m = re.exec(script);
+    if (!m) die(`DeployDesk.s.sol: ${what} not found`);
+    return m[1];
+  };
+  const codeRule = {
+    length: Number(pick(/CIRCUIT_CODE_LENGTH = (\d+);/, 'CIRCUIT_CODE_LENGTH')),
+    prefixLength: Number(pick(/CIRCUIT_CODE_PREFIX_LENGTH = (\d+);/, 'CIRCUIT_CODE_PREFIX_LENGTH')),
+    prefix: pick(/CIRCUIT_CODE_PREFIX = (0x[0-9a-fA-F]{64});/, 'CIRCUIT_CODE_PREFIX').toLowerCase(),
+  };
+  let creationCode = null;
+  if (artifact !== 'none') {
+    if (!artifact) die('--artifact names the forge artifact of FrontDesk, or none');
+    const a = JSON.parse(fs.readFileSync(artifact, 'utf8'));
+    const code = a && a.bytecode && a.bytecode.object;
+    if (typeof code !== 'string' || !/^0x(?:[0-9a-f]{2})+$/.test(code)) die(`${artifact}: bytecode.object is not hex`);
+    creationCode = code;
+  }
+  const gas = {};
+  for (const k of ['mint', 'tapeout', 'open', 'key', 'deploy', 'handover', 'switchOn', 'consent', 'fund', 'withdraw', 'bind', 'chunk']) {
+    const v = c.gas && c.gas[k];
+    if (!Number.isSafeInteger(v) || v < 21000 || v > 30000000) die(`gas.${k} must be a whole number from 21000 to 30000000`);
+    gas[k] = v;
+  }
+  const d = c.desk || {};
+  if (!Number.isSafeInteger(d.shareBps) || d.shareBps < 0 || d.shareBps > 5000) die('desk.shareBps must be 0 to 5000');
+  if (!Number.isSafeInteger(d.rateInterval) || d.rateInterval < 0 || d.rateInterval > 86400) die('desk.rateInterval must be 0 to 86400');
+  if (!Number.isSafeInteger(c.cpuIndex) || c.cpuIndex < 0) die('cpuIndex must be a whole number');
+  if (typeof c.consent !== 'string' || !c.consent.startsWith('{')) die('consent must be the JSON text of the consent message');
+  const cfg = {
+    chainId: k1.chainId,
+    hub: addr(k1.hub, 'k1 hub'),
+    hubImplementation: addr(k1.hubImplementation, 'k1 hubImplementation'),
+    processor: addr(k1.session1.processor, 'k1 session1.processor'),
+    opener: addr(k1.session1.opener, 'k1 session1.opener'),
+    rpc: c.rpc,
+    capWei: wei(c.capWei, 'capWei'),
+    floorWei: wei(c.floorWei, 'floorWei'),
+    desk: { shareBps: d.shareBps, minPostageWei: wei(d.minPostageWei, 'desk.minPostageWei'), rateInterval: d.rateInterval },
+    codeRule,
+    factory: addr(c.factory, 'factory'),
+    cpuIndex: c.cpuIndex,
+    binding: addr(c.binding, 'binding'),
+    bindingImplementation: addr(c.bindingImplementation, 'bindingImplementation'),
+    registry: addr(c.registry, 'registry'),
+    registryImplementation: addr(c.registryImplementation, 'registryImplementation'),
+    consent: c.consent,
+    gas,
+    creationCode,
+    creationKeccak: creationCode === null ? null : '0x' + Buffer.from(keccak_256(Buffer.from(creationCode.slice(2), 'hex'))).toString('hex'),
+    test: c.test ? String(c.test) : false,
+  };
+  if (cfg.chainId !== 196) die('chain id must be 196');
+  if (BigInt(cfg.floorWei) < BigInt(cfg.desk.minPostageWei)) die('floorWei is below desk.minPostageWei');
+  for (const t of [cfg.test, cfg.consent]) {
+    const p = t ? copyProblems(t) : [];
+    if (p.length) die(`config text breaks the copy rules: ${p.join('; ')}`);
+  }
+  return cfg;
+}
+
 // ------------------------------------------------------------------ main
 
-export function build(configFile, page = 'index') {
+export function build(configFile, page = 'index', artifact = null) {
   if (!PAGES[page]) die(`unknown page ${page}`);
   const [ENTRY, TEMPLATE] = PAGES[page];
   const template = fs.readFileSync(TEMPLATE, 'utf8');
@@ -217,7 +298,7 @@ export function build(configFile, page = 'index') {
   if (problems.length) die('copy rules:\n' + problems.join('\n'));
   if (!template.includes('<!--FD_CONFIG-->') || !template.includes('<!--FD_CODE-->')) die('template markers missing');
 
-  const cfg = pageConfig(configFile);
+  const cfg = page === 'console' ? consoleConfig(configFile, artifact) : pageConfig(configFile);
   const { mods, order, entry, sealId } = collect(ENTRY);
   const pack = {
     entry: String(entry),
@@ -247,7 +328,7 @@ export function build(configFile, page = 'index') {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const configFile = path.resolve(arg('--config', path.join(WEB, 'site.config.json')));
   const out = path.resolve(arg('--out', path.join(WEB, 'dist', 'index.html')));
-  const { html, manifest } = build(configFile, arg('--page', 'index'));
+  const { html, manifest } = build(configFile, arg('--page', 'index'), arg('--artifact', null));
   fs.mkdirSync(path.dirname(out), { recursive: true });
   fs.writeFileSync(out, html);
   fs.writeFileSync(out + '.sha256', `${manifest.sha256}  ${path.basename(out)}\n`);
