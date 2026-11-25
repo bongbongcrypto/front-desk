@@ -61,6 +61,16 @@ contract MockFactory {
     }
 }
 
+/// @dev A hub as before the upgrade of 2026-11-18, as far as the desk's processor rule goes: it names a factory but
+///      has none of the code rule getters.
+contract MockHubWithoutCodeRule {
+    address public immutable factory;
+
+    constructor(address factory_) {
+        factory = factory_;
+    }
+}
+
 /// @dev Hub with the same authorisation rules and errors as the real one for the parts the desk touches.
 contract MockHub {
     struct KeyView {

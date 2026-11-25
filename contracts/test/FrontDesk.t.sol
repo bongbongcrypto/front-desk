@@ -3,7 +3,7 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {FrontDesk} from "../src/FrontDesk.sol";
-import {MockCircuits, MockFactory, MockHub, Reenterer, Refuser} from "./Mocks.sol";
+import {MockCircuits, MockFactory, MockHub, MockHubWithoutCodeRule, Reenterer, Refuser} from "./Mocks.sol";
 
 contract DeskBase is Test {
     uint256 constant MIN = 0.0005 ether;
@@ -110,45 +110,70 @@ contract FrontDeskConstructorTest is DeskBase {
         assertEq(d2.deskShareBps(), 0);
     }
 
+    /// The revert data of a deploy that must fail; a deploy that succeeds fails the test. try/catch rather than
+    /// vm.expectRevert: in the removal test a second vm.expectRevert on a CREATE in one test did not bite, neither on
+    /// a wrong error nor on a deploy that succeeded.
+    function _refusal(address h, address o, address c, uint256 bps, uint256 min, uint256 interval)
+        internal
+        returns (bytes memory)
+    {
+        try new FrontDesk(h, o, c, DESK_ID, bps, min, interval, CODE_LEN, PREFIX_LEN, PREFIX_HASH) returns (
+            FrontDesk d
+        ) {
+            revert(string.concat("deploy not refused: ", vm.toString(address(d))));
+        } catch (bytes memory err) {
+            return err;
+        }
+    }
+
     function test_constructor_refusesZeroAddresses() public {
-        vm.expectRevert(FrontDesk.ZeroAddress.selector);
-        _deploy(address(0), owner, address(deskCpu), BPS, MIN, INTERVAL);
-        vm.expectRevert(FrontDesk.ZeroAddress.selector);
-        _deploy(address(hub), address(0), address(deskCpu), BPS, MIN, INTERVAL);
-        vm.expectRevert(FrontDesk.ZeroAddress.selector);
-        _deploy(address(hub), owner, address(0), BPS, MIN, INTERVAL);
+        bytes memory want = abi.encodeWithSelector(FrontDesk.ZeroAddress.selector);
+        assertEq(_refusal(address(0), owner, address(deskCpu), BPS, MIN, INTERVAL), want, "hub");
+        assertEq(_refusal(address(hub), address(0), address(deskCpu), BPS, MIN, INTERVAL), want, "owner");
+        assertEq(_refusal(address(hub), owner, address(0), BPS, MIN, INTERVAL), want, "circuits");
     }
 
     function test_constructor_refusesHubWithoutCode() public {
-        vm.expectRevert(FrontDesk.NotAContract.selector);
-        _deploy(makeAddr("eoa"), owner, address(deskCpu), BPS, MIN, INTERVAL);
+        assertEq(
+            _refusal(makeAddr("eoa"), owner, address(deskCpu), BPS, MIN, INTERVAL),
+            abi.encodeWithSelector(FrontDesk.NotAContract.selector)
+        );
     }
 
     function test_constructor_refusesShareAboveCap() public {
-        vm.expectRevert(abi.encodeWithSelector(FrontDesk.ShareTooHigh.selector, 5_001, 5_000));
-        _deploy(address(hub), owner, address(deskCpu), 5_001, MIN, INTERVAL);
+        assertEq(
+            _refusal(address(hub), owner, address(deskCpu), 5_001, MIN, INTERVAL),
+            abi.encodeWithSelector(FrontDesk.ShareTooHigh.selector, 5_001, 5_000)
+        );
     }
 
     function test_constructor_refusesBadMinimum() public {
-        vm.expectRevert(abi.encodeWithSelector(FrontDesk.BadMinPostage.selector, 0));
-        _deploy(address(hub), owner, address(deskCpu), BPS, 0, INTERVAL);
-        vm.expectRevert(abi.encodeWithSelector(FrontDesk.BadMinPostage.selector, 1 ether + 1));
-        _deploy(address(hub), owner, address(deskCpu), BPS, 1 ether + 1, INTERVAL);
+        assertEq(
+            _refusal(address(hub), owner, address(deskCpu), BPS, 0, INTERVAL),
+            abi.encodeWithSelector(FrontDesk.BadMinPostage.selector, 0),
+            "zero"
+        );
+        assertEq(
+            _refusal(address(hub), owner, address(deskCpu), BPS, 1 ether + 1, INTERVAL),
+            abi.encodeWithSelector(FrontDesk.BadMinPostage.selector, 1 ether + 1),
+            "above cap"
+        );
     }
 
     function test_constructor_refusesLongInterval() public {
-        vm.expectRevert(abi.encodeWithSelector(FrontDesk.IntervalTooLong.selector, 1 days + 1, 1 days));
-        _deploy(address(hub), owner, address(deskCpu), BPS, MIN, 1 days + 1);
+        assertEq(
+            _refusal(address(hub), owner, address(deskCpu), BPS, MIN, 1 days + 1),
+            abi.encodeWithSelector(FrontDesk.IntervalTooLong.selector, 1 days + 1, 1 days)
+        );
     }
 
     function test_constructor_refusesFakeCircuits() public {
+        bytes memory want = abi.encodeWithSelector(FrontDesk.NotCPU.selector);
         MockCircuits unregistered = _processor(TRAILER); // processor code, not registered with the factory
-        vm.expectRevert(FrontDesk.NotCPU.selector);
-        _deploy(address(hub), owner, address(unregistered), BPS, MIN, INTERVAL);
+        assertEq(_refusal(address(hub), owner, address(unregistered), BPS, MIN, INTERVAL), want, "unregistered");
         // registered but different code
         factory.register(address(factory));
-        vm.expectRevert(FrontDesk.NotCPU.selector);
-        _deploy(address(hub), owner, address(factory), BPS, MIN, INTERVAL);
+        assertEq(_refusal(address(hub), owner, address(factory), BPS, MIN, INTERVAL), want, "other code");
     }
 }
 
@@ -989,8 +1014,20 @@ contract FrontDeskCodeRuleTest is DeskBase {
         _refusedWith(FrontDesk.BadCodeRule.selector, address(over), address(deskCpu), CODE_LEN, CODE_LEN + 1, padded);
     }
 
-    /// A hub without the rule getters (for example the implementation before the upgrade): the deploy reverts.
+    /// A hub that names a working factory but lacks the rule getters (as before the upgrade) refuses the deploy at
+    /// the first getter; and a hub whose getter reverts makes the deploy revert with that getter's own error, for each
+    /// of the three. Without the getter reads the deploy would pass both hubs (their factory accepts the circuit).
     function test_constructor_refusesHubWithoutRuleGetters() public {
-        _refusal(address(factory), address(deskCpu), CODE_LEN, PREFIX_LEN, PREFIX_HASH);
+        MockHubWithoutCodeRule preUpgrade = new MockHubWithoutCodeRule(address(factory));
+        bytes memory none = _refusal(address(preUpgrade), address(deskCpu), CODE_LEN, PREFIX_LEN, PREFIX_HASH);
+        assertEq(none, bytes(""), "no getters");
+        string[3] memory getters = [string("circuitCodeLength()"), "circuitCodePrefixLength()", "circuitCodePrefix()"];
+        for (uint256 i = 0; i < 3; i++) {
+            bytes memory err = abi.encodePacked("getter reverted: ", getters[i]);
+            vm.mockCallRevert(address(hub), abi.encodeWithSignature(getters[i]), err);
+            assertEq(_refusal(address(hub), address(deskCpu), CODE_LEN, PREFIX_LEN, PREFIX_HASH), err, getters[i]);
+            vm.clearMockedCalls();
+        }
+        _deployWith(address(hub), address(deskCpu), CODE_LEN, PREFIX_LEN, PREFIX_HASH); // sibling success
     }
 }

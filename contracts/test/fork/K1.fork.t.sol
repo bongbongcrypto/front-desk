@@ -328,13 +328,21 @@ contract K1ForkTest is Test {
         changed = bytes.concat(code);
         changed[plen - 1] = bytes1(uint8(changed[plen - 1]) ^ 0x01); // last prefix byte
         vm.etch(v, changed);
-        vm.expectRevert(FrontDesk.NotCPU.selector);
-        deployer.deploy(op, v, 1, 2_000, POSTAGE, 60);
+        _refusedNotCPU(op, v, "last prefix byte changed");
 
         vm.etch(v, bytes.concat(code, hex"00"));
-        vm.expectRevert(FrontDesk.NotCPU.selector);
-        deployer.deploy(op, v, 1, 2_000, POSTAGE, 60);
+        _refusedNotCPU(op, v, "one byte longer");
         vm.etch(v, code);
+    }
+
+    /// A deploy with circuit `c` must revert with NotCPU (try/catch: several vm.expectRevert in one test proved
+    /// unreliable around contract creation in the unit tests).
+    function _refusedNotCPU(address op, address c, string memory why) internal {
+        try deployer.deploy(op, c, 1, 2_000, POSTAGE, 60) returns (FrontDesk d) {
+            revert(string.concat("deploy not refused (", why, "): ", vm.toString(address(d))));
+        } catch (bytes memory err) {
+            assertEq(err, abi.encodeWithSelector(FrontDesk.NotCPU.selector), why);
+        }
     }
 
     function _prefixHash(bytes memory code, uint256 n) internal pure returns (bytes32 h) {
