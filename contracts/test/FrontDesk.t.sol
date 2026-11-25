@@ -880,6 +880,20 @@ contract FrontDeskCodeRuleTest is DeskBase {
         return new FrontDesk(h, owner, c, DESK_ID, BPS, MIN, INTERVAL, len, plen, ph);
     }
 
+    /// The revert data of a deploy that must fail; a deploy that succeeds fails the test. (try/catch rather than
+    /// vm.expectRevert: the removal test showed a second expectRevert on a CREATE in one test did not bite.)
+    function _refusal(address h, address c, uint256 len, uint256 plen, bytes32 ph) internal returns (bytes memory) {
+        try new FrontDesk(h, owner, c, DESK_ID, BPS, MIN, INTERVAL, len, plen, ph) returns (FrontDesk d) {
+            revert(string.concat("deploy not refused: ", vm.toString(address(d))));
+        } catch (bytes memory err) {
+            return err;
+        }
+    }
+
+    function _refusedWith(bytes4 want, address h, address c, uint256 len, uint256 plen, bytes32 ph) internal {
+        assertEq(_refusal(h, c, len, plen, ph), abi.encodeWithSelector(want));
+    }
+
     /// Same prefix, other metadata of the same length: accepted at deploy, and as a site through publishKey,
     /// switchOn and submit.
     function test_genuine_acceptsMetadataVariant() public {
@@ -911,8 +925,7 @@ contract FrontDeskCodeRuleTest is DeskBase {
         assertEq(address(shorter).code.length, CODE_LEN - 1);
         MockCircuits[2] memory fakes = [longer, shorter];
         for (uint256 i = 0; i < 2; i++) {
-            vm.expectRevert(FrontDesk.NotCPU.selector);
-            _deployWith(address(hub), address(fakes[i]), CODE_LEN, PREFIX_LEN, PREFIX_HASH);
+            _refusedWith(FrontDesk.NotCPU.selector, address(hub), address(fakes[i]), CODE_LEN, PREFIX_LEN, PREFIX_HASH);
             fakes[i].mint(siteHolder, SITE_ID);
             vm.prank(siteHolder);
             vm.expectRevert(FrontDesk.NotCPU.selector);
@@ -930,8 +943,7 @@ contract FrontDeskCodeRuleTest is DeskBase {
             vm.etch(address(f), code);
             factory.register(address(f));
             assertEq(address(f).code.length, CODE_LEN);
-            vm.expectRevert(FrontDesk.NotCPU.selector);
-            _deployWith(address(hub), address(f), CODE_LEN, PREFIX_LEN, PREFIX_HASH);
+            _refusedWith(FrontDesk.NotCPU.selector, address(hub), address(f), CODE_LEN, PREFIX_LEN, PREFIX_HASH);
             vm.prank(siteHolder);
             vm.expectRevert(FrontDesk.NotCPU.selector);
             desk.switchOn(address(f), SITE_ID, MIN);
@@ -940,12 +952,18 @@ contract FrontDeskCodeRuleTest is DeskBase {
 
     /// A deploy whose rule differs from the hub's in any one value is refused.
     function test_constructor_refusesRuleThatDisagreesWithHub() public {
-        vm.expectRevert(FrontDesk.CodeRuleMismatch.selector);
-        _deployWith(address(hub), address(deskCpu), CODE_LEN + 1, PREFIX_LEN, PREFIX_HASH);
-        vm.expectRevert(FrontDesk.CodeRuleMismatch.selector);
-        _deployWith(address(hub), address(deskCpu), CODE_LEN, PREFIX_LEN - 1, PREFIX_HASH);
-        vm.expectRevert(FrontDesk.CodeRuleMismatch.selector);
-        _deployWith(address(hub), address(deskCpu), CODE_LEN, PREFIX_LEN, PREFIX_HASH ^ bytes32(uint256(1)));
+        _refusedWith(
+            FrontDesk.CodeRuleMismatch.selector, address(hub), address(deskCpu),
+            CODE_LEN + 1, PREFIX_LEN, PREFIX_HASH
+        );
+        _refusedWith(
+            FrontDesk.CodeRuleMismatch.selector, address(hub), address(deskCpu),
+            CODE_LEN, PREFIX_LEN - 1, PREFIX_HASH
+        );
+        _refusedWith(
+            FrontDesk.CodeRuleMismatch.selector, address(hub), address(deskCpu),
+            CODE_LEN, PREFIX_LEN, PREFIX_HASH ^ bytes32(uint256(1))
+        );
         // a hub with a shorter prefix also accepts the desk circuit; the desk's rule still has to be the hub's
         bytes memory base = type(MockCircuits).runtimeCode;
         bytes32 shortHash;
@@ -954,26 +972,25 @@ contract FrontDeskCodeRuleTest is DeskBase {
             shortHash := keccak256(add(base, 0x20), shortLen)
         }
         MockHub other = new MockHub(address(factory), CODE_LEN, shortLen, shortHash);
-        vm.expectRevert(FrontDesk.CodeRuleMismatch.selector);
-        _deployWith(address(other), address(deskCpu), CODE_LEN, PREFIX_LEN, PREFIX_HASH);
+        _refusedWith(
+            FrontDesk.CodeRuleMismatch.selector, address(other), address(deskCpu),
+            CODE_LEN, PREFIX_LEN, PREFIX_HASH
+        );
         _deployWith(address(other), address(deskCpu), CODE_LEN, shortLen, shortHash); // sibling success
     }
 
     /// An empty prefix, or a prefix longer than the code, is refused even when the hub reports the same rule.
     function test_constructor_refusesDegenerateRule() public {
         MockHub empty = new MockHub(address(factory), CODE_LEN, 0, keccak256(""));
-        vm.expectRevert(FrontDesk.BadCodeRule.selector);
-        _deployWith(address(empty), address(deskCpu), CODE_LEN, 0, keccak256(""));
+        _refusedWith(FrontDesk.BadCodeRule.selector, address(empty), address(deskCpu), CODE_LEN, 0, keccak256(""));
         // past the end of the code the copy is zero-padded, so the hash of code then 0x00 would match
         bytes32 padded = keccak256(bytes.concat(type(MockCircuits).runtimeCode, TRAILER, hex"00"));
         MockHub over = new MockHub(address(factory), CODE_LEN, CODE_LEN + 1, padded);
-        vm.expectRevert(FrontDesk.BadCodeRule.selector);
-        _deployWith(address(over), address(deskCpu), CODE_LEN, CODE_LEN + 1, padded);
+        _refusedWith(FrontDesk.BadCodeRule.selector, address(over), address(deskCpu), CODE_LEN, CODE_LEN + 1, padded);
     }
 
     /// A hub without the rule getters (for example the implementation before the upgrade): the deploy reverts.
     function test_constructor_refusesHubWithoutRuleGetters() public {
-        vm.expectRevert();
-        _deployWith(address(factory), address(deskCpu), CODE_LEN, PREFIX_LEN, PREFIX_HASH);
+        _refusal(address(factory), address(deskCpu), CODE_LEN, PREFIX_LEN, PREFIX_HASH);
     }
 }
