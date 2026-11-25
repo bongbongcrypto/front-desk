@@ -103,6 +103,21 @@ MUTANTS = [
     ("onERC721Received: any token id", [("|| tokenId != deskTokenId ||", "||")]),
     ("onERC721Received: after retire", [("tokenId != deskTokenId || retired) revert WrongNFT();", "tokenId != deskTokenId) revert WrongNFT();")]),
     ("pay: failed transfer ignored", [("        if (!ok) revert TransferFailed();\n", "")]),
+    ("constructor: zero hub", [(
+        "hub_ == address(0) || owner_ == address(0) || deskCircuits_ == address(0)",
+        "owner_ == address(0) || deskCircuits_ == address(0)")]),
+    ("constructor: zero owner", [(
+        "hub_ == address(0) || owner_ == address(0) || deskCircuits_ == address(0)",
+        "hub_ == address(0) || deskCircuits_ == address(0)")]),
+    ("constructor: zero desk circuits", [(
+        "hub_ == address(0) || owner_ == address(0) || deskCircuits_ == address(0)",
+        "hub_ == address(0) || owner_ == address(0)")]),
+    ("constructor: hub has code", [("        if (hub_.code.length == 0) revert NotAContract();\n", "")]),
+    ("constructor: minimum postage not zero", [(
+        "minPostage_ == 0 || minPostage_ > MAX_POSTAGE", "minPostage_ > MAX_POSTAGE")]),
+    ("constructor: minimum postage cap", [("minPostage_ == 0 || minPostage_ > MAX_POSTAGE", "minPostage_ == 0")]),
+    ("constructor: interval cap", [(
+        "        if (rateInterval_ > MAX_RATE_INTERVAL) revert IntervalTooLong(rateInterval_, MAX_RATE_INTERVAL);\n", "")]),
     ("constructor: share cap", [(
         "        if (deskShareBps_ > MAX_DESK_SHARE_BPS) revert ShareTooHigh(deskShareBps_, MAX_DESK_SHARE_BPS);\n", "")]),
     ("constructor: genuine desk circuit", [("        if (!_genuine(deskCircuits_)) revert NotCPU();\n", "")]),
@@ -116,6 +131,11 @@ MUTANTS = [
         "        if (ITapeSendHub(hub_).circuitCodePrefixLength() != prefixLength_) revert CodeRuleMismatch();\n", "")]),
     ("constructor: prefix hash agrees with the hub", [(
         "        if (ITapeSendHub(hub_).circuitCodePrefix() != prefixHash_) revert CodeRuleMismatch();\n", "")]),
+    ("constructor: rule getters not read", [
+        ("        if (ITapeSendHub(hub_).circuitCodeLength() != codeLength_) revert CodeRuleMismatch();\n", ""),
+        ("        if (ITapeSendHub(hub_).circuitCodePrefixLength() != prefixLength_) revert CodeRuleMismatch();\n", ""),
+        ("        if (ITapeSendHub(hub_).circuitCodePrefix() != prefixHash_) revert CodeRuleMismatch();\n", "")],
+     "test_constructor_refusesHubWithoutRuleGetters"),
     ("genuine: code length", [("        if (circuits.code.length != circuitCodeLength) return false;\n", "")]),
     ("genuine: code prefix hash", [("        if (_codePrefixHash(circuits) != circuitCodePrefix) return false;\n", "")]),
     ("genuine: whole code hashed instead of the prefix", [(
