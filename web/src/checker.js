@@ -54,7 +54,7 @@ function buttons() {
 const MISSING = {
   container: "Open the site's container in TapeOut. The hub reports it as not opened.",
   key: 'Publish a TapeSend key for this site in the TapeSend app. This checker does not publish keys.',
-  live: 'Bind the name in DomainBinding with bind(name, container, months), so the gateway serves the site. This checker does not send it.',
+  live: 'Bind the name in DomainBinding with bind(name, container, months), or renew it, so the gateway serves the site. This checker does not send it.',
   desk: 'Switch the desk on below, as the holder, with a postage floor.',
 };
 
@@ -120,7 +120,7 @@ async function check(nameText) {
   } else {
     try {
       const live = decode.bool(await call(BINDING, calldata('isContainerLive', kf.container)));
-      row('r-live', live ? 'yes' : 'no', live ? 'live' : 'not live: the name is not bound for this container');
+      row('r-live', live ? 'yes' : 'no', live ? 'live (DomainBinding isContainerLive is true)' : 'not live (DomainBinding isContainerLive is false)');
       if (!live) missing.push('live');
     } catch (e) {
       row('r-live', 'unknown', readFailure(e));
