@@ -2,6 +2,11 @@
 // Runs in CI after `npm ci` (web/) from the committed lockfile.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import * as abi from '../src/abi.js';
@@ -132,6 +137,48 @@ test('Error(string), unknown and malformed revert data', () => {
   assert.equal(abi.decodeRevert('0x12').name, 'unknown');
 });
 
+test('Error(string) whose length runs past the data is unknown, and nothing that size is built', () => {
+  // a node answers Error(string) with a declared length of 16 MiB and no string bytes
+  const t0 = Date.now();
+  const r = abi.decodeRevert('0x08c379a0' + w(32n) + w(0x1000000n));
+  assert.equal(r.name, 'unknown', `decoded as ${r.name} with a ${r.args[0] ? r.args[0].length : 0}-character string`);
+  assert.equal(abi.decodeRevert('0x08c379a0' + w(64n) + w(1n)).name, 'unknown'); // offset past the data
+  assert.equal(abi.decodeRevert('0x08c379a0' + w(33n) + w(0n) + w(0n)).name, 'unknown'); // offset not word aligned
+  assert.ok(Date.now() - t0 < 1000, `took ${Date.now() - t0} ms`);
+});
+
+// ------------------------------------------------------------------ build config refusals
+
+const BUILD = fileURLToPath(new URL('../build.mjs', import.meta.url));
+function buildWith(edit) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fd-build-'));
+  const cfg = JSON.parse(fs.readFileSync(fileURLToPath(new URL('../site.config.json', import.meta.url)), 'utf8'));
+  edit(cfg);
+  fs.writeFileSync(path.join(dir, 'c.json'), JSON.stringify(cfg));
+  return spawnSync(process.execPath, [BUILD, '--config', path.join(dir, 'c.json'), '--out', path.join(dir, 'index.html')], { encoding: 'utf8' });
+}
+const SITE_CFG = { circuits: '0x10af08dc3a03076d6e58054392c357ba22873c24', tokenId: '4' };
+const DESK_CFG = '0x' + '44'.repeat(20);
+
+test('build refuses an explorer link that is not an https URL', () => {
+  for (const bad of ['javascript:alert(document.domain)//', 'data:text/html,x', 'http://example.com/tx/']) {
+    const r = buildWith((c) => { c.explorerTx = bad; });
+    assert.notEqual(r.status, 0, `explorerTx ${bad} was accepted`);
+    assert.match(r.stderr, /explorerTx/);
+  }
+  assert.equal(buildWith(() => {}).status, 0, 'the mainnet config no longer builds');
+});
+
+test('build refuses a site without its pinned endpoint', () => {
+  const r = buildWith((c) => { c.desk = DESK_CFG; c.site = { ...SITE_CFG }; });
+  assert.notEqual(r.status, 0, 'a site without an endpoint was accepted');
+  assert.match(r.stderr, /site\.endpoint/);
+  const bad = buildWith((c) => { c.desk = DESK_CFG; c.site = { ...SITE_CFG, endpoint: '0x1234' }; });
+  assert.notEqual(bad.status, 0, 'a short endpoint was accepted');
+  const ok = buildWith((c) => { c.desk = DESK_CFG; c.site = { ...SITE_CFG, endpoint: '0x' + '00'.repeat(11) + 'c4' + 'ab'.repeat(20) }; });
+  assert.equal(ok.status, 0, `a site with an endpoint did not build: ${ok.stderr}`);
+});
+
 test('digest equality check: browser digest = keccak256(ref ‖ keccak256(payload)), and the check bites', () => {
   const pub = publicKeyOf(sha256(utf8('front-desk/test/digest-key')));
   const payload = seal({
@@ -192,6 +239,27 @@ test('rpc: a dead node moves on to the fallback; both dead is unknown, not zero'
   await assert.rejects(createRpc([A, B], { fetchImpl: x.f }).call('eth_chainId'), RpcDownError);
   x = fakeFetch({ [A]: new TypeError('down'), [B]: new TypeError('down') });
   await assert.rejects(createRpc([A, B], { fetchImpl: x.f }).call('eth_chainId'), (e) => e instanceof RpcDownError && e.tried.join() === 'a.example,b.example');
+});
+
+test('rpc: a call that started on a dead node still tries the fallback after another call moved the preference', async () => {
+  // call 1 waits on A while call 2 fails on A at once, succeeds on B and makes B the preferred node.
+  // Call 1 must then go on to B, not back to A.
+  const A = 'https://a.example', B = 'https://b.example';
+  const calls = [];
+  const f = async (url) => {
+    calls.push(url);
+    if (url === A) {
+      if (calls.filter((u) => u === A).length === 1) await new Promise((r) => setTimeout(r, 30));
+      throw new TypeError('down');
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify({ jsonrpc: '2.0', id: 1, result: '0xc4' }) };
+  };
+  const rpc = createRpc([A, B], { fetchImpl: f });
+  const one = rpc.call('eth_chainId');
+  const two = rpc.call('eth_chainId');
+  assert.equal(await two, '0xc4');
+  assert.equal(await one, '0xc4', 'the slow call gave up without asking the fallback');
+  assert.equal(calls.filter((u) => u === A).length, 2, `node A was asked ${calls.filter((u) => u === A).length} times`);
 });
 
 test('rpc: a revert is an answer, never retried on another node', async () => {

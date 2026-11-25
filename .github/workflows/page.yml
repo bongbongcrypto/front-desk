@@ -9,6 +9,9 @@ on:
     branches: [feat/page]
     paths:
       - 'web/**'
+      - 'contracts/**'
+      - 'k1/config.json'
+      - 'ci/**'
       - '.github/workflows/page.yml'
   workflow_dispatch:
 
@@ -53,10 +56,12 @@ jobs:
       - name: Unit tests (sealing vectors, page ABI, errors, digest check, amounts, RPC failover)
         run: node --test web/test/vectors.test.mjs web/test/page.test.mjs
       - name: Cross-check page constants against forge inspect and cast calldata
+        if: ${{ !cancelled() }}
         env:
           REQUIRE_FOUNDRY: '1'
         run: node --test web/test/crosscheck.test.mjs
       - name: Build the page (mainnet config) twice and compare, and the checker
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           node web/build.mjs --config web/site.config.json --out web/dist/index.html | tee -a "$GITHUB_STEP_SUMMARY"
@@ -65,12 +70,16 @@ jobs:
           echo "build is reproducible: $(cat web/dist/index.html.sha256)" | tee -a "$GITHUB_STEP_SUMMARY"
           node web/build.mjs --page checker --config web/site.config.json --out web/dist/checker.html | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Shipped code against the TAP-10 vectors and the reference module
+        if: ${{ !cancelled() }}
         run: DIST=web/dist/index.html node --test web/test/bundle.test.mjs
       - name: Start the fork
+        if: ${{ !cancelled() }}
         run: bash web/test/anvil-start.sh
       - name: Set up the fork (desk deployed, real circuits, demo site switched on)
+        if: ${{ !cancelled() }}
         run: bash web/test/fork-setup.sh
       - name: Build the test page (fork config) and check that the config is the difference
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           node web/build.mjs --config web/test/out/page.config.json --out web/dist/test/index.html | tee -a "$GITHUB_STEP_SUMMARY"
@@ -83,14 +92,22 @@ jobs:
             console.log("test build = mainnet build except the config block");
           ' | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Published build (mainnet config) starts in Chrome and says it is not switched on
+        if: ${{ !cancelled() }}
         run: CHECK=not-configured OUT=web/test/out/mainnet PAGE=web/dist/index.html node web/test/journey.mjs
       - name: Journey in headless Chrome (no wallet, rejected, send, receipt, demo inbox, refusals, wrong network, implementation warning, unknown receipt, RPC fallback)
+        if: ${{ !cancelled() }}
         run: OUT=web/test/out/journey PAGE=web/dist/test/index.html node web/test/journey.mjs
       - name: Site checker in headless Chrome (name lookup, bad names, non-holder refused, holder switch-on)
+        if: ${{ !cancelled() }}
         run: CHECK=checker OUT=web/test/out/checker PAGE=web/dist/test/checker.html node web/test/journey.mjs
       - name: Published checker (mainnet config) in headless Chrome
+        if: ${{ !cancelled() }}
         run: CHECK=checker-mainnet OUT=web/test/out/checker-mainnet PAGE=web/dist/checker.html node web/test/journey.mjs
+      - name: Mutant run (receipt digest comparison taken out, the digest-forged probe must fail)
+        if: ${{ !cancelled() }}
+        run: bash web/test/page-mutant.sh
       - name: Removal test (hub.send taken out, the journey must fail on the inbox step)
+        if: ${{ !cancelled() }}
         run: bash web/test/page-removal.sh
       - name: Collect logs
         if: always()
