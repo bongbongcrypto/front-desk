@@ -80,7 +80,7 @@ page_mutant no-demo index "$NODEMO" no-demo no-demo no-demo 'demo copy on a page
   "if (!DEMO_SECRET) for (const el of document.querySelectorAll('[data-demo]')) el.remove(); // guard: no demo copy without a demo key" '// mutant: demo copy kept'
 
 # item 5: the claim check, with the direct sender swapped for one that holds a circuit (the desk); the page is unchanged
-page_mutant claim index "$CFG" '' send,receipt,product-claim product-claim 'did not revert NotHolder' web/test/journey.mjs \
+page_mutant claim index "$CFG" '' send,product-claim product-claim 'did not revert NotHolder' web/test/journey.mjs \
   'const DIRECT_FROM = FORK.visitor; // the sender of the direct hub.send below' 'const DIRECT_FROM = FORK.desk; // mutant: a sender that holds the desk circuit'
 
 # item 7: the network checks of a send (all three, since each one alone stops the send)

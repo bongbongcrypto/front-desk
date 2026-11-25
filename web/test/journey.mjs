@@ -815,6 +815,9 @@ await step('send', async () => {
   const end = await waitFor(SEND_ENDED, 60000, 'the send did not finish');
   ctx.sealed = await text('sealed-digest');
   must(['included', 'digest-mismatch'].includes(end), `send ended in state ${end}: ${await text('status')}`);
+  // kept here, so the claim probe can run after this step alone (the claim mutant runs send and product-claim)
+  ctx.idx = BigInt(await text('r-index'));
+  ctx.hash = lower(await text('r-tx'));
   return `ended in ${end}`;
 });
 
@@ -822,8 +825,7 @@ await step('receipt', async () => {
   must(!(await ev(`document.getElementById('receipt').hidden`)), 'receipt not shown');
   must((await text('r-digest-sealed')) === ctx.sealed, 'receipt shows another sealed digest');
   must(/^0x[0-9a-f]{64}$/.test(await text('r-tx')), 'no transaction hash');
-  ctx.idx = BigInt(await text('r-index'));
-  ctx.hash = lower(await text('r-tx'));
+  must(BigInt(await text('r-index')) === ctx.idx, 'the receipt shows another inbox index');
   must((await text('r-postage')) === '0.0005 OKB' && (await text('r-site')) === '0.0004 OKB' && (await text('r-desk')) === '0.0001 OKB', 'postage split differs');
   must(lower(await text('r-sender')) === `${lower(FORK.visitor)} (test send)`, `receipt payer line: ${await text('r-sender')}`);
   await shot('03-receipt');
