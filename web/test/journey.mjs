@@ -338,7 +338,7 @@ function finish() {
 }
 
 // the site checker on the fork: the demo site by name, bad names, a non-holder refused, the holder switching on
-if (process.env.CHECK === 'checker') {
+if (process.env.CHECK === 'checker' || process.env.CHECK === 'checker-mainnet') {
   const K1 = JSON.parse(fs.readFileSync(path.join(here, '..', '..', 'k1', 'config.json'), 'utf8'));
   const BINDING = '0x68809fd2fb343aa57d0aeb7f33defe477c9666f9';
   const v = (id) => ev(`document.getElementById(${JSON.stringify(id)}).dataset.v`);
@@ -349,6 +349,24 @@ if (process.env.CHECK === 'checker') {
     must((await click('check')) === 'clicked', 'check button disabled');
     return waitFor(`(() => { const s = document.getElementById('status').dataset.state; return ['clicked', 'checking'].includes(s) ? '' : s; })()`, 30000, `the check of ${name} did not finish`);
   };
+  if (process.env.CHECK === 'checker-mainnet') {
+    // the published checker (mainnet config, no desk yet): reads the site, leaves the desk row unknown, offers no switch-on
+    await step('checker-mainnet', async () => {
+      await loadPage('none');
+      await waitFor(`document.getElementById('status').dataset.state === 'ready'`, 20000, 'the checker did not reach ready');
+      const end = await runCheck(FORK.siteName);
+      must(end === 'checked', `check ended in ${end}: ${await text('status')}`);
+      must(pageErrors.length === 0, `page errors: ${pageErrors.join(' | ')}`);
+      must(lower(await text('r-circuits')) === lower(K1.site.circuits), `processor ${await text('r-circuits')}`);
+      must((await v('r-desk')) === 'unknown' && (await text('r-desk')) === 'desk not deployed yet', `desk row ${await text('r-desk')}`);
+      must(await ev(`document.getElementById('holder').hidden && document.getElementById('form-block').hidden`), 'switch-on or form block shown without a desk');
+      must(await ev(`document.getElementById('test-label').hidden`), 'the mainnet checker shows the test label');
+      must(/1 could not be read/.test(await text('status')), `status ${await text('status')}`);
+      await shot('09-checker-mainnet');
+      return await text('status');
+    });
+    finish();
+  }
   await step('checker-read', async () => {
     await loadPage('wallet');
     await waitFor(`document.getElementById('status').dataset.state === 'ready'`, 20000, 'the checker did not reach ready');
@@ -401,6 +419,8 @@ if (process.env.CHECK === 'checker') {
     await loadPage('wallet', FORK.siteHolder);
     await waitFor(`document.getElementById('status').dataset.state === 'ready'`, 20000, 'not ready');
     must((await runCheck(FORK.siteName)) === 'checked', 'check failed');
+    must((await ev(`document.getElementById('floor').value`)) === '0.0005', 'floor field does not show the current floor');
+    must(!(await ev(`document.getElementById('floor-note').hidden`)) && /floor of 0\.0005 OKB\. Switching on again replaces it/.test(await text('floor-note')), `floor note: ${await text('floor-note')}`);
     await fill('floor', '0.0001');
     await mark();
     must((await click('switch-check')) === 'clicked', 'switch-check disabled');

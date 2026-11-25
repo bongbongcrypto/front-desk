@@ -88,6 +88,8 @@ jobs:
         run: OUT=web/test/out/journey PAGE=web/dist/test/index.html node web/test/journey.mjs
       - name: Site checker in headless Chrome (name lookup, bad names, non-holder refused, holder switch-on)
         run: CHECK=checker OUT=web/test/out/checker PAGE=web/dist/test/checker.html node web/test/journey.mjs
+      - name: Published checker (mainnet config) in headless Chrome
+        run: CHECK=checker-mainnet OUT=web/test/out/checker-mainnet PAGE=web/dist/checker.html node web/test/journey.mjs
       - name: Removal test (hub.send taken out, the journey must fail on the inbox step)
         run: bash web/test/page-removal.sh
       - name: Collect logs

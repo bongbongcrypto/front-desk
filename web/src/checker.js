@@ -56,6 +56,8 @@ const MISSING = {
   key: 'Publish a TapeSend key for this site in the TapeSend app. This checker does not publish keys.',
   live: 'Bind the name in DomainBinding with bind(name, container, months), or renew it, so the gateway serves the site. This checker does not send it.',
   desk: 'Switch the desk on below, as the holder, with a postage floor.',
+  'desk-bound': 'The desk holds this endpoint for another token, so a switch-on from this token is refused.',
+  'desk-closed': 'The desk is switched on for this site but does not accept notes now (accepting returned false). Check the key row, and whether the desk is retired.',
 };
 
 async function check(nameText) {
@@ -129,20 +131,22 @@ async function check(nameText) {
   }
 
   // desk
+  let current = null;
   if (!CFG.desk) {
     row('r-desk', 'unknown', 'desk not deployed yet');
     unknown++;
   } else {
     try {
-      const [site, acc] = await Promise.all([
+      const [site, acc] = (current = await Promise.all([
         call(CFG.desk, calldata('siteOf', kf.endpoint)).then(decode.siteOf),
         call(CFG.desk, calldata('accepting', kf.endpoint)).then(decode.accepting),
-      ]);
+      ]));
       if (site.circuits === ZERO_ADDR) {
         row('r-desk', 'no', 'not switched on');
         missing.push('desk');
       } else if (lower(site.circuits) !== lower(circuits) || site.tokenId !== parsed.token) {
         row('r-desk', 'no', `this endpoint is bound to token ${site.tokenId} on ${site.circuits}`);
+        missing.push('desk-bound');
       } else if (!site.on) {
         row('r-desk', 'no', 'switched off by the holder');
         missing.push('desk');
@@ -151,6 +155,7 @@ async function check(nameText) {
         missing.push('desk');
       } else if (!acc.ok) {
         row('r-desk', 'no', `switched on, floor ${formatOkb(site.floor)} OKB, but not accepting notes now`);
+        missing.push('desk-closed');
       } else {
         row('r-desk', 'yes', `switched on, floor ${formatOkb(acc.floor)} OKB`);
       }
@@ -174,6 +179,12 @@ async function check(nameText) {
 
   S.target = { name: parsed.name, circuits, token: parsed.token, holder: kf.current, endpoint: kf.endpoint };
   if (CFG.desk) {
+    // a site already switched on keeps its floor in the field: a switch-on sets the floor again
+    const on = current && current[0].on && lower(current[0].circuits) === lower(circuits) && current[0].tokenId === parsed.token;
+    if (on) $('floor').value = formatOkb(current[0].floor);
+    else if (S.minPostage !== null) $('floor').value = formatOkb(S.minPostage);
+    $('floor-note').hidden = !on;
+    if (on) setText('floor-note', `The site is switched on with a floor of ${formatOkb(current[0].floor)} OKB. Switching on again replaces it with the floor above.`);
     $('holder').hidden = false;
     $('form-block').hidden = false;
     setText('config-block', configBlock(circuits, parsed.token));
