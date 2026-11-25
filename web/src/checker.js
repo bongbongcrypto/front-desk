@@ -3,7 +3,7 @@
 // switch for the site. A failed read is shown as "could not read", never as "no". The holder can check the desk's
 // switchOn with eth_call and then send it from their own wallet. The page publishes no key and binds no name.
 // Every chain-supplied or visitor string is rendered with textContent.
-import { IMPL_SLOT, calldata, decode, decodeRevert, formatOkb, parseOkb, parseSiteName } from './abi.js';
+import { IMPL_SLOT, calldata, decode, decodeRevert, endpointFor, formatOkb, parseOkb, parseSiteName } from './abi.js';
 import { explainSwitchOn } from './explain.js';
 import { createRpc, RevertError, RpcDownError, RpcError, revertDataOf } from './rpc.js';
 
@@ -13,6 +13,8 @@ const lower = (s) => String(s).toLowerCase();
 const CHAIN_HEX = '0x' + CFG.chainId.toString(16);
 const ZERO_ADDR = '0x' + '0'.repeat(40);
 const rpc = createRpc(CFG.rpc, { chainId: CHAIN_HEX });
+// each configured node on its own (no failover): a switch-on check must pass on every node, not on one node's word
+const NODES = CFG.rpc.map((url) => ({ host: new URL(url).host, rpc: createRpc([url], { chainId: CHAIN_HEX }) }));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // TapeKit kernel/src/config.js L2_CONTRACTS at the pinned commit (shared by Base and X Layer)
 const FACTORY = '0x1f09daefa827f02cbb40967cc91b259763760761';
@@ -107,6 +109,14 @@ async function check(nameText) {
     const why = readFailure(e);
     for (const id of ['r-holder', 'r-container', 'r-key', 'r-live', 'r-desk']) row(id, 'unknown', why);
     setStatus(e instanceof RevertError ? 'hub-refused' : 'rpc-down', `The TapeSend hub did not report token ${parsed.token} on this processor: ${why}. The token may not exist.`);
+    return;
+  }
+  // the endpoint is the container's on X Layer; a node that reports another one is not followed, and no config block
+  // is given for it
+  const derived = endpointFor(kf.container, CFG.chainId);
+  if (lower(kf.endpoint) !== derived) { // guard: the endpoint is derived from the container
+    for (const id of ['r-holder', 'r-container', 'r-key', 'r-live', 'r-desk']) row(id, 'unknown', `the hub reported endpoint ${kf.endpoint}, not ${derived} of container ${kf.container}`);
+    setStatus('endpoint-mismatch', `The node reported endpoint ${kf.endpoint} for ${parsed.name}, which is not the endpoint ${derived} of its container ${kf.container}. Nothing more is read for it, and no config block is given.`);
     return;
   }
   row('r-holder', kf.current === ZERO_ADDR ? 'no' : 'yes', kf.current === ZERO_ADDR ? 'no holder' : kf.current);
@@ -300,14 +310,17 @@ async function onSwitchCheck() {
     if (!(await implPinned())) return;
     if (!(await connect())) return;
     const data = calldata('switchOn', target.circuits, target.token, floor);
-    try {
-      await call(CFG.desk, data, S.account);
-    } catch (e) {
-      if (e instanceof RevertError) {
-        const x = explainSwitchOn(decodeRevert(e.data), { account: S.account, holder: target.holder });
-        setStatus(x.state, x.text);
-      } else setStatus('rpc-down', `The desk check could not run: ${readFailure(e)}.`);
-      return;
+    // the desk check runs on every configured node, and each one must accept it
+    for (const node of NODES) { // guard: the switch-on check passes on every node
+      try {
+        await node.rpc.call('eth_call', [{ from: S.account, to: CFG.desk, data }, 'latest']);
+      } catch (e) {
+        if (e instanceof RevertError) {
+          const x = explainSwitchOn(decodeRevert(e.data), { account: S.account, holder: target.holder });
+          setStatus(x.state, x.text);
+        } else setStatus('node-unconfirmed', `The desk check could not run on ${node.host}, so switching on stays closed: ${readFailure(e)}.`);
+        return;
+      }
     }
     // the check ran for the floor read when it started; a field that changed since then needs a new check
     if ($('floor').value !== floorText) {
@@ -407,7 +420,7 @@ async function onSwitchSend() {
       setStatus('switch-failed', `Transaction ${hash} failed. The desk was not switched on.`);
       return;
     }
-    S.busy = false;
+    // still busy: Check and the name field stay locked until the check below and the read-back end
     await check(ready.target.name);
     $('switch-tx').hidden = false;
     // "switched on" is shown when the desk itself reads back the site on, with this floor, from this holder
@@ -415,7 +428,8 @@ async function onSwitchSend() {
     try {
       site = decode.siteOf(await call(CFG.desk, calldata('siteOf', ready.target.endpoint)));
     } catch {}
-    if (!site || !site.on || site.floor !== ready.floor || lower(site.holder) !== ready.account) {
+    const same = site && lower(site.circuits) === lower(ready.target.circuits) && site.tokenId === ready.target.token;
+    if (!same || !site.on || site.floor !== ready.floor || lower(site.holder) !== ready.account) { // guard: read-back is this site
       setStatus('switch-unknown', `Transaction ${hash} was included, but the desk ${site ? 'does not show' : 'could not be read to confirm'} the site switched on with a floor of ${formatOkb(ready.floor)} OKB from ${ready.account}. Look it up on the explorer.`);
       return;
     }

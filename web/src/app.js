@@ -14,6 +14,8 @@ const lower = (s) => String(s).toLowerCase();
 const short = (h) => (typeof h === 'string' && h.length > 14 ? `${h.slice(0, 8)}…${h.slice(-6)}` : String(h));
 const CHAIN_HEX = '0x' + CFG.chainId.toString(16);
 const rpc = createRpc(CFG.rpc, { chainId: CHAIN_HEX });
+// each configured node on its own (no failover), so a send can be confirmed on every node and not on one node's word
+const NODES = CFG.rpc.map((url) => ({ host: new URL(url).host, rpc: createRpc([url], { chainId: CHAIN_HEX }) }));
 // the network the receipt names: X Layer on the published page, the CI fork on a test build
 const NET = CFG.networkLabel || (CFG.test ? 'CI fork' : 'X Layer');
 // sender used to check a note before any wallet is connected; no key exists for it, so it never sends
@@ -317,7 +319,7 @@ async function sealNote(from) {
   const content = encodeNote({ body: deskNoteBody({ visitor: from, reply, text }), ts: Date.now() });
   const payload = seal({ content, recipients, to: S.site, from: S.deskEndpoint, hub: CFG.hub, ref: ZERO32, chainId: CFG.chainId });
   const digest = digestOf(fromHex(ZERO32), payload);
-  const sealed = { payload, digest, key: acc.key, from, value, data: encodeSubmit(S.site, ZERO32, payload, acc.key), slots: recipients.length };
+  const sealed = { payload, digest, key: acc.key, floor: acc.floor, from, value, data: encodeSubmit(S.site, ZERO32, payload, acc.key), slots: recipients.length };
   S.sealed = sealed;
   $('sealed').hidden = false;
   setText('sealed-size', `${payload.length} bytes`);
@@ -444,6 +446,32 @@ async function confirmBeforeSend(sealed) {
   if (!Array.isArray(accounts) || lower(accounts[0] || '') !== lower(sealed.from)) {
     setStatus('account-changed', 'The wallet account changed after the note was sealed. Nothing was sent. Send again to seal it for the new account.');
     return false;
+  }
+  return await nodesAgree(sealed);
+}
+
+// every configured node is asked on its own for the hub implementation and the site's key and floor, and each answer
+// must equal what the note was sealed and priced with. One node that lies cannot pick the key a note is sealed to or
+// the postage it pays. A node that cannot answer stops the send too: the values are then unknown.
+async function nodesAgree(sealed) {
+  for (const node of NODES) { // guard: the site key, floor and hub implementation agree on every node
+    let impl;
+    let acc;
+    try {
+      impl = decode.address(await node.rpc.call('eth_getStorageAt', [CFG.hub, IMPL_SLOT, 'latest']));
+      acc = decode.accepting(await node.rpc.call('eth_call', [{ to: CFG.desk, data: calldata('accepting', S.site) }, 'latest']));
+    } catch (e) {
+      setStatus('node-unconfirmed', `The site key and floor could not be confirmed on ${node.host} just before sending, so nothing was sent. ${explainError(e).text}`);
+      return false;
+    }
+    const differs = [];
+    if (lower(impl) !== lower(CFG.hubImplementation)) differs.push(`hub implementation ${impl}`);
+    if (lower(acc.key) !== lower(sealed.key)) differs.push(`site key ${acc.key}`);
+    if (acc.floor !== sealed.floor || acc.floor !== S.floor) differs.push(`floor ${okb(acc.floor)}`);
+    if (differs.length) {
+      setStatus('node-disagrees', `${node.host} reports ${differs.join(', ')}, not what this note was sealed and priced with. The nodes disagree, so nothing was sent. Reload the page to read the site again.`);
+      return false;
+    }
   }
   return true;
 }
@@ -599,6 +627,10 @@ async function verifyDelivery(send) {
   } catch (e) {
     return sendUnknown(send, e);
   }
+  // the desk receipt must name this wallet, this postage and the site share of the delivery record
+  if (lower(rc.sender) !== lower(sealed.from) || rc.postage !== sealed.value || rc.siteShare !== d.siteShare) { // guard: desk receipt equals this send
+    return sendUnknown(send, new Error(`the desk receipt names payer ${rc.sender} and postage ${okb(rc.postage)}, not this send.`));
+  }
   const stored = entry ? entry.digest : null;
   const fromDesk = entry && lower(entry.from) === lower(S.deskContainer);
   // the delivery record must also name this wallet and this postage
@@ -656,6 +688,8 @@ function inboxError(e) {
 // ------------------------------------------------------------------ demo inbox
 
 const NOTE_FROM = /^Front Desk note from (0x[0-9a-f]{40})$/m;
+// Sent logs to one site in one block that the page reads at most; the desk lets one sender send once a minute
+const MAX_BLOCK_LOGS = 500;
 
 async function loadInbox(focus) {
   if (!S.site) return;
@@ -717,6 +751,7 @@ function showOpenError(li, e) {
 async function openEntry(li, i, entry) {
   const bn = toQuantity(entry.blockNumber);
   const logs = await rpc.call('eth_getLogs', [{ fromBlock: bn, toBlock: bn, address: CFG.hub, topics: [TOPIC.Sent[0], S.site] }]);
+  if (Array.isArray(logs) && logs.length > MAX_BLOCK_LOGS) throw new Error(`the node answered ${logs.length} logs for one block; more than ${MAX_BLOCK_LOGS} are not read`);
   let sent = null;
   for (const l of logs || []) {
     const x = decodeSent(l);

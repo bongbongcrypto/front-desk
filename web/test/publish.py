@@ -28,6 +28,7 @@ SEG = 98304  # the kernel's readRange segment
 DECOY = 'publish-bite-check.txt'
 MAINNET_PRICE = 20_000_000  # 0.02 gwei in wei, the X Layer gas price in the plan (eth_gasPrice read 20,000,001 on 11-25)
 OUT = os.environ.get('PUBLISH_OUT', 'web/test/out/publish.json')
+MAX_FILE = CHUNK * 350  # CHUNK_MAX x CHUNKS_MAX: the registry holds no larger file
 
 # ------------------------------------------------------------------ keccak-256 (selectors are recomputed, not trusted)
 
@@ -113,8 +114,14 @@ def words(h):
 
 def abi_bytes(h, at=0):
     b = bytes.fromhex(h[2:])
+    if len(b) < 32 * at + 32:
+        raise ValueError(f'answer of {len(b)} bytes has no word {at}')
     o = int.from_bytes(b[32 * at:32 * at + 32], 'big')
+    if o + 32 > len(b):
+        raise ValueError(f'bytes offset {o} runs past the answer of {len(b)} bytes')
     n = int.from_bytes(b[o:o + 32], 'big')
+    if o + 32 + n > len(b):
+        raise ValueError(f'bytes length {n} at offset {o} runs past the answer of {len(b)} bytes')
     return b[o + 32:o + 32 + n]
 
 
@@ -193,8 +200,11 @@ def verify(rpc, box, path, expect_len, expect_sha, expect_bytes=None, expect_chu
     problems = []
     if chunks == 0:
         return ['no such file (chunkCount 0)'], {'chunkCount': 0}
-    if size != expect_len:
-        problems.append(f'fileInfo.size {size} is not {expect_len}')
+    # a size or chunk count other than the expected one is reported before any read: the node's number is not
+    # read up to, and nothing over the registry's own limits is read at all
+    if size != expect_len or size > MAX_FILE or chunks > 350:
+        return [f'fileInfo.size {size} is not {expect_len}' if size != expect_len else f'fileInfo.size {size} is over {MAX_FILE}'], \
+            {'size': size, 'chunkCount': chunks}
     if expect_chunks is not None and chunks != expect_chunks:
         problems.append(f'fileInfo.chunkCount {chunks} is not {expect_chunks}')
     if ct != ctype:
@@ -277,7 +287,13 @@ def receipt(rpc, h):
 
 def send(rpc, frm, data):
     h = rpc('eth_sendTransaction', [{'from': frm, 'to': REG, 'data': data, 'value': '0x0'}])
+    if not (isinstance(h, str) and len(h) == 66 and h.startswith('0x') and all(c in '0123456789abcdefABCDEF' for c in h[2:])):
+        raise RuntimeError(f'the node returned no transaction hash: {str(h)[:80]}')
     r = receipt(rpc, h)
+    # the receipt is used for its logs and gas when it is this transaction's, from this sender to the registry
+    got = (str(r.get('transactionHash', '')).lower(), str(r.get('from', '')).lower(), str(r.get('to', '')).lower())
+    if got != (h.lower(), frm.lower(), REG):
+        raise RuntimeError(f'receipt for {h} names transaction {got[0]}, from {got[1]}, to {got[2]}')
     if r['status'] != '0x1':
         raise RuntimeError(f'transaction {h} reverted')
     return h, r
@@ -418,12 +434,31 @@ def fork(rec):
     log(f'SiteRegistry publish on the fork: {n} transactions, {total} gas, read-back sha256 equals the build', rec)
 
 
+def out_refused(out, page):
+    """Why the record path is refused, or None. Checked before anything is read, sent or written."""
+    real = os.path.realpath(out)
+    if not real.endswith('.json'):
+        return f'PUBLISH_OUT {out} is not a .json file'
+    built = {os.path.realpath(page + x) for x in ('', '.sha256', '.manifest.json')}
+    if real in built:
+        return f'PUBLISH_OUT {out} is the page or its .sha256 or manifest'
+    dirs = [os.path.realpath(os.path.join('web', 'test', 'out'))]
+    if os.environ.get('RUNNER_TEMP'):
+        dirs.append(os.path.realpath(os.environ['RUNNER_TEMP']))
+    if not any(real.startswith(d + os.sep) for d in dirs):
+        return f'PUBLISH_OUT {out} is outside web/test/out and $RUNNER_TEMP'
+    return None
+
+
 def main():
     if len(sys.argv) == 4 and sys.argv[1] == '--read-only':
         read_only(sys.argv[2], sys.argv[3])
         return
     if len(sys.argv) != 1:
         raise SystemExit('usage: publish.py | publish.py --read-only <rpc url> <file>')
+    why = out_refused(OUT, os.environ.get('PAGE', 'web/dist/index.html'))
+    if why:
+        raise SystemExit(f'refused: {why}')
     rec = {'result': 'fail'}
     try:
         fork(rec)

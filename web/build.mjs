@@ -41,6 +41,7 @@ const rel = (p) => path.relative(ROOT, p).split(path.sep).join('/');
 
 const BANNED = [
   [/—/, 'em dash'],
+  [/\u2013/, 'en dash'],
   [/\bonly\b/i, '"only"'],
   [/\bfirst\b/i, '"first"'],
   [/no other way/i, '"no other way"'],
@@ -195,6 +196,11 @@ function pageConfig(file) {
     networkLabel: site.test ? 'CI fork' : 'X Layer',
   };
   if (cfg.chainId !== 196) die('chain id must be 196');
+  // the test label is shown as the page banner, so the copy rules apply to it like to the page text
+  if (cfg.test) {
+    const p = copyProblems(cfg.test);
+    if (p.length) die(`test label breaks the copy rules: ${p.join('; ')}`);
+  }
   return cfg;
 }
 

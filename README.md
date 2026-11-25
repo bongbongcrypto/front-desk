@@ -46,8 +46,9 @@ withdrawn by pull. Full rules and every refusal: [SPEC.md](SPEC.md).
   journey and the site checker in headless Chrome on a fork of X Layer mainnet, with a test wallet on an anvil dev
   account that holds no circuit. The built page is then published to SiteRegistry on the fork as the site holder
   (`web/test/publish.py`), read back the way the TapeKit kernel reads it, and must hash to the build's sha256; gas
-  and cost are logged. Each page guard is then taken out in turn and its probe must fail, and the journey
-  must fail on the inbox check with the desk's `hub.send` taken out.
+  and cost are logged. The page guards listed in `web/test/page-mutant.sh` (a chosen set, not every guard) are then
+  taken out one at a time and the probe or unit test named for each must fail, and the journey must fail on the inbox
+  check with the desk's `hub.send` taken out.
 - `deploy-desk`: manual mainnet deployment, never run automatically.
 
 A site holder who sells, lends or deposits the site NFT should withdraw the site's share first: the unpaid share goes

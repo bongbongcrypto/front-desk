@@ -6,6 +6,10 @@ export const ZERO32 = '0x' + '0'.repeat(64);
 export const WEI_PER_OKB = 10n ** 18n;
 export const MAX_POSTAGE = WEI_PER_OKB; // FrontDesk.MAX_POSTAGE, 1 OKB
 export const BPS = 10000n;
+// the hub refuses a payload over 16,000 bytes (PayloadTooLarge), so a Sent log can hold no more; equal to seal.js MAX_PAYLOAD
+export const MAX_SENT_PAYLOAD = 16000;
+// Sent data: inboxIndex, outboxIndex, payload offset, payload length, then the payload padded to whole words
+const MAX_SENT_DATA = 32 * 4 + MAX_SENT_PAYLOAD;
 
 // selector -> signature. The test recomputes keccak256(signature)[0..4] for each entry.
 export const FN = {
@@ -41,6 +45,13 @@ export const TOPIC = {
 };
 
 export const IMPL_SLOT = '0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc';
+
+/** TapeSend endpoint of a container: uint32(0), uint64(chainId), then the 20-byte container (as seal.js endpoint). */
+export function endpointFor(container, chainId) {
+  const c = strip0x(container);
+  if (c.length !== 40) throw new Error('endpointFor: need a 20-byte address');
+  return '0x' + '0'.repeat(8) + BigInt(chainId).toString(16).padStart(16, '0') + c;
+}
 
 // ------------------------------------------------------------------ words
 
@@ -145,12 +156,15 @@ export function decodeDelivered(log) {
 /** Sent(bytes32 indexed to, address indexed from, bytes32 indexed ref, uint256 inboxIndex, uint256 outboxIndex, bytes payload) */
 export function decodeSent(log) {
   if (!log || !Array.isArray(log.topics) || log.topics.length !== 4 || log.topics[0].toLowerCase() !== TOPIC.Sent[0]) return null;
+  // the hub limit is applied before the data is split into words or any buffer is built
+  if (typeof log.data !== 'string' || log.data.length > 2 + 2 * MAX_SENT_DATA) throw new Error(`Sent: data over the hub limit of ${MAX_SENT_PAYLOAD} payload bytes`);
   const h = strip0x(log.data);
   const w = words(log.data);
   need(w, 4, 'Sent');
   const off = Number(asUint(w[2]));
   if (off % 32 !== 0 || off / 32 >= w.length) throw new Error('Sent: bad payload offset');
   const len = Number(asUint(w[off / 32]));
+  if (len > MAX_SENT_PAYLOAD) throw new Error(`Sent: payload of ${len} bytes is over the hub limit of ${MAX_SENT_PAYLOAD}`);
   const start = (off + 32) * 2;
   if (start + len * 2 > h.length) throw new Error('Sent: payload runs past the data');
   const payload = new Uint8Array(len);

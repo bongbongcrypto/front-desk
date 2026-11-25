@@ -155,6 +155,20 @@ page_mutant checker-floor-send checker "$CFG" checker checker-floor-set-before-s
 page_mutant checker-account-send checker "$CFG" checker checker-account-changed-before-send checker-account-changed-before-send 'eth_sendTransaction was requested after the wallet moved' web/src/checker.js \
   "    if (!Array.isArray(accounts) || lower(accounts[0] || '') !== ready.account) {" '    if (false) { // mutant'
 
+# review round 2 fixes: the cross-node checks, the desk receipt, the derived endpoint, the lock after a switch-on
+page_mutant nodes-agree index "$CFG" '' node-key-forged node-key-forged '^ended in rejected; eth_sendTransaction was requested' web/src/app.js \
+  '  for (const node of NODES) { // guard: the site key, floor and hub implementation agree on every node' '  for (const node of []) { // mutant'
+page_mutant desk-receipt index "$CFG" '' desk-receipt-forged desk-receipt-forged '^ended in included with match "yes" while the desk receipt names payer' web/src/app.js \
+  '  if (lower(rc.sender) !== lower(sealed.from) || rc.postage !== sealed.value || rc.siteShare !== d.siteShare) { // guard: desk receipt equals this send' '  if (false) { // mutant'
+page_mutant checker-endpoint checker "$CFG" checker checker-endpoint-forged checker-endpoint-forged 'the config block pins the forged endpoint' web/src/checker.js \
+  '  if (lower(kf.endpoint) !== derived) { // guard: the endpoint is derived from the container' '  if (false) { // mutant'
+page_mutant checker-nodes checker "$CFG" checker checker-node-forged-check checker-node-forged-check '^ended in switch-ok with switch-on enabled' web/src/checker.js \
+  '    for (const node of NODES) { // guard: the switch-on check passes on every node' '    for (const node of NODES.slice(0, 1)) { // mutant: the lying node alone'
+page_mutant checker-busy checker "$CFG" checker checker-busy-after-send checker-busy-after-send 'enabled while the check after the switch-on ran' web/src/checker.js \
+  '    // still busy: Check and the name field stay locked until the check below and the read-back end' '    S.busy = false; // mutant'
+page_mutant checker-readback checker "$CFG" checker checker-readback-forged checker-readback-forged '^ended in switched-on while the desk read back the site for another token' web/src/checker.js \
+  '    if (!same || !site.on || site.floor !== ready.floor || lower(site.holder) !== ready.account) { // guard: read-back is this site' '    if (!site || !site.on || site.floor !== ready.floor || lower(site.holder) !== ready.account) { // mutant'
+
 # item 7: a fork started at another block than the pinned one (restarts anvil, so last)
 echo "::group::mutant fork-block (anvil-start.sh)"
 mutate web/test/anvil-start.sh '--fork-block-number "$FORK_BLOCK"' '--fork-block-number "$((FORK_BLOCK - 1))"'
