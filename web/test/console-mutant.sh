@@ -56,7 +56,7 @@ build() {
 build balance fee-one-wei-over \
   '  if (drop !== exp.drop) { // guard: the balance equation' '  if (false) { // mutant: the balance equation taken out'
 build sim sim-refused \
-  "    await rpc.call('eth_call', [txFor(plan, false), 'latest']); // guard: the call is checked with eth_call before the wallet" '    // mutant: no eth_call before the wallet'
+  "    await rpc.call('eth_call', [txFor(draft, snap, false), 'latest']); // guard: the call is checked with eth_call before the wallet" '    // mutant: no eth_call before the wallet'
 build readback ctor-swap \
   '  if (bad.length) { // guard: read-back' '  if (false) { // mutant: read-back taken out'
 build held second-click-mint \
@@ -64,9 +64,9 @@ build held second-click-mint \
 build opened second-click-open \
   "if (desk && pre.opened === 'true') return" 'if (false) return'
 build pending reload-pending \
-  "    if (pend) throw new Stop('pending-blocks'" "    if (false) throw new Stop('pending-blocks'"
+  "    if (S.pending.length) throw new Stop('pending-blocks'" "    if (false) throw new Stop('pending-blocks'"
 build lock storage-cleared \
-  'if (STEP[id].paid && S.lock) throw' 'if (false) throw'
+  'if (lk) throw' 'if (false) throw'
 build node-value node-fee-forged \
   'else if (v !== want[name]) differs.push(' 'else if (false) differs.push('
 build node-unreadable node-unreadable \
@@ -79,8 +79,8 @@ build zero node-all-silent \
   'if (confirmed === 0) {' 'if (false) {'
 build silent-blocks node-one-silent \
   'silent.push(node.host);' "throw new Stop('node-unconfirmed', 'mutant: a node that does not answer blocks the step');"
-# review round: C3 NAND id, C6 connect lock, C7 storage failure, C2 polled receipt, C1 saved receipts, C4 pasted
-# role, C5 funded visitor
+# review round 1: C3 NAND id, C6 connect lock, C7 storage failure, C2 polled receipt, C1 saved receipts, C5 funded
+# visitor
 build node-nand node-nand-forged \
   "['nandId', rUint(T, SEL.NAND)], // guard" "['nandId', async () => S.nandId.toString()], // mutant"
 build connect-busy click-during-connect \
@@ -91,10 +91,29 @@ build receipt-key receipt-forged-once \
   'if (receiptKey(receipt) !== values.receipt) halt(' 'if (false) halt('
 build receipt-nodes deploy-receipt-forged \
   'if (confirm.length) await onNodes(confirm, keys); // guard' '// mutant: saved receipts from one node; // guard'
-build pasted-role pasted-site-id \
-  'S.ids = ids.slice(0, 2); // guard' 'for (const p of S.pasted) if (!ids.includes(p)) ids.push(p); S.ids = ids.slice(0, 2); // mutant'
-build fund-held fund-hash-lost \
+build fund-held fund-visitor-held \
   'if (BigInt(pre.visitorBalance) >= value || BigInt(pre.visitorNonce) > 0n) return' 'if (false) return'
+# review round 2: the recovery gate (the round 1 rule back: paid steps locked by the holdings, roles in tape-out order),
+# the lock of a step the chain cannot show, bind done from the chain, the inputs of bind, file, fund and withdraw-site
+# from the confirmed reads, and the wallet read again before the send
+build recovery recover-after-6,recover-after-9,recover-after-bind \
+  'const R = recovery(c); // guard: recovery' 'const R = { ids: S.tapeIds.slice(0, 2), V: verifiedOf(S.tapeIds.slice(0, 2), true), lock: (id) => (STEP[id].paid ? holdingsLock(c) : null), text: holdingsLock(c) }; // mutant'
+build recover-unshown consent-hash-lost \
+  'if (!complete && !SHOWN.has(id) && !V[id]) return' 'if (false) return'
+build bind-chain bind-hash-lost \
+  "if (pre.isLive === 'true' && pre.paid === 'true') { // guard: bind is done from the chain" "if (okTxs('bind').length && pre.isLive === 'true') { // mutant"
+build bind-input bind-container-forged \
+  "callData('bind', utf8(name), v.container, BigInt(months))" "callData('bind', utf8(name), S.chain.siteContainer, BigInt(months))"
+build file-input file-container-forged \
+  'const C = v.container; // guard: the file container is the confirmed one' 'const C = S.chain.siteContainer; // mutant'
+build fund-input fund-endpoint-forged \
+  "callData('accepting', await siteEpRead(r))" "callData('accepting', S.chain.siteEp)"
+build withdraw-input withdraw-endpoint-forged \
+  "callData('withdrawSite', v.siteEp, A)" "callData('withdrawSite', S.chain.siteEp, A)"
+build wallet-chain wallet-chain-changed \
+  "if (chain !== CHAIN_HEX) throw new Stop('wrong-network'" "if (false) throw new Stop('wrong-network'"
+build wallet-account wallet-account-changed \
+  "if (!Array.isArray(accounts) || lower(accounts[0] || '') !== snap.account) throw" 'if (false) throw'
 note "console mutants: $BUILT built into $DIR"
 
 # the l1Fee term of the expected balance drop: its unit test must fail with its own assertion message

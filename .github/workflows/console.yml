@@ -12,12 +12,14 @@ on:
   push:
     branches: [feat/console]
     paths:
-      - 'web/src/console*'
-      - 'web/src/abi.js'
-      - 'web/src/rpc.js'
+      - 'web/src/**'
+      - 'web/seal.js'
       - 'web/build.mjs'
+      - 'web/site.config.json'
       - 'web/console.config.json'
-      - 'web/test/console*'
+      - 'web/package*.json'
+      - 'web/test/**'
+      - 'k1/config.json'
       - 'contracts/**'
       - 'ci/**'
       - '.github/workflows/console.yml'

@@ -16,7 +16,12 @@ send() { # from, to, signature, args...
   shift 2
   local r
   r=$(cast send --unlocked --from "$from" --rpc-url "$ANVIL" --json "$to" "$@") || die "transaction failed: $*"
-  [[ "$(echo "$r" | jq -r .status)" == 0x1 ]] || die "transaction reverted: $*"
+  local st
+  st=$(echo "$r" | jq -r '.status // "none"')
+  [[ "$st" == 0x1 ]] && return 0
+  # a missing receipt or status is unknown, not a revert
+  [[ "$st" == none ]] && die "no receipt (unknown): $*"
+  die "transaction reverted (status $st): $*"
 }
 
 HUB=$(cfg hub)

@@ -416,12 +416,105 @@ async function minedReceipt(h, what) {
   const tx = await anvilRaw('eth_getTransactionByHash', [h]);
   const pool = await anvilRaw('txpool_inspect', []);
   const auto = await anvilRaw('anvil_getAutomine', []);
-  throw new Error(`${what}: no receipt for ${h} after 10 s and one evm_mine (unknown, not a revert); transaction ${JSON.stringify(tx.result ?? tx.error).slice(0, 300)}; txpool ${JSON.stringify(pool.result ?? pool.error).slice(0, 400)}; automine ${JSON.stringify(auto.result ?? auto.error)}`);
+  throw new Error(`${what}: no receipt (unknown) for ${h} after 10 s and one evm_mine; transaction ${JSON.stringify(tx.result ?? tx.error).slice(0, 300)}; txpool ${JSON.stringify(pool.result ?? pool.error).slice(0, 400)}; automine ${JSON.stringify(auto.result ?? auto.error)}`);
 }
 const lastTx = async () => {
   const t = await ev(`window.__fdLastTx ? JSON.stringify(window.__fdLastTx) : ''`);
   return t ? JSON.parse(t) : null;
 };
+// ---- review round 2 helpers
+const FLOOR_WEI = BigInt(CFG.floorWei);
+const FORGED_ADDR = '0x000000000000000000000000000000000000dead';
+const FORGED_EP = '0x' + 'ad'.repeat(32);
+const wordOf = (x) => lower(x).slice(2).padStart(64, '0');
+// rpc.xlayer.tech forges its answer to the next eth_call of `data` (the click's refresh read); `reached` records whether
+// the forged word got into a call that sends (an eth_call with a from: the check before the wallet)
+function forgeFirst(data, forged) {
+  const st = { forged: false, reached: false };
+  const w = wordOf(forged);
+  const d = lower(data);
+  net.edit = (m, req, json, h) => {
+    const p = req?.params?.[0];
+    if (m === 'eth_call' && p?.from && lower(String(p.data ?? '')).includes(w)) st.reached = true;
+    if (st.forged || h !== XL || m !== 'eth_call' || lower(String(p?.data ?? '')) !== d || !json.result) return null;
+    st.forged = true;
+    return { ...json, result: '0x' + w };
+  };
+  return st;
+}
+// one forged container or endpoint read, then the step clicked; the wallet refuses the send it is asked for
+async function forgedInput(id, data, forged, honest, what) {
+  await reject();
+  const st = forgeFirst(data, forged);
+  const out = await clickStep(id, true);
+  const tx = await lastTx();
+  must(st.forged, `the ${what} read was not forged`);
+  const sent = tx ? lower(tx.data) : '';
+  const reached = st.reached || sent.includes(wordOf(forged));
+  const asked = !tx ? 'the wallet was asked for nothing' : sent.includes(wordOf(honest)) ? `the wallet was asked with the ${what} read on every node` : `the wallet was asked with another ${what}`;
+  return `${out}; ${asked}; the forged ${what} ${reached ? 'reached' : 'did not reach'} a call that sends`;
+}
+async function siteOfSession() {
+  const tapes = (await sessionTxs()).filter((t) => t.sel === SEL.tapeout);
+  const id = mintedTokenIds(tapes[1].rc, P, OWNER)[0];
+  const container = await addrAt(CFG.hub, callData('accountOf', P, id));
+  const ep = lower(abi.decode.bytes32(await call(CFG.hub, callData('endpointOf', container))));
+  return { id, container, ep };
+}
+async function pickFile(file) {
+  const sha = sha256Hex(new Uint8Array(fs.readFileSync(file)));
+  const { root } = await s('DOM.getDocument', { depth: 1 });
+  const { nodeId } = await s('DOM.querySelector', { nodeId: root.nodeId, selector: '#file-pick' });
+  await s('DOM.setFileInputFiles', { files: [file], nodeId });
+  await waitFor(`document.getElementById('file-line').textContent.includes(${JSON.stringify(sha)})`, 30000, 'the console did not read the file');
+  await fill('file-sha', sha);
+  return sha;
+}
+// the wallet account or network is switched while the step's eth_call before the wallet is held for 1.5 s
+async function walletSwitch(expr) {
+  await reject();
+  let switched = false;
+  net.delay = (m, req) => {
+    if (switched || m !== 'eth_call' || !req?.params?.[0]?.from) return 0;
+    switched = true;
+    ev(expr).catch(() => {});
+    return 1500;
+  };
+  const out = await clickStep('desk-open');
+  return `${out}; switched during the step ${switched}`;
+}
+// storage cleared, then the site tape-out hash pasted as the one saved hash (in tape-out order it would be read as
+// the desk circuit); then the deploy and the hand-over (and the name) are clicked
+function recoverProbe(steps) {
+  return {
+    soft: true, mutant: 'recovery',
+    caught: /^deploy: ended in rejected; eth_sendTransaction was requested; .*; the wallet was asked to deploy a desk for the site circuit #\d+$/,
+    pass: new RegExp(`^${steps.map((id) => `${id}: ended in locked; eth_sendTransaction was not requested; .*`).join('; ')}; the wallet was asked for nothing$`),
+    run: async (mutant, url) => {
+      const tapes = (await sessionTxs()).filter((t) => t.sel === SEL.tapeout);
+      must(tapes.length === 2, `${tapes.length} tape-outs saved`);
+      const siteId = mintedTokenIds(tapes[1].rc, P, OWNER)[0];
+      await setStore(null);
+      await open(url);
+      await fill('paste', tapes[1].hash);
+      await ev(`document.getElementById('paste-use').click(); true`);
+      await waitFor(`document.body.dataset.busy === '0' && ['paste-ok', 'paste-bad'].includes(document.getElementById('status').dataset.state)`, 60000, 'paste did not end');
+      const pasted = await ev(`document.getElementById('status').dataset.state + ': ' + document.getElementById('status').textContent`);
+      must(pasted.startsWith('paste-ok'), `the site tape-out hash was not taken: ${pasted}`);
+      await reject();
+      const parts = [];
+      let asked = 'the wallet was asked for nothing';
+      for (const id of steps) {
+        parts.push(`${id}: ${await clickStep(id, true)}`);
+        const tx = await lastTx();
+        if (tx && asked === 'the wallet was asked for nothing') {
+          asked = !tx.to && BigInt('0x' + tx.data.slice(-448, -384)) === siteId ? `the wallet was asked to deploy a desk for the site circuit #${siteId}` : `the wallet was asked for ${tx.data.slice(0, 10)} to ${tx.to}`;
+        }
+      }
+      return `${parts.join('; ')}; ${asked}`;
+    },
+  };
+}
 const PROBES = {
   'fee-one-wei-over': {
     mutant: 'balance', caught: /^ended in done; eth_sendTransaction was requested/,
@@ -508,7 +601,9 @@ const PROBES = {
   },
   'storage-cleared': {
     mutant: 'lock', caught: /^ended in rejected; eth_sendTransaction was requested/, keep: true,
-    pass: /^ended in locked; eth_sendTransaction was not requested; This account holds 1 circuit of this processor and the saved transactions explain 0\..*; after pasting the tape-out hash: unlocked, step 1 done; after pasting the purchase hash: 2 hashes saved$/,
+    // the tape-out hash alone explains the circuit, but not the purchase: with 2 transactions sent and 1 known, step 1
+    // stays locked until its own hash is pasted
+    pass: /^ended in locked; eth_sendTransaction was not requested; This account holds 1 circuit of this processor and the saved transactions explain 0\..*; after pasting the tape-out hash: still locked, step 1 locked; after pasting the purchase hash: unlocked, step 1 done, 2 hashes saved$/,
     run: async (mutant, url) => {
       const saved = await hashes();
       await setStore(null);
@@ -532,7 +627,9 @@ const PROBES = {
       await fill('paste', byKind[SEL.mint]);
       await ev(`document.getElementById('paste-use').click(); true`);
       await waitFor(`document.body.dataset.busy === '0' && ['paste-ok', 'paste-bad'].includes(document.getElementById('status').dataset.state)`, 60000, 'paste did not end');
-      out += `; after pasting the purchase hash: ${(await hashes()).length} hashes saved`;
+      const unlocked2 = (await ev(`document.body.dataset.locked`)) === '0' && (await ev(`document.getElementById('status').dataset.state`)) === 'paste-ok';
+      const d1b = await ev(`document.getElementById('row-desk-mint').dataset.state`);
+      out += `; after pasting the purchase hash: ${unlocked2 ? 'unlocked' : 'still locked'}, step 1 ${d1b}, ${(await hashes()).length} hashes saved`;
       return out;
     },
   },
@@ -549,7 +646,7 @@ const PROBES = {
   },
   'reload-pending': {
     mutant: 'pending', caught: /^ended in rejected; eth_sendTransaction was requested/, keep: true,
-    pass: /^ended in pending-blocks; eth_sendTransaction was not requested; Transaction 0x[0-9a-f]{64} for this kind of step is still pending.*; after mining: step 5 done, 2 tape-out transactions, 1 site circuit$/,
+    pass: /^ended in pending-blocks; eth_sendTransaction was not requested; Transaction 0x[0-9a-f]{64} is still pending. No step is sent while a saved transaction is pending.*; after mining: step 5 done, 2 tape-out transactions, 1 site circuit$/,
     run: async (mutant, url) => {
       const before = await hashes();
       await anvil('evm_setAutomine', [false]);
@@ -678,7 +775,8 @@ const PROBES = {
     // of the saved deploy receipt
     soft: true, mutant: 'receipt-nodes',
     caught: /^handover: ended in rejected; eth_sendTransaction was requested; .*; the wallet was asked to send the desk circuit to the twin desk 0x[0-9a-f]{40}$/,
-    pass: /^handover: ended in not-yet; eth_sendTransaction was not requested; .*; the wallet was asked for nothing$/,
+    // round 2: the saved receipts that do not read the same on every node lock every step, hand-over included
+    pass: /^handover: ended in locked; eth_sendTransaction was not requested; The saved transactions could not be confirmed on every node .*; the wallet was asked for nothing$/,
     run: async (mutant, url) => {
       const dep = (await sessionTxs()).find((t) => t.to === null);
       const desk = lower(dep.rc.contractAddress);
@@ -700,46 +798,102 @@ const PROBES = {
       return `handover: ${out}; ${asked}`;
     },
   },
-  'pasted-site-id': {
-    // C4: storage cleared after the hand-over (the account holds the site circuit), the site token id pasted, then
-    // the deploy step clicked
-    soft: true, mutant: 'pasted-role',
-    caught: /^ended in rejected; eth_sendTransaction was requested; .*; locked before the paste yes, after it no$/,
-    pass: /^ended in not-yet; eth_sendTransaction was not requested; The desk circuit is named by its tape-out receipt.*; locked before the paste yes, after it no$/,
-    run: async (mutant, url) => {
-      const tapes = (await sessionTxs()).filter((t) => t.sel === SEL.tapeout);
-      const siteId = mintedTokenIds(tapes[1].rc, P, OWNER)[0];
-      await setStore(null);
-      await open(url);
-      await reject();
-      const before = await ev(`document.body.dataset.locked`);
-      await fill('paste', String(siteId));
-      await ev(`document.getElementById('paste-use').click(); true`);
-      await waitFor(`document.body.dataset.busy === '0' && ['paste-ok', 'paste-bad'].includes(document.getElementById('status').dataset.state)`, 60000, 'paste did not end');
-      const after = await ev(`document.body.dataset.locked`);
-      const out = await clickStep('deploy', true);
-      return `${out}; locked before the paste ${before === '1' ? 'yes' : 'no'}, after it ${after === '1' ? 'yes' : 'no'}`;
-    },
-  },
-  'fund-hash-lost': {
-    // C5: the visitor was funded, then the funding hash is lost from storage, and the fund step is clicked again
+  'fund-visitor-held': {
+    // C5: the visitor already holds three postages (set on the fork), and the fund step is clicked with every hash
+    // saved; the funding guard reads the visitor, not the saved hashes
     soft: true, mutant: 'fund-held',
     caught: /^ended in rejected; eth_sendTransaction was requested; /,
-    pass: /^ended in already-done; eth_sendTransaction was not requested; The visitor account holds 0\.001 OKB \(1000000000000000 wei\) and has sent 0 transactions, so it is not funded again/,
+    pass: /^ended in already-done; eth_sendTransaction was not requested; The visitor account holds 0\.0015 OKB \(1500000000000000 wei\) and has sent 0 transactions, so it is not funded again/,
     run: async (mutant, url) => {
-      const all = await hashes();
-      let fundHash = null;
-      for (const h of all) {
-        const tx = await anvil('eth_getTransactionByHash', [h]);
-        if (tx.input === '0x' && tx.to && lower(tx.to) === VISITOR) fundHash = h;
-      }
-      must(fundHash, 'no funding hash is saved');
-      await setStore(JSON.stringify(all.filter((h) => h !== fundHash)));
+      await anvil('anvil_setBalance', [VISITOR, abi.toQuantity(3n * FLOOR_WEI)]);
+      await anvil('evm_mine', []);
       await open(url);
       await reject();
       await clickStep('fund', true);
       return statusOutcome();
     },
+  },
+  // ---- review round 2: recovery, inputs from the confirmed reads, the wallet read again before the send
+  'recover-after-6': recoverProbe(['deploy', 'handover']),
+  'recover-after-9': recoverProbe(['deploy', 'handover']),
+  'recover-after-bind': recoverProbe(['deploy', 'handover', 'bind']),
+  'consent-hash-lost': {
+    // storage keeps steps 1 to 10, the consent hash is lost: the chain cannot show step 11, so it stays locked
+    soft: true, mutant: 'recover-unshown',
+    caught: /^ended in rejected; eth_sendTransaction was requested; /,
+    pass: /^ended in locked; eth_sendTransaction was not requested; This account has sent \d+ transactions and this browser knows \d+\. The chain cannot show whether step 11 was sent/,
+    run: async (mutant, url) => {
+      const c = (await sessionTxs()).find((t) => t.to === lower(CFG.hub) && t.sel === lower(SEL.hubSend));
+      must(c, 'no consent hash is saved');
+      await setStore(JSON.stringify((await hashes()).filter((h) => h !== c.hash)));
+      await open(url);
+      await reject();
+      return clickStep('consent', true);
+    },
+  },
+  'bind-hash-lost': {
+    // storage keeps every hash but the bind: the name reads as live and paid on every node, so it is not paid again
+    soft: true, mutant: 'bind-chain',
+    caught: /^ended in (rejected; eth_sendTransaction was requested|sim-refused; eth_sendTransaction was not requested)/,
+    pass: /^ended in already-done; eth_sendTransaction was not requested; \S+ is bound and live, paid until \d+ \(Checked on 2 of 2 nodes\)/,
+    run: async (mutant, url) => {
+      const b = (await sessionTxs()).find((t) => t.to === lower(CFG.binding) && t.sel === lower(SEL.bind));
+      must(b, 'no bind hash is saved');
+      await setStore(JSON.stringify((await hashes()).filter((h) => h !== b.hash)));
+      await open(url);
+      await reject();
+      await clickStep('bind', true);
+      return statusOutcome();
+    },
+  },
+  'bind-container-forged': {
+    soft: true, mutant: 'bind-input',
+    caught: /; the forged container reached a call that sends$/,
+    pass: /^ended in rejected; eth_sendTransaction was requested; .*; the wallet was asked with the container read on every node; the forged container did not reach a call that sends$/,
+    run: () => forgedInput('bind', callData('accountOf', P, W.siteId), FORGED_ADDR, W.siteContainer, 'container'),
+  },
+  'file-container-forged': {
+    soft: true, mutant: 'file-input',
+    caught: /; the forged container reached a call that sends$/,
+    pass: /^ended in rejected; eth_sendTransaction was requested; .*; the wallet was asked with the container read on every node; the forged container did not reach a call that sends$/,
+    run: async () => {
+      await pickFile(FILE_A);
+      return forgedInput('file', callData('accountOf', P, W.siteId), FORGED_ADDR, W.siteContainer, 'container');
+    },
+  },
+  'withdraw-endpoint-forged': {
+    soft: true, mutant: 'withdraw-input',
+    caught: /; the forged endpoint reached a call that sends$/,
+    pass: /^ended in rejected; eth_sendTransaction was requested; .*; the wallet was asked with the endpoint read on every node; the forged endpoint did not reach a call that sends$/,
+    run: () => forgedInput('withdraw-site', callData('endpointOf', W.siteContainer), FORGED_EP, W.site, 'endpoint'),
+  },
+  'fund-endpoint-forged': {
+    // with the endpoint of the click's refresh read, the desk is asked about a site it does not know
+    soft: true, mutant: 'fund-input',
+    caught: /^ended in not-yet; eth_sendTransaction was not requested; The desk does not accept notes for the site yet/,
+    pass: /^ended in rejected; eth_sendTransaction was requested; .*; the wallet was asked for 1500000000000000 wei to the visitor; the forged endpoint did not reach a call that sends$/,
+    run: async () => {
+      const s = await siteOfSession();
+      await reject();
+      const st = forgeFirst(callData('endpointOf', s.container), FORGED_EP);
+      const out = await clickStep('fund', true);
+      const tx = await lastTx();
+      must(st.forged, 'the endpoint read was not forged');
+      const asked = tx ? `the wallet was asked for ${BigInt(tx.value)} wei to ${lower(tx.to) === VISITOR ? 'the visitor' : tx.to}` : 'the wallet was asked for nothing';
+      return `${out}; ${asked}; the forged endpoint ${st.reached ? 'reached' : 'did not reach'} a call that sends`;
+    },
+  },
+  'wallet-account-changed': {
+    soft: true, mutant: 'wallet-account',
+    caught: /^ended in rejected; eth_sendTransaction was requested; .*; switched during the step true$/,
+    pass: /^ended in account-changed; eth_sendTransaction was not requested; The wallet account changed\. Nothing was sent\..*; switched during the step true$/,
+    run: () => walletSwitch(`window.__fdAccount = ${JSON.stringify(VISITOR)}; true`),
+  },
+  'wallet-chain-changed': {
+    soft: true, mutant: 'wallet-chain',
+    caught: /^ended in rejected; eth_sendTransaction was requested; .*; switched during the step true$/,
+    pass: /^ended in wrong-network; eth_sendTransaction was not requested; The wallet moved to another network\..*; switched during the step true$/,
+    run: () => walletSwitch(`window.__fdChainId = '0x1'; true`),
   },
 };
 // the impersonation is node state, not chain state; it is set again after every revert in case a revert drops it
@@ -837,24 +991,29 @@ await probe('sim-refused');
 await probe('receipt-forged-once');
 await doStep('desk-tapeout');
 await probe('storage-cleared');
-// step 3
+// step 3, after the wallet account and network are switched during a click
+await probe('wallet-account-changed');
+await probe('wallet-chain-changed');
 await doStep('desk-open');
 await probe('second-click-open');
 // steps 4 and 5
 await doStep('site-mint');
 await probe('reload-pending'); // this is step 5 itself, sent, reloaded while pending, then mined
 await doStep('site-open');
+await probe('recover-after-6');
 await doStep('site-key');
 // step 8
 await probe('ctor-swap');
 await doStep('deploy');
 await probe('deploy-receipt-forged');
 await doStep('handover');
-await probe('pasted-site-id');
+await probe('recover-after-9');
 await doStep('switch-on');
 await doStep('consent');
+await probe('consent-hash-lost');
+await probe('fund-visitor-held');
+await probe('fund-endpoint-forged');
 await doStep('fund');
-await probe('fund-hash-lost');
 
 // the session's transactions as the chain has them
 async function sessionTxs() {
@@ -862,6 +1021,8 @@ async function sessionTxs() {
   for (const h of await hashes()) {
     const tx = await anvil('eth_getTransactionByHash', [h]);
     const rc = await anvil('eth_getTransactionReceipt', [h]);
+    // a saved hash without a receipt is unknown here, never a revert
+    if (!tx || !rc) throw new Error(`saved hash ${h}: ${tx ? 'no receipt (unknown)' : 'not known to anvil (unknown)'}`);
     out.push({ hash: h, tx, rc, to: tx.to ? lower(tx.to) : null, sel: lower(tx.input).slice(0, 10), value: BigInt(tx.value), gas: BigInt(rc.gasUsed), cost: BigInt(rc.gasUsed) * BigInt(rc.effectiveGasPrice), block: BigInt(rc.blockNumber) });
   }
   return out.sort((a, b) => (a.block < b.block ? -1 : a.block > b.block ? 1 : 0));
@@ -881,7 +1042,7 @@ await check('step 13 note from the visitor (harness)', async () => {
   const count0 = await uintAt(CFG.hub, callData('inboxCount', W.site));
   const note = new Uint8Array(410);
   note.set([0x54, 0x53, 0x02, 0x01]);
-  // the visitor holds exactly the 2 x postage the console sent: the note carries its own gas limit and gas price,
+  // the visitor holds exactly the 3 x postage the console sent: the note carries its own gas limit and gas price,
   // and they must fit what is left after the postage
   const vBal = await balance(VISITOR);
   const vNonce = BigInt(await anvil('eth_getTransactionCount', [VISITOR, 'latest']));
@@ -898,6 +1059,7 @@ await check('step 13 note from the visitor (harness)', async () => {
   must(row.startsWith('done'), `console row 13 ${row}`);
   return `visitor (balance ${vBal} wei, nonce ${vNonce}) sent desk.submit (410-byte note, postage ${acc.floor} wei, gas limit ${GAS} at ${price} wei) in ${h}, gasUsed ${rc.gasUsed}, visitor keeps ${await balance(VISITOR)} wei; site inbox ${count0} -> ${count0 + 1n}; console row 13 ${row}`;
 });
+await probe('withdraw-endpoint-forged');
 await doStep('withdraw-site');
 await doStep('withdraw-desk');
 
@@ -976,6 +1138,7 @@ await check('session 2: name check cpuAt(12)', async () => {
   must(cpu === P, `cpuAt(${CFG.cpuIndex}) is ${cpu}`);
   return `factory ${CFG.factory} cpuAt(${CFG.cpuIndex}) = processor ${P}; site name ${siteName(W.siteId, CFG.cpuIndex)}`;
 });
+await probe('bind-container-forged');
 await check('session 2: bind the gateway name', async () => {
   const name = siteName(W.siteId, CFG.cpuIndex);
   const fee = await uintAt(CFG.binding, SEL.monthlyFee);
@@ -1024,6 +1187,9 @@ async function publish(file, label) {
   must(fileTxs.length === n, `${fileTxs.length} new transactions for ${n} chunks`);
   return `${label}: ${bytes.length} bytes, sha256 ${sha}, ${n} chunks in ${n} clicks; read back from the fork through fileInfo and readRange: size ${info.size}, chunkCount ${info.chunkCount}, sha256 ${got} equals the file; gasUsed per chunk ${fileTxs.join(', ')}, total ${fileTxs.reduce((a, b) => a + b, 0n)}`;
 }
+await probe('bind-hash-lost');
+await probe('recover-after-bind');
+await probe('file-container-forged');
 await check('session 2: publish the built page', () => publish(FILE_A, 'page'));
 await check('session 2: replace it with another build and read back the new bytes', async () => {
   const a = fs.readFileSync(FILE_A);
