@@ -22,7 +22,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import * as abi from '../src/abi.js';
 import { publicKeyOf, toHex } from '../seal.js';
-import { SEL, TOPICS, callData, checksum, utf8, hexOf, bytesOf, decodeFileInfo, dynAt, siteName, mintedTokenIds, sha256Hex } from '../src/console-abi.js';
+import { SEL, TOPICS, callData, checksum, utf8, hexOf, bytesOf, decodeFileInfo, dynAt, siteName, mintedTokenIds, sha256Hex, consentPayload } from '../src/console-abi.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(here, '..', '..');
@@ -470,6 +470,32 @@ async function pickFile(file) {
   await fill('file-sha', sha);
   return sha;
 }
+// ---- review round 2 Codex pass helpers
+// a twin desk: the saved deploy's creation input sent again from another account, so it reads back like the desk
+async function twinDesk() {
+  const dep = (await sessionTxs()).find((t) => t.to === null);
+  const desk = lower(dep.rc.contractAddress);
+  const twinFrom = addressOf('front-desk/console/twin-deployer');
+  await anvil('anvil_impersonateAccount', [twinFrom]);
+  await anvil('anvil_setBalance', [twinFrom, abi.toQuantity(10n ** 18n)]);
+  const th = await anvil('eth_sendTransaction', [{ from: twinFrom, data: dep.tx.input, gas: abi.toQuantity(4000000n), gasPrice: abi.toQuantity(await legacyPrice()) }]);
+  const trc = await minedReceipt(th, 'the twin desk deploy');
+  must(trc.status === '0x1' && trc.contractAddress, `the twin desk deploy failed: ${JSON.stringify(trc).slice(0, 300)}`);
+  const twin = lower(trc.contractAddress);
+  must(twin !== desk, 'the twin desk has the desk address');
+  must((await anvil('eth_getCode', [twin, 'latest'])) === (await anvil('eth_getCode', [desk, 'latest'])), 'the twin desk code differs from the desk code');
+  return { dep, desk, twin };
+}
+async function askedTwin(twin) {
+  const tx = await lastTx();
+  return !tx ? 'the wallet was asked for nothing' : lower(tx.data).includes(twin.slice(2)) ? `the wallet was asked to send the desk circuit to the twin desk ${twin}` : `the wallet was asked for ${tx.data.slice(0, 10)} to ${tx.to}`;
+}
+// inside a probe's snapshot the owner gets 0.1 OKB more, so the balance guard cannot stop a click before the guard
+// under test is reached
+async function topUp() {
+  await anvil('anvil_setBalance', [OWNER, abi.toQuantity((await balance(OWNER)) + 10n ** 17n)]);
+  await anvil('evm_mine', []);
+}
 // the wallet account or network is switched while the step's eth_call before the wallet is held for 1.5 s
 async function walletSwitch(expr) {
   await reject();
@@ -895,6 +921,83 @@ const PROBES = {
     pass: /^ended in wrong-network; eth_sendTransaction was not requested; The wallet moved to another network\..*; switched during the step true$/,
     run: () => walletSwitch(`window.__fdChainId = '0x1'; true`),
   },
+  // ---- review round 2 Codex pass (D1 to D3)
+  'deploy-receipt-null': {
+    // D1: a twin desk exists; rpc.xlayer.tech names it as the contract address of the saved deploy receipt, and
+    // xlayerrpc.okx.com answers null for the transaction and its receipt, as a node does for a replaced or made-up hash
+    soft: true, mutant: 'saved-null',
+    caught: /^handover: ended in rejected; eth_sendTransaction was requested; .*; the wallet was asked to send the desk circuit to the twin desk 0x[0-9a-f]{40}$/,
+    pass: /^handover: ended in locked; eth_sendTransaction was not requested; The saved transactions could not be confirmed on every node \(.*answers null.*; the wallet was asked for nothing$/,
+    run: async (mutant, url) => {
+      const { dep, twin } = await twinDesk();
+      net.edit = (m, req, json, h) => {
+        if (!json || !('result' in json) || typeof req?.params?.[0] !== 'string' || lower(req.params[0]) !== dep.hash) return null;
+        if (h === OKX && (m === 'eth_getTransactionByHash' || m === 'eth_getTransactionReceipt')) return { ...json, result: null };
+        if (h === XL && m === 'eth_getTransactionReceipt' && json.result) return { ...json, result: { ...json.result, contractAddress: twin } };
+        return null;
+      };
+      await open(url);
+      await reject();
+      const out = await clickStep('handover', true);
+      return `handover: ${out}; ${await askedTwin(twin)}`;
+    },
+  },
+  'desk-readback-disagrees': {
+    // D3: after the deploy, xlayerrpc.okx.com answers the desk's rateInterval with 1, so the saved desk does not read
+    // back the same on every node; the deploy is clicked again
+    soft: true, mutant: 'desk-unread',
+    caught: /^ended in rejected; eth_sendTransaction was requested; .*; the wallet was asked to deploy a second desk$/,
+    pass: /^ended in locked; eth_sendTransaction was not requested; The desk 0x[0-9a-f]{40} of a saved deploy could not be read back on every node .*; the wallet was asked for nothing$/,
+    run: async (mutant, url) => {
+      const dep = (await sessionTxs()).find((t) => t.to === null);
+      const desk = lower(dep.rc.contractAddress);
+      await topUp();
+      net.edit = (m, req, json, h) => (h === OKX && json && json.result && isCall(req, lower(SEL.rateInterval), desk) ? { ...json, result: '0x' + abi.word(1n) } : null);
+      await open(url);
+      await reject();
+      const out = await clickStep('deploy', true);
+      const tx = await lastTx();
+      return `${out}; ${!tx ? 'the wallet was asked for nothing' : !tx.to ? 'the wallet was asked to deploy a second desk' : `the wallet was asked for ${tx.data.slice(0, 10)} to ${tx.to}`}`;
+    },
+  },
+  'consent-elsewhere': {
+    // D2: before step 11 the owner account sends the consent payload from the site circuit to another endpoint (the
+    // desk endpoint's chain bits with another address), its hash is saved, and the funding step is clicked
+    soft: true, mutant: 'consent-endpoint',
+    caught: /^ended in rejected; eth_sendTransaction was requested; .*; the wallet was asked for \d+ wei to the visitor; consent sent to 0x[0-9a-f]{64}$/,
+    pass: /^ended in locked; eth_sendTransaction was not requested; Step 11 is not verified .*; the wallet was asked for nothing; consent sent to 0x[0-9a-f]{64}$/,
+    run: async (mutant, url) => {
+      const site = await siteOfSession();
+      const dep = (await sessionTxs()).find((t) => t.to === null);
+      const deskEp = lower(abi.decode.bytes32(await call(lower(dep.rc.contractAddress), SEL.deskEndpoint)));
+      const payload = consentPayload(CFG.consent);
+      const tried = [];
+      let sent = null;
+      for (const ep of [deskEp.slice(0, 26) + lower(VISITOR).slice(2), site.ep]) {
+        if (ep === deskEp) continue;
+        const data = callData('hubSend', P, site.id, ep, abi.ZERO32, payload);
+        const sim = await anvilRaw('eth_call', [{ from: OWNER, to: CFG.hub, data }, 'latest']);
+        if (sim.error) {
+          tried.push(`${ep}: ${JSON.stringify(sim.error).slice(0, 160)}`);
+          continue;
+        }
+        sent = { ep, data };
+        break;
+      }
+      must(sent, `the hub refuses the consent payload to every other endpoint tried: ${tried.join(' | ')}`);
+      await topUp();
+      const h = lower(await anvil('eth_sendTransaction', [{ from: OWNER, to: CFG.hub, data: sent.data, gas: abi.toQuantity(800000n), gasPrice: abi.toQuantity(await legacyPrice()) }]));
+      const rc = await minedReceipt(h, 'the consent to another endpoint');
+      must(rc.status === '0x1', `the consent to another endpoint reverted (status ${rc.status}, gasUsed ${rc.gasUsed})`);
+      await setStore(JSON.stringify([...(await hashes()), h]));
+      await open(url);
+      await reject();
+      const out = await clickStep('fund', true);
+      const tx = await lastTx();
+      const asked = tx ? `the wallet was asked for ${BigInt(tx.value)} wei to ${lower(tx.to) === VISITOR ? 'the visitor' : tx.to}` : 'the wallet was asked for nothing';
+      return `${out}; ${asked}; consent sent to ${sent.ep}`;
+    },
+  },
   'gate-facts-one-host': {
     // after step 2 with storage cleared, rpc.xlayer.tech says the owner has sent nothing and holds no circuit, so its
     // answers open the recovery gate; the honest node answers, and its facts are the guard
@@ -1027,9 +1130,12 @@ await doStep('site-key');
 await probe('ctor-swap');
 await doStep('deploy');
 await probe('deploy-receipt-forged');
+await probe('deploy-receipt-null');
+await probe('desk-readback-disagrees');
 await doStep('handover');
 await probe('recover-after-9');
 await doStep('switch-on');
+await probe('consent-elsewhere');
 await doStep('consent');
 await probe('consent-hash-lost');
 await probe('fund-visitor-held');

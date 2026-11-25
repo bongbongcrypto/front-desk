@@ -129,6 +129,8 @@ const S = {
   gate: null, // { ids, V, lock, text } from recovery(): the verified steps and the lock of each step
   desk: null, // the deployed desk of this build whose read-back passed
   deskTokenId: null, // the deskTokenId that desk reads back on every node
+  deskEp: null, // the deskEndpoint that desk reads back on every node
+  deskUnread: null, // { address, text } of a saved deploy whose read-back the nodes did not settle: every step is locked
   deskFailed: null, // { address, text } of a deployed desk whose read-back failed
   chain: {},
   lock: null, // the account-wide lock text: holdings or facts not explained, or a history this browser does not hold in full
@@ -188,7 +190,7 @@ function classify(tx) {
   if (value !== 0n) return null; // the later steps send no value
   if (to === CFG.hub && n === 6 && input === callData('publishKey', P, uintAt(1), 1n, 0n, '0x' + w(4), XLAYER_CHAIN_BIT)) return out('key', { tid: uintAt(1) });
   if (to === P && n === 3 && input === callData('safeTransferFrom', A, addrAt(1), uintAt(2))) return out('handover', { desk: addrAt(1), tid: uintAt(2) });
-  if (to === CFG.hub && s === SEL.hubSend && n >= 5 && input === callData('hubSend', P, uintAt(1), '0x' + w(2), ZERO32, consentPayload(CFG.consent))) return out('consent', { tid: uintAt(1) });
+  if (to === CFG.hub && s === SEL.hubSend && n >= 5 && input === callData('hubSend', P, uintAt(1), '0x' + w(2), ZERO32, consentPayload(CFG.consent))) return out('consent', { tid: uintAt(1), ep: '0x' + w(2) });
   if (n === 3 && input === callData('switchOn', P, uintAt(1), FLOOR)) return out('switch-on', { tid: uintAt(1) });
   if (n === 2 && input === callData('withdrawSite', '0x' + w(0), A)) return out('withdraw-site');
   if (input === callData('withdrawDesk', A)) return out('withdraw-desk');
@@ -198,10 +200,11 @@ function classify(tx) {
 }
 
 // the body and the receipt of a saved transaction in one string, so the nodes can be compared: the target, the value,
-// the nonce and a keccak of the calldata, then the receipt fields; a node that does not know the transaction yet has
-// not answered
+// the nonce and a keccak of the calldata, then the receipt fields. A node that answers null for the transaction or its
+// receipt says it knows no such mined transaction: that disagrees with a node that names one (a replaced or made-up
+// hash), so it is never read as a node that did not answer. A node that does not answer at all is still silent.
 function savedKey(tx, r) {
-  if (tx === null || tx === undefined) throw new RpcError(0, 'transaction not known to this node');
+  if (tx === null || tx === undefined || r === null || r === undefined) throw new Error('this node answers null for this saved transaction or its receipt'); // guard: a null answer for a saved hash is a disagreement
   if (typeof tx !== 'object') throw new Error('transaction answer is not a transaction');
   const input = tx.input ?? tx.data;
   const body = { hash: lower(tx.hash), from: lower(tx.from), to: tx.to ? lower(tx.to) : null, value: lower(tx.value), nonce: lower(tx.nonce), input: keccakHex(bytesOf(input)) };
@@ -312,18 +315,27 @@ async function refresh() {
     // the desk: the newest deploy of this build whose read-back passes on every node; the circuit it names is read back
     S.desk = null;
     S.deskTokenId = null;
+    S.deskEp = null;
     S.deskFailed = null;
+    S.deskUnread = null;
     const deployed = okTxs('deploy').map((t) => lower(t.receipt.contractAddress || '')).filter((a) => /^0x[0-9a-f]{40}$/.test(a)).reverse();
     for (const a of deployed) {
       try {
         const v = await deskReadBack(a, A, null);
         S.desk = a;
         S.deskTokenId = BigInt(v.deskTokenId);
+        S.deskEp = v.deskEndpoint;
         break;
       } catch (e) {
         if (e instanceof Stop && e.state === 'readback-failed') {
           if (!S.deskFailed) S.deskFailed = { address: a, text: e.message };
-        } else c.unknown++;
+        } else {
+          // a read-back that the nodes disagree on, or that no node answered, is unknown: the saved deploy may be a
+          // good desk, so it is never read as "no desk" (that would open a second deploy); holdingsLock locks every step
+          c.unknown++;
+          S.deskUnread = { address: a, text: msgOf(e).slice(0, 300) };
+          break;
+        }
       }
     }
     const R = recovery(c); // guard: recovery
@@ -369,6 +381,7 @@ async function refresh() {
 // hand-over included, until the owner pastes the transaction hashes.
 function holdingsLock(c) {
   if (c.savedRead === false) return `The saved transactions could not be confirmed on every node (${c.savedError}), so every step is locked. Read the chain again.`;
+  if (S.deskUnread) return `The desk ${S.deskUnread.address} of a saved deploy could not be read back on every node (${S.deskUnread.text}), so every step is locked, deploy included. Read the chain again.`; // guard: an unresolved desk read-back locks every step
   if (c.nonce === null || c.circuitsHeld === null || c.nand === null || c.holders.some((h) => h === null)) {
     return 'The transactions, circuits and transistors of this account could not be read, so every step is locked. Read the chain again.';
   }
@@ -404,7 +417,8 @@ function verifiedOf(ids, complete) {
     deploy: Boolean(D) && deskId !== undefined && S.deskTokenId === deskId,
     handover: Boolean(D) && deskId !== undefined && okTxs('handover').some((t) => t.desk === D && t.tid === deskId),
     'switch-on': Boolean(D) && siteId !== undefined && okTxs('switch-on').some((t) => t.to === D && t.tid === siteId),
-    consent: siteId !== undefined && okTxs('consent').some((t) => t.tid === siteId),
+    // consent counts only when it went to the endpoint of the desk read back on every node
+    consent: siteId !== undefined && Boolean(D) && okTxs('consent').some((t) => t.tid === siteId && t.ep === S.deskEp), // guard: consent verified to the desk endpoint
     fund: okTxs('fund').length > 0,
     'withdraw-site': Boolean(D) && okTxs('withdraw-site').some((t) => t.to === D),
     'withdraw-desk': Boolean(D) && okTxs('withdraw-desk').some((t) => t.to === D),
@@ -469,6 +483,7 @@ async function deskReadBack(address, owner, expectId) {
     ['circuitCodePrefix', rB32(D, SEL.circuitCodePrefix)],
     ['retired', rBool(D, SEL.retired)],
     ['deskContainer', rAddr(D, SEL.deskContainer)],
+    ['deskEndpoint', rB32(D, SEL.deskEndpoint)],
     ['hubAccount', async (r) => rAddr(CFG.hub, callData('accountOf', CFG.processor, BigInt(await tokenRead(r))))(r)],
   ];
   const { values } = await onNodes(reads, null);

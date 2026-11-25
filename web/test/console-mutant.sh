@@ -116,6 +116,14 @@ build wallet-account wallet-account-changed \
   "if (!Array.isArray(accounts) || lower(accounts[0] || '') !== snap.account) throw" 'if (false) throw'
 build gate-facts gate-facts-one-host \
   '  const facts = factReads(snap); // guard: the facts of the recovery gate are confirmed on every node' '  const facts = { reads: [], expected: {} }; // mutant: the gate facts from one host'
+# review round 2 Codex pass: D1 a null answer for a saved hash read as silence, D3 an unresolved desk read-back read as
+# "no desk", D2 a consent to another endpoint verified as step 11
+build saved-null deploy-receipt-null \
+  "throw new Error('this node answers null for this saved transaction or its receipt'); // guard: a null answer for a saved hash is a disagreement" "throw new RpcError(0, 'mutant: a null answer read as a node that did not answer');"
+build desk-unread desk-readback-disagrees \
+  '  if (S.deskUnread) return' '  if (false) return'
+build consent-endpoint consent-elsewhere \
+  't.tid === siteId && t.ep === S.deskEp' 't.tid === siteId'
 note "console mutants: $BUILT built into $DIR"
 
 # the l1Fee term of the expected balance drop: its unit test must fail with its own assertion message
