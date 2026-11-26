@@ -101,12 +101,14 @@ async function onNodes(reads, expected) {
       } else differs.push(`an answer that could not be read (${msgOf(e)})`); // guard: an unreadable node answer is a disagreement
     }
     if (differs.length) {
-      throw new Stop('node-disagrees', `${node.host} reports ${differs.join(', ')}, not what the other reads gave. The nodes disagree, so nothing was sent. Read the chain again before you retry.`);
+      const fact = `${node.host} reports ${differs.join(', ')}, not what the other reads gave`;
+      throw Object.assign(new Stop('node-disagrees', `${fact}. The nodes disagree, so nothing was sent. Read the chain again before you retry.`), { fact });
     }
     confirmed++;
   }
   if (confirmed === 0) { // guard: at least one node confirms
-    throw new Stop('node-unconfirmed', `No X Layer node confirmed this step (${silent.join(' and ')} did not answer), so nothing was sent. Try again in a moment.`);
+    const fact = `No X Layer node confirmed this read (${silent.join(' and ')} did not answer)`;
+    throw Object.assign(new Stop('node-unconfirmed', `No X Layer node confirmed this step (${silent.join(' and ')} did not answer), so nothing was sent. Try again in a moment.`), { fact });
   }
   const line = `Checked on ${confirmed} of ${nodes.length} node${nodes.length === 1 ? '' : 's'}${silent.length ? `; ${silent.join(' and ')} did not answer` : ''}`;
   $('w-nodes').textContent = line;
@@ -503,10 +505,10 @@ function recovery(c) {
       if (!V[p] && p === 'fund' && okTxs('fund').length) return 'Step 12 is checked against the visitor account in its field: write the visitor account this session funded, then read the chain again.';
       if (!V[p]) return `Step ${NO[p]} is not verified from a saved transaction confirmed on every node, so this step is locked. Paste the transaction hash of step ${NO[p]} below.`; // guard: every step before this one is verified
     }
-    if (!complete && !SHOWN.has(id) && !V[id]) return `This account has sent ${sent} transactions and this browser knows ${S.txs.length}. The chain cannot show whether step ${NO[id]} was sent, so it stays locked until its transaction hash is pasted below.`; // guard: a step the chain cannot show stays locked
+    if (!complete && !SHOWN.has(id) && !V[id]) return `This account has sent ${sent} transactions and this browser knows ${S.txs.length}. The chain cannot show whether step ${NO[id]} was sent, so it stays locked until its transaction hash is pasted below. A wallet cancel of this account is pasted the same way.`; // guard: a step the chain cannot show stays locked
     return null;
   };
-  const text = held || roleLock || (complete ? null : `This account has sent ${sent} transactions and this browser knows ${S.txs.length}. A step unlocks when every step before it is verified from its transaction hash: paste the hashes below.`);
+  const text = held || roleLock || (complete ? null : `This account has sent ${sent} transactions and this browser knows ${S.txs.length}. A step unlocks when every step before it is verified from its transaction hash: paste the hashes below, a wallet cancel of this account among them.`);
   return { ids, V, lock, text };
 }
 
@@ -1300,9 +1302,12 @@ async function sendStep(id, plan, snap) {
   try {
     return await verify(plan, tx, cv, hash, receipt, snap);
   } catch (e) {
-    // anything that goes wrong after a send stops the page: nothing more is sent until it is reloaded
-    if (!S.stopped) S.stopped = e instanceof Stop ? e.message : `the check after ${hash} could not finish: ${msgOf(e)}`;
-    throw e;
+    // anything that goes wrong after a send stops the page: nothing more is sent until it is reloaded. The transaction
+    // was sent and its hash is saved, so a node rule stop or a failed read here never says that nothing was sent
+    const after = `Transaction ${hash} was sent and its hash is saved. Nothing more is sent from this page: reload it and read the chain again, and the step reads as done from its saved hash once every answering node has its receipt.`;
+    const x = e instanceof Stop ? (e.fact ? new Stop(e.state, `${e.fact}. ${after}`) : e) : new Stop('stopped', `The check after the send could not finish (${msgOf(e)}). ${after}`);
+    if (!S.stopped) S.stopped = x.message;
+    throw x;
   }
 }
 

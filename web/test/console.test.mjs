@@ -253,6 +253,16 @@ test('a history out of order or with an unrecognised transaction fixes no role',
   assert.equal(historyComplete(h, null, A), false, 'an unknown nonce is not complete');
 });
 
+// round 4 (E4): the count of saved transactions equals the account nonce, but one nonce is repeated or one is skipped;
+// both sit after the deploy and its hand-over, so the desk checks cannot refuse them in place of the nonce check
+test('an equal count with a repeated or a skipped nonce is not complete', () => {
+  const h = history();
+  const repeated = h.map((t) => (t.kind === 'bind' ? { ...t, nonce: 12n } : t));
+  assert.equal(historyComplete(repeated, 14n, A), false, 'a repeated nonce with an equal count is not complete');
+  const skipped = h.map((t) => (t.kind === 'bind' ? { ...t, nonce: 14n } : t));
+  assert.equal(historyComplete(skipped, 14n, A), false, 'a skipped nonce with an equal count is not complete');
+});
+
 test('a wallet cancel closes the history', () => {
   const c = classifyTx(tx(A, '0x', 0n), F);
   assert.equal(c && c.kind, 'cancel', 'a self-transfer of 0 with empty calldata is a wallet cancel');

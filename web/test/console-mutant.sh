@@ -141,6 +141,9 @@ build fresh-null receipt-null-fresh \
 build pending-nonce pending-nonce-forged \
   '      // guard: the kept nonce stays the one every node confirmed at the send or the paste; a pending body one host gave never changes it' \
   '      try { const n = hexQty(tx.nonce).toString(); if (savedNonces()[h] !== n) saveHash(h, n); } catch {} // mutant'
+# round 4: the cancel exit on the fork needs the nonce kept with the hash at the send (the E1 source of the kept nonce)
+build kept-nonce cancel-exit \
+  'try { saveHash(hash, cv.accountNonce); }' 'try { saveHash(hash); }'
 note "console mutants: $BUILT built into $DIR"
 
 # unit ID FILE TEST OLD NEW SAYS: one guard taken out of FILE; the unit test named TEST must fail with SAYS
@@ -166,4 +169,6 @@ unit history-order web/src/console-recognise.js 'a history out of order or with 
 unit history-nonces web/src/console-recognise.js 'a history out of order or with an unrecognised transaction fixes no role' 'if (BigInt(byNonce.length) !== nonce || byNonce.some((t, i) => t.nonce !== BigInt(i))) return false; // guard: every nonce once' '// mutant: the nonces are not counted' 'a transaction outside the saved list leaves the history incomplete'
 unit cancel-noop web/src/console-recognise.js 'a wallet cancel closes the history' "if (to === A) return value === 0n ? out('cancel') : null; // guard: a wallet cancel is a no-op" 'if (to === A) return null; // mutant' 'a self-transfer of 0 with empty calldata is a wallet cancel'
 unit lost-forget web/src/console-recognise.js 'a lost hash is set aside once its nonce is used' "known[h] === 'true' && nonces[h] !== undefined && BigInt(accountNonce) > BigInt(nonces[h])" "known[h] === 'true'" 'a hash whose nonce is not used yet is kept'
-note "console unit mutants: 6 caught"
+# round 4 (E4): the contiguous and unique nonce check alone, with the count check kept
+unit nonce-each web/src/console-recognise.js 'an equal count with a repeated or a skipped nonce is not complete' ' || byNonce.some((t, i) => t.nonce !== BigInt(i))' '' 'a repeated nonce with an equal count is not complete'
+note "console unit mutants: 7 caught"

@@ -852,6 +852,58 @@ const PROBES = {
       }
     },
   },
+  // ---- round 4: the cancel exit walked on the fork (brief section 7)
+  'cancel-exit': {
+    // after step 3 the site purchase (step 4, outside SHOWN) is sent and stays pending; it leaves the pool unmined and a
+    // self-transfer of 0 with empty calldata is mined at its nonce, as a cancel in the wallet does. On the reload the old
+    // hash is set aside (its kept nonce is used), the history lacks the cancel, so step 4 is locked; the cancel hash is
+    // pasted, and step 4 is sent. The mutant keeps no nonce at the send, so the old hash blocks for good
+    soft: true, mutant: 'kept-nonce',
+    caught: /; kept nonce none; .*; next step: ended in pending-blocks; eth_sendTransaction was not requested; Saved transaction 0x[0-9a-f]{64} \(no nonce kept with it\) is not known to any node that answered\./,
+    pass: /^stuck 0x[0-9a-f]{64} at nonce (\d+); kept nonce \1; cancel 0x[0-9a-f]{64} mined at nonce \1, the stuck hash unknown to the fork; after the reload: set aside yes, saved no, step 4 not-yet, status locked: .*This account has sent \d+ transactions and this browser knows \d+\. A step unlocks when every step before it is verified from its transaction hash: paste the hashes below, a wallet cancel of this account among them\..*; paste: paste-ok: Transaction 0x[0-9a-f]{64} \(cancel\) is saved.*; button enabled yes; next step: ended in done; eth_sendTransaction was requested; .*$/,
+    run: async (mutant, url) => {
+      const before = await hashes();
+      await anvil('evm_setAutomine', [false]);
+      try {
+        await ev(`window.__fdWallet = []; (() => { const b = document.getElementById('go-site-mint'); b.disabled = false; b.click(); })(); true`);
+        await waitFor(`document.getElementById('row-site-mint').dataset.state === 'pending'`, 60000, 'the site purchase did not go pending');
+        const sent = (await hashes()).filter((h) => !before.includes(h));
+        must(sent.length === 1, `${sent.length} new hashes saved for the pending purchase`);
+        const stuck = sent[0];
+        const nonce = BigInt((await anvil('eth_getTransactionByHash', [stuck])).nonce);
+        const kept = JSON.parse((await ev(`localStorage.getItem(${JSON.stringify(STORE_KEY + '/nonces')})`)) || '{}')[stuck];
+        const drop = await anvilRaw('anvil_dropTransaction', [stuck]);
+        if (drop.error) await anvil('anvil_dropAllTransactions', []);
+        must((await anvil('eth_getTransactionByHash', [stuck])) === null, 'the stuck purchase is still known to anvil after the drop');
+        const cancel = lower(await anvil('eth_sendTransaction', [{ from: OWNER, to: OWNER, value: '0x0', data: '0x', nonce: abi.toQuantity(nonce), gas: abi.toQuantity(21000n), gasPrice: abi.toQuantity(await legacyPrice()) }]));
+        await anvil('evm_mine', []);
+        const rc = await minedReceipt(cancel, 'the cancel');
+        must(rc.status === '0x1', `the cancel reverted (status ${rc.status})`);
+        const cn = BigInt((await anvil('eth_getTransactionByHash', [cancel])).nonce);
+        must((await anvil('eth_getTransactionByHash', [stuck])) === null, 'the stuck purchase was mined after the cancel');
+        await anvil('evm_setAutomine', [true]);
+        let out = `stuck ${stuck} at nonce ${nonce}; kept nonce ${kept ?? 'none'}; cancel ${cancel} mined at nonce ${cn}, the stuck hash unknown to the fork`;
+        await open(url);
+        const aside = JSON.parse((await ev(`localStorage.getItem(${JSON.stringify(STORE_KEY + '/set-aside')})`)) || '[]').includes(stuck);
+        const saved = (await hashes()).includes(stuck);
+        // with one tape-out and an incomplete history no role is fixed, so step 4 reads "not yet" and the status line
+        // carries the lock text of the account
+        const row = await ev(`document.getElementById('row-site-mint').dataset.state`);
+        const status = await ev(`document.getElementById('status').dataset.state + ': ' + document.getElementById('status').textContent`);
+        out += `; after the reload: set aside ${aside ? 'yes' : 'no'}, saved ${saved ? 'yes' : 'no'}, step 4 ${row}, status ${status}`;
+        await fill('paste', cancel);
+        await ev(`document.getElementById('paste-use').click(); true`);
+        await waitFor(`document.body.dataset.busy === '0' && ['paste-ok', 'paste-bad'].includes(document.getElementById('status').dataset.state)`, 60000, 'paste did not end');
+        out += `; paste: ${await ev(`document.getElementById('status').dataset.state + ': ' + document.getElementById('status').textContent`)}`;
+        const enabled = !(await ev(`document.getElementById('go-site-mint').disabled`));
+        out += `; button enabled ${enabled ? 'yes' : 'no'}; next step: ${await clickStep('site-mint', true)}`;
+        return out;
+      } finally {
+        await anvilRaw('anvil_dropAllTransactions', []);
+        await anvil('evm_setAutomine', [true]);
+      }
+    },
+  },
   'deploy-receipt-forged': {
     // C1: rpc.xlayer.tech reports the saved deploy as failed (status 0x0) while xlayerrpc.okx.com answers honestly.
     // Round 3: a receipt that names another contract address is caught by the hand-over tie (probe desk-twin-silent),
@@ -1225,6 +1277,14 @@ await probe('second-click-mint');
 await probe('sim-refused');
 await probe('receipt-forged-once');
 await probe('receipt-null-fresh');
+// round 4: a node disagreement after a send says the transaction was sent and its hash is saved, never "nothing was sent"
+await check('after a send, a node disagreement says the transaction was sent', async () => {
+  const e = probeLog.find((x) => x.probe === 'receipt-null-fresh');
+  must(e && e.green, 'probe receipt-null-fresh has no green line');
+  must(!/nothing was sent/i.test(e.green), `the text after the send says nothing was sent: ${e.green}`);
+  must(/Transaction 0x[0-9a-f]{64} was sent and its hash is saved\. Nothing more is sent from this page: reload it and read the chain again/.test(e.green), `the text after the send does not say it was sent: ${e.green}`);
+  return e.green;
+}, true);
 await probe('pending-nonce-forged');
 await doStep('desk-tapeout');
 await probe('storage-cleared');
@@ -1234,6 +1294,7 @@ await probe('wallet-account-changed');
 await probe('wallet-chain-changed');
 await doStep('desk-open');
 await probe('second-click-open');
+await probe('cancel-exit'); // round 4: a stuck step 4, a wallet cancel at its nonce, the cancel pasted, step 4 sent
 // steps 4 and 5
 await doStep('site-mint');
 await probe('reload-pending'); // this is step 5 itself, sent, reloaded while pending, then mined
