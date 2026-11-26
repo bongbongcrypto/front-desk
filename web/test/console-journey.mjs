@@ -1247,7 +1247,8 @@ Object.assign(PROBES, {
     // T1: a NAND sent in after step 3 (round 6: between steps 3 and 5): step 4 reads done from step 1 and sends
     // nothing, step 5 is sent, nothing locks and no purchase is planned (the held NAND is not this account's purchase)
     soft: true, mutant: 'count-always',
-    caught: /^step 4: ended in locked; eth_sendTransaction was not requested; This account holds 2 NAND transistors and the saved transactions explain 1\./,
+    // a done row keeps showing done over a lock, so the mutant's lock is read at step 5
+    caught: /; step 5: ended in locked; eth_sendTransaction was not requested; This account holds 2 NAND transistors and the saved transactions explain 1\./,
     pass: /^step 4: ended in already-done; eth_sendTransaction was not requested; The site transistor was bought in step 1 with the desk transistor\. Nothing was sent\.; step 5: ended in done; eth_sendTransaction was requested; Circuit #\d+\..*; locked no; the stranger 0x[0-9a-f]{40} sent NAND id \d+ in 0x[0-9a-f]{64}; the owner holds 1 NAND$/,
     run: async (mutant, url) => {
       const sent = await nandSentIn();
@@ -1327,7 +1328,8 @@ Object.assign(PROBES, {
     // reads done from step 1 (round 6) and step 5 is asked for (the wallet refuses it). The mutant takes the opening by anyone out of the
     // verified steps
     soft: true, mutant: 'open-verified',
-    caught: /; step 4: ended in locked; eth_sendTransaction was not requested; Step 3 is not verified/,
+    // round 6: row 4 reads done from step 1, and a done row keeps showing done over a lock, so the lock is read at step 5
+    caught: /; step 5: ended in locked; eth_sendTransaction was not requested; Step 3 is not verified/,
     pass: /^the stranger opened #\d+ in 0x[0-9a-f]{64}; step 3: ended in already-done; eth_sendTransaction was not requested; The container of the desk circuit #\d+ is already opened\..*; step 4: ended in already-done; eth_sendTransaction was not requested; The site transistor was bought in step 1 with the desk transistor\. Nothing was sent\.; step 5: ended in rejected; eth_sendTransaction was requested; .*; locked no$/,
     run: async (mutant, url) => {
       const [deskId] = await ownTapeIds();
@@ -1573,7 +1575,8 @@ Object.assign(PROBES, {
     // T1 after step 5: a NAND sent in, storage cleared and every saved hash pasted back: nothing locks and no purchase is
     // planned (steps 1 and 4 read done from the two tape-outs). The mutant counts the holdings with a complete history
     soft: true, mutant: 'count-always',
-    caught: /; locked after the paste yes; step 1: ended in locked; eth_sendTransaction was not requested; This account holds 1 NAND transistor and the saved transactions explain 0\./,
+    // rows 1 and 4 read done from the chain and keep showing done over a lock, so the mutant's lock is the page lock
+    caught: /^the stranger 0x[0-9a-f]{40} sent NAND id \d+ in 0x[0-9a-f]{64}; (\d+) hashes pasted, \1 taken; locked after the paste yes; /,
     pass: /^the stranger 0x[0-9a-f]{40} sent NAND id \d+ in 0x[0-9a-f]{64}; (\d+) hashes pasted, \1 taken; locked after the paste no; step 1: ended in already-done; eth_sendTransaction was not requested; The desk circuit exists \(#\d+\)\. Nothing was sent\.; step 4: ended in already-done; eth_sendTransaction was not requested; The site circuit exists \(#\d+\)\. Nothing was sent\.$/,
     run: async (mutant, url) => {
       const saved = await hashes();
@@ -1823,6 +1826,7 @@ await probe('cancel-exit'); // round 4: a stuck step 5 (round 6), a wallet cance
 await probe('nand-sent-between-3-4'); // round 5 T1: a NAND sent in between steps 3 and 5
 // steps 4 and 5: step 4 reads done from step 1 and sends nothing (round 6)
 await check('step 4 site-mint reads done from step 1 and sends nothing', async () => {
+  await open('/');
   const before = (await hashes()).length;
   const row = await ev(`document.getElementById('row-site-mint').dataset.state`);
   must(row === 'done', `row 4 reads ${row} before the click`);

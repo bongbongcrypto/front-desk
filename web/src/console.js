@@ -692,7 +692,7 @@ function baseState(id) {
   switch (id) {
     case 'desk-mint':
       if (V['desk-mint'] || deskId !== undefined) return st('done', deskId !== undefined ? `Bought both NAND transistors; one is spent on the desk circuit #${deskId}.` : 'Bought both NAND transistors.', c.purchaseCost);
-      return st('ready', 'Both NAND transistors, for the desk and the site circuit, in one purchase.', c.purchaseCost);
+      return st('ready', '', c.purchaseCost);
     case 'desk-tapeout':
       if (deskId !== undefined) return st('done', `Desk circuit #${deskId}.`, c.tapeoutFee);
       if (!V['desk-mint'] && !(ownNand(c.nand) > 0n)) return st('not-yet', 'Step 1 comes before this one.', c.tapeoutFee);
