@@ -101,17 +101,23 @@ const LATER = new Set(['fund', 'withdraw-site', 'withdraw-desk', 'bind', 'file']
  *  of the desk circuit to that deploy's address, the switch-on of the site circuit at that desk, the consent of the
  *  site circuit, the funding, then the later steps. A wallet cancel and a failed transaction change no step. Each
  *  entry is { kind, ok, nonce, tid, to, desk } with `nonce` a bigint from the confirmed body. A single tape-out takes
- *  the desk role from a complete history, never from the order of an incomplete one. */
-export function historyComplete(txs, nonce, account) {
-  if (typeof nonce !== 'bigint') return false;
+ *  the desk role from a complete history, never from the order of an incomplete one.
+ *  Openings by anyone (brief section 3, round 5): `opened(tid)` is true when every answering node reports the container
+ *  of that circuit as opened. Such an opening stands in for step 3 or step 6 when this account sent no successful
+ *  opening there, whoever paid for it. It moves no role: the desk circuit is the tape-out at step 2 and the site
+ *  circuit the tape-out at step 5. Returns { complete, desk, site }, the circuit ids the history fixes. */
+export function historyRoles(txs, nonce, account, opened = () => false) {
+  const no = { complete: false, desk: undefined, site: undefined };
+  if (typeof nonce !== 'bigint') return no;
   const byNonce = [...txs].sort((a, b) => (a.nonce < b.nonce ? -1 : a.nonce > b.nonce ? 1 : 0));
-  if (BigInt(byNonce.length) !== nonce || byNonce.some((t, i) => t.nonce !== BigInt(i))) return false; // guard: every nonce once
+  if (BigInt(byNonce.length) !== nonce || byNonce.some((t, i) => t.nonce !== BigInt(i))) return no; // guard: every nonce once
   let p = 0;
   let d;
   let s;
   let desk;
   for (const t of byNonce) {
     if (t.kind === 'cancel' || !t.ok) continue;
+    if ((p === 2 || p === 5) && t.kind !== 'open' && opened(p === 2 ? d : s) === true) p++; // guard: an opening by anyone stands in for its step (history)
     if (p < ORDER.length && t.kind === ORDER[p]) {
       if (p === 1) d = t.tid;
       if (p === 4) s = t.tid;
@@ -120,14 +126,29 @@ export function historyComplete(txs, nonce, account) {
         1: d !== undefined, 2: t.tid === d, 4: s !== undefined && s !== d, 5: t.tid === s, 6: t.tid === s, 7: t.tid === d,
         8: t.tid === d && t.desk === desk, 9: t.to === desk && t.tid === s, 10: t.tid === s,
       }[p];
-      if (fits === false) return false;
+      if (fits === false) return no;
       p++;
       continue;
     }
     const later = p === ORDER.length && LATER.has(t.kind) && (t.kind !== 'bind' || t.tid === s) && (!t.kind.startsWith('withdraw') || t.to === desk);
-    if (!later) return false; // guard: the steps stand in the console's order
+    if (!later) return no; // guard: the steps stand in the console's order
   }
-  return true;
+  return { complete: true, desk: d, site: s };
+}
+
+export function historyComplete(txs, nonce, account, opened) {
+  return historyRoles(txs, nonce, account, opened).complete;
+}
+
+/** The circuit roles [desk, site] from facts that fix them: both tape-out receipts (desk, then site), the one tape-out
+ *  of a complete history (the desk circuit that history fixes), or a read-back desk whose deskTokenId is that circuit.
+ *  Never from paste order, and never from an opening: `history` is the result of `historyRoles`. More than two
+ *  tape-outs fix no role (the caller locks every step). */
+export function rolesOf(tapeIds, history, deskTokenId) {
+  const t = tapeIds;
+  if (t.length === 2) return [t[0], t[1]];
+  if (t.length === 1 && ((history.complete && history.desk === t[0]) || deskTokenId === t[0])) return [t[0]];
+  return [];
 }
 
 /** Saved hashes that no node knows and whose nonce this account has used since: such a transaction can never be mined,

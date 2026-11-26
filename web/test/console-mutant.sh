@@ -61,7 +61,7 @@ build sim sim-refused \
 build readback ctor-swap \
   '  if (bad.length) { // guard: read-back' '  if (false) { // mutant: read-back taken out'
 build held second-click-mint \
-  'if (desk && BigInt(pre.nand) >= 1n) return' 'if (false) return'
+  'if (desk && own >= 1n) return' 'if (false) return'
 build opened second-click-open \
   "if (desk && pre.opened === 'true') return" 'if (false) return'
 build pending reload-pending \
@@ -144,6 +144,19 @@ build pending-nonce pending-nonce-forged \
 # round 4: the cancel exit on the fork needs the nonce kept with the hash at the send (the E1 source of the kept nonce)
 build kept-nonce cancel-exit \
   'try { saveHash(hash, cv.accountNonce); }' 'try { saveHash(hash); }'
+# round 5: T1 and T2 the counts with a complete history (both ways), T3 an opening by anyone in the verified steps and
+# in the history, F3 a null deploy body read as a node that did not answer
+build count-always nand-sent-before-1,nand-sent-between-3-4,circuit-sent-in \
+  '  if (complete) return null; // guard: a token the complete history does not explain' '  // mutant: the counts lock with a complete history too; was: a token the complete history does not explain'
+build count-never foreign-nand-cleared,storage-cleared-counts,recover-after-6-counts \
+  '  if (complete) return null; // guard: a token the complete history does not explain' '  return null; // mutant: the counts never lock; was: a token the complete history does not explain'
+build open-verified stranger-opens-desk \
+  "(okTxs('open').some((t) => t.tid === id) || opened(id) === true)" "okTxs('open').some((t) => t.tid === id)"
+build open-history stranger-opens-site \
+  "if ((p === 2 || p === 5) && t.kind !== 'open' && opened(p === 2 ? d : s) === true) p++;" '// mutant: no opening by anyone stands in (history)' \
+  web/src/console-recognise.js
+build body-null deploy-body-null \
+  "throw new Error('this node answers null for the body of the sent deploy'); // guard: a null deploy body is a disagreement" "throw new RpcError(0, 'mutant: a null deploy body read as a node that did not answer');"
 note "console mutants: $BUILT built into $DIR"
 
 # unit ID FILE TEST OLD NEW SAYS: one guard taken out of FILE; the unit test named TEST must fail with SAYS
@@ -165,10 +178,13 @@ unit() {
 unit l1-fee web/src/console-abi.js 'l1Fee above 0 is in the expected drop' 'BigInt(value) + gas + l1 - BigInt(received)' 'BigInt(value) + gas - BigInt(received)' 'the l1Fee of a fake receipt is part of the expected balance drop'
 # review round 3: the recognition rules
 unit bind-valued web/src/console-recognise.js 'a bind with a fee above 0 is recognised' 'if (to === lower(f.binding) && s === SEL.bind) {' 'if (to === lower(f.binding) && s === SEL.bind && value === 0n) {' 'a bind that paid a fee is the console bind'
-unit history-order web/src/console-recognise.js 'a history out of order or with an unrecognised transaction fixes no role' "if (!later) return false; // guard: the steps stand in the console's order" 'if (!later) continue; // mutant' 'a history out of order is not complete'
-unit history-nonces web/src/console-recognise.js 'a history out of order or with an unrecognised transaction fixes no role' 'if (BigInt(byNonce.length) !== nonce || byNonce.some((t, i) => t.nonce !== BigInt(i))) return false; // guard: every nonce once' '// mutant: the nonces are not counted' 'a transaction outside the saved list leaves the history incomplete'
+unit history-order web/src/console-recognise.js 'a history out of order or with an unrecognised transaction fixes no role' "if (!later) return no; // guard: the steps stand in the console's order" 'if (!later) continue; // mutant' 'a history out of order is not complete'
+unit history-nonces web/src/console-recognise.js 'a history out of order or with an unrecognised transaction fixes no role' 'if (BigInt(byNonce.length) !== nonce || byNonce.some((t, i) => t.nonce !== BigInt(i))) return no; // guard: every nonce once' '// mutant: the nonces are not counted' 'a transaction outside the saved list leaves the history incomplete'
 unit cancel-noop web/src/console-recognise.js 'a wallet cancel closes the history' "if (to === A) return value === 0n ? out('cancel') : null; // guard: a wallet cancel is a no-op" 'if (to === A) return null; // mutant' 'a self-transfer of 0 with empty calldata is a wallet cancel'
 unit lost-forget web/src/console-recognise.js 'a lost hash is set aside once its nonce is used' "known[h] === 'true' && nonces[h] !== undefined && BigInt(accountNonce) > BigInt(nonces[h])" "known[h] === 'true'" 'a hash whose nonce is not used yet is kept'
 # round 4 (E4): the contiguous and unique nonce check alone, with the count check kept
 unit nonce-each web/src/console-recognise.js 'an equal count with a repeated or a skipped nonce is not complete' ' || byNonce.some((t, i) => t.nonce !== BigInt(i))' '' 'a repeated nonce with an equal count is not complete'
-note "console unit mutants: 7 caught"
+# round 5: an opening no node reports stands in for nothing (T3), and recognition reads no implementation pin
+unit open-circuit web/src/console-recognise.js 'an absent or failed opening never changes the desk role' 'opened(p === 2 ? d : s) === true' 'true' 'an absent opening that no node reports stands in for nothing'
+unit pin-free web/src/console-recognise.js 'recognition is the same with a changed implementation pin' '  const A = lower(f.account);' "  if (f.hubImplementation && lower(f.hubImplementation) !== '0x' + 'c1'.repeat(20)) return null; const A = lower(f.account);" 'recognised the same with a changed implementation pin'
+note "console unit mutants: 9 caught"

@@ -12,7 +12,7 @@ import {
   mintedTokenIds, withdrawnAmount, chunksOf, CHUNK, decodeFileInfo, dynAt, bytesOf, hexOf, utf8, siteName, NETLIST,
   XLAYER_CHAIN_BIT, sha256Hex, createAddress,
 } from '../src/console-abi.js';
-import { classifyTx, fundedTo, historyComplete, lostToForget } from '../src/console-recognise.js';
+import { classifyTx, fundedTo, historyComplete, historyRoles, lostToForget, rolesOf } from '../src/console-recognise.js';
 import { word } from '../src/abi.js';
 import { copyProblems } from '../build.mjs';
 
@@ -275,4 +275,97 @@ test('a lost hash is set aside once its nonce is used', () => {
   const [h1, h2, h3, h4] = ['01', '02', '03', '04'].map((b) => '0x' + b.repeat(32));
   const got = lostToForget([h1, h2, h3, h4], { [h1]: 'true', [h2]: 'true', [h3]: 'false', [h4]: 'true' }, '5', { [h1]: '4', [h2]: '5', [h3]: '1' });
   assert.deepEqual(got, [h1], 'a hash whose nonce is not used yet is kept');
+});
+
+// ------------------------------------------------------------------ round 5: tokens and openings by anyone
+
+// brief section 3: an account that has sent nothing holds a complete history, so a NAND or a circuit someone sends it
+// before step 1 locks nothing
+test('an empty history on a fresh account is complete', () => {
+  assert.equal(historyComplete([], 0n, A), true, 'no transaction sent and none saved is a complete history');
+  assert.equal(historyComplete([], 1n, A), false, 'one transaction sent and none saved is not');
+  const H = historyRoles([], 0n, A);
+  assert.equal(H.desk, undefined, 'an empty history fixes no desk circuit');
+  assert.deepEqual(rolesOf([], H, null), [], 'no tape-out, no role');
+});
+
+// the history with the opening of step 3 (place 2) or of step 6 (place 5) left out, or kept and marked failed
+function withOpening(place, how) {
+  const h = history();
+  if (how === 'failed') return h.map((t, i) => (i === place ? { ...t, ok: false } : t));
+  const out = h.filter((t, i) => i !== place).map((t, i) => ({ ...t, nonce: BigInt(i) }));
+  const desk = createAddress(A, out.find((t) => t.kind === 'deploy').nonce);
+  for (const t of out) {
+    if (t.kind === 'handover') t.desk = desk;
+    if (t.kind === 'switch-on' || t.kind === 'withdraw-site') t.to = desk;
+  }
+  return out;
+}
+const reports = (...ids) => (id) => ids.includes(id);
+
+// brief section 3 (round 5, row T3): an opening every answering node reports stands in for step 3 or step 6, whoever
+// paid for it, and an absent or failed opening never changes which circuit gets the desk role
+test('an absent or failed opening never changes the desk role', () => {
+  const own = historyRoles(history(), 14n, A);
+  assert.deepEqual([own.complete, own.desk, own.site], [true, DESK_ID, SITE_ID], 'the console history with its own openings');
+  for (const [place, id, step] of [[2, DESK_ID, 3], [5, SITE_ID, 6]]) {
+    const absent = withOpening(place);
+    const n = BigInt(absent.length);
+    const H = historyRoles(absent, n, A, reports(id));
+    assert.deepEqual([H.complete, H.desk, H.site], [true, DESK_ID, SITE_ID], `step ${step} opened by someone else: complete, desk and site circuits as with the own opening`);
+    assert.deepEqual(rolesOf([DESK_ID, SITE_ID], H, null), [DESK_ID, SITE_ID], `step ${step} opened by someone else: the roles of the two tape-outs`);
+    const failed = withOpening(place, 'failed');
+    const F2 = historyRoles(failed, 14n, A, reports(id));
+    assert.deepEqual([F2.complete, F2.desk, F2.site], [true, DESK_ID, SITE_ID], `step ${step}: the own opening failed and someone else opened: the same roles`);
+    assert.equal(historyComplete(absent, n, A), false, `step ${step} absent and no node reports the opening: an absent opening that no node reports stands in for nothing`);
+    assert.equal(historyComplete(failed, 14n, A), false, `step ${step} failed and no node reports the opening: an absent opening that no node reports stands in for nothing`);
+  }
+  // one tape-out so far, the desk container opened by someone else, then the site purchase
+  const early = withOpening(2).slice(0, 3);
+  const E = historyRoles(early, 3n, A, reports(DESK_ID));
+  assert.deepEqual([E.complete, E.desk], [true, DESK_ID], 'one tape-out, its opening by someone else, then the site purchase: the desk circuit is the tape-out');
+  assert.deepEqual(rolesOf([DESK_ID], E, null), [DESK_ID], 'the one tape-out gets the desk role');
+  // an opening of the other circuit does not stand in, and then no circuit gets a role from the history
+  const other = historyRoles(early, 3n, A, reports(SITE_ID));
+  assert.equal(other.complete, false, 'an opening of another circuit does not stand in for step 3');
+  assert.deepEqual(rolesOf([DESK_ID], other, null), [], 'with that history the one tape-out gets no role');
+});
+
+// brief section 9 item 4 (the reviewed rebuild): recognition reads no implementation pin, so a build with a new pin of
+// the hub, DomainBinding or SiteRegistry recognises the session 1 transactions the same way
+test('recognition is the same with a changed implementation pin', () => {
+  const pins = (b) => ({ hubImplementation: '0x' + b.repeat(20), bindingImplementation: '0x' + b.repeat(20), registryImplementation: '0x' + b.repeat(20) });
+  const F1 = { ...F, ...pins('c1') };
+  const F2 = { ...F, ...pins('c2') };
+  const desk = createAddress(A, 7n);
+  const ep = '0x' + 'e5'.repeat(32);
+  const deploy = F.creationCode + deskArgs({ hub: HUB, owner: A, circuits: P, tokenId: DESK_ID, shareBps: 2000, minPostage: '500000000000000', rateInterval: 60, codeLength: 295, prefixLength: 242, prefix: F.codeRule.prefix });
+  const steps = [
+    ['mint', tx(TR, callData('mint', 0n, 1n), 670000000000000n)],
+    ['tapeout', tx(P, callData('tapeout', NETLIST, 0n, 1n), 1300000000000000n)],
+    ['open', tx(OP, callData('open', P, DESK_ID), 80000000000000000n)],
+    ['mint', tx(TR, callData('mint', 0n, 1n), 670000000000000n)],
+    ['tapeout', tx(P, callData('tapeout', NETLIST, 0n, 1n), 1300000000000000n)],
+    ['open', tx(OP, callData('open', P, SITE_ID), 80000000000000000n)],
+    ['key', tx(HUB, callData('publishKey', P, SITE_ID, 1n, 0n, '0x' + '4b'.repeat(32), XLAYER_CHAIN_BIT))],
+    ['deploy', { to: null, input: deploy, value: '0x0' }],
+    ['handover', tx(P, callData('safeTransferFrom', A, desk, DESK_ID))],
+    ['switch-on', tx(desk, callData('switchOn', P, SITE_ID, 500000000000000n))],
+    ['consent', tx(HUB, callData('hubSend', P, SITE_ID, ep, '0x' + '0'.repeat(64), consentPayload(F.consent)))],
+    ['fund', tx(VIS, '0x', 1500000000000000n)],
+    ['withdraw-site', tx(desk, callData('withdrawSite', ep, A))],
+    ['withdraw-desk', tx(desk, callData('withdrawDesk', A))],
+    ['bind', tx(BD, callData('bind', utf8(siteName(SITE_ID, 12)), B, 1n))],
+    ['file', tx(RG, callData('putFile', B, utf8('index.html'), utf8('text/html; charset=utf-8'), '0x' + 'ab'.repeat(32), utf8('<p>x</p>')))],
+  ];
+  const seen = [];
+  for (const [kind, t] of steps) {
+    const c1 = classifyTx(t, F1);
+    assert.deepEqual(classifyTx(t, F2), c1, `${kind}: recognised the same with a changed implementation pin`);
+    assert.equal(c1 && c1.kind, kind, `${kind}: recognised as the console step`);
+    // a tape-out's circuit comes from its receipt, not its calldata: the desk circuit, then the site circuit
+    const tid = kind === 'tapeout' ? { tid: seen.some((s) => s.kind === 'tapeout') ? SITE_ID : DESK_ID } : {};
+    seen.push({ ...c1, ...tid, ok: true, nonce: BigInt(seen.length) });
+  }
+  assert.equal(historyComplete(seen, BigInt(seen.length), A), true, 'the recognised session 1 steps make a complete history');
 });

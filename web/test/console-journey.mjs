@@ -22,7 +22,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import * as abi from '../src/abi.js';
 import { publicKeyOf, toHex } from '../seal.js';
-import { SEL, TOPICS, callData, checksum, utf8, hexOf, bytesOf, decodeFileInfo, dynAt, siteName, mintedTokenIds, sha256Hex, consentPayload, createAddress } from '../src/console-abi.js';
+import { SEL, TOPICS, callData, checksum, utf8, hexOf, bytesOf, decodeFileInfo, dynAt, siteName, mintedTokenIds, sha256Hex, consentPayload, createAddress, NETLIST } from '../src/console-abi.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(here, '..', '..');
@@ -1172,6 +1172,226 @@ const PROBES = {
     },
   },
 };
+// ---- round 5: another fork account acts on chain without a privileged key (brief section 3, the world of line 1):
+// it buys a NAND and sends it in, tapes out a circuit of this processor and sends it in, or opens a container of the
+// owner's circuits. Every action is a real transaction from that account inside the probe's snapshot, never a rewritten
+// answer. The stranger is impersonated in each run, because reimpersonate covers the owner and the visitor alone
+const STRANGER = addressOf('front-desk/console/stranger');
+const ERC1155_SAFE = '0xf242432a'; // safeTransferFrom(address,address,uint256,uint256,bytes)
+async function strangerTx(to, data, value = 0n, gasPrice = null) {
+  await anvil('anvil_impersonateAccount', [STRANGER]);
+  if ((await balance(STRANGER)) < 5n * 10n ** 18n) await anvil('anvil_setBalance', [STRANGER, abi.toQuantity(10n ** 19n)]);
+  return lower(await anvil('eth_sendTransaction', [{ from: STRANGER, to, data, value: abi.toQuantity(value), gas: abi.toQuantity(1500000n), gasPrice: abi.toQuantity(gasPrice ?? (await legacyPrice())) }]));
+}
+async function strangerMined(to, data, value, what) {
+  const hash = await strangerTx(to, data, value);
+  const rc = await minedReceipt(hash, what);
+  must(rc.status === '0x1', `${what} reverted (status ${rc.status}, gasUsed ${rc.gasUsed})`);
+  return { hash, rc };
+}
+async function strangerNand() {
+  const nand = await uintAt(transistors, SEL.NAND);
+  const cost = (await uintAt(transistors, SEL.mintPrice)) + (await uintAt(transistors, SEL.protocolFee));
+  await strangerMined(transistors, callData('mint', nand, 1n), cost, 'the stranger purchase');
+  return nand;
+}
+// one NAND bought by the stranger and sent to the owner with an ERC-1155 transfer
+async function nandSentIn() {
+  const nand = await strangerNand();
+  const before = await uintAt(transistors, callData('balanceOf1155', OWNER, nand));
+  const data = ERC1155_SAFE + wordOf(STRANGER) + wordOf(OWNER) + abi.word(nand) + abi.word(1n) + abi.word(160n) + abi.word(0n);
+  const { hash } = await strangerMined(transistors, data, 0n, 'the NAND sent in');
+  const after = await uintAt(transistors, callData('balanceOf1155', OWNER, nand));
+  must(after === before + 1n, `the owner holds ${after} NAND after the transfer, ${before} before`);
+  return `the stranger ${STRANGER} sent NAND id ${nand} in ${hash}`;
+}
+// a circuit of this processor taped out by the stranger and sent to the owner with an ERC-721 transfer
+async function circuitSentIn() {
+  await strangerNand();
+  const fee = await uintAt(P, SEL.TAPEOUT_FEE);
+  const { rc } = await strangerMined(P, callData('tapeout', NETLIST, 0n, 1n), fee, 'the stranger tape-out');
+  const ids = mintedTokenIds(rc, P, STRANGER);
+  must(ids.length === 1, `the stranger tape-out minted ${ids.length} circuits`);
+  const { hash } = await strangerMined(P, callData('safeTransferFrom', STRANGER, OWNER, ids[0]), 0n, 'the circuit sent in');
+  must((await addrAt(P, callData('ownerOf', ids[0]))) === OWNER, 'the owner does not hold the circuit sent in');
+  return { id: ids[0], hash };
+}
+async function ownTapeIds() {
+  return (await sessionTxs()).filter((t) => t.sel === SEL.tapeout).map((t) => mintedTokenIds(t.rc, P, OWNER)[0]);
+}
+const lockedNow = async () => ((await ev(`document.body.dataset.locked`)) === '1' ? 'yes' : 'no');
+const nandOf = (a) => uintAt(transistors, callData('balanceOf1155', a, 0n));
+async function pasteHash(h) {
+  await fill('paste', h);
+  await ev(`document.getElementById('paste-use').click(); true`);
+  await waitFor(`document.body.dataset.busy === '0' && ['paste-ok', 'paste-bad'].includes(document.getElementById('status').dataset.state)`, 60000, 'paste did not end');
+  return ev(`document.getElementById('status').dataset.state + ': ' + document.getElementById('status').textContent`);
+}
+Object.assign(PROBES, {
+  'nand-sent-before-1': {
+    // T1: a NAND sent in before step 1. The empty history of a fresh account is complete, so the NAND is someone
+    // else's: step 1 is bought and nothing locks. The mutant counts the holdings with a complete history too
+    soft: true, mutant: 'count-always',
+    caught: /^ended in locked; eth_sendTransaction was not requested; This account holds 1 NAND transistor and the saved transactions explain 0\..*; locked yes; /,
+    pass: /^ended in done; eth_sendTransaction was requested; .*Paid .*; locked no; the stranger 0x[0-9a-f]{40} sent NAND id \d+ in 0x[0-9a-f]{64}; the owner holds 2 NAND transistors$/,
+    run: async (mutant, url) => {
+      const sent = await nandSentIn();
+      await open(url);
+      const out = await clickStep('desk-mint', true);
+      return `${out}; locked ${await lockedNow()}; ${sent}; the owner holds ${await nandOf(OWNER)} NAND transistors`;
+    },
+  },
+  'nand-sent-between-3-4': {
+    // T1: a NAND sent in after step 3: step 4 is bought (the held NAND is not this account's purchase) and nothing locks
+    soft: true, mutant: 'count-always',
+    caught: /^ended in locked; eth_sendTransaction was not requested; This account holds 1 NAND transistor and the saved transactions explain 0\..*; locked yes; /,
+    pass: /^ended in done; eth_sendTransaction was requested; .*Paid .*; locked no; the stranger 0x[0-9a-f]{40} sent NAND id \d+ in 0x[0-9a-f]{64}; the owner holds 2 NAND transistors$/,
+    run: async (mutant, url) => {
+      const sent = await nandSentIn();
+      await open(url);
+      const out = await clickStep('site-mint', true);
+      return `${out}; locked ${await lockedNow()}; ${sent}; the owner holds ${await nandOf(OWNER)} NAND transistors`;
+    },
+  },
+  'circuit-sent-in': {
+    // T2: after step 9 a circuit of this processor is sent in: nothing locks, it gets no role, and step 10 is asked for
+    // the site circuit (the wallet refuses the send)
+    soft: true, mutant: 'count-always',
+    caught: /^ended in locked; eth_sendTransaction was not requested; This account holds 2 circuits of this processor and the saved transactions explain 1\./,
+    pass: /^ended in rejected; eth_sendTransaction was requested; .*; locked no; the sent-in circuit #\d+ \(0x[0-9a-f]{64}\), own circuits #(\d+) and #(\d+); the wallet was asked to switch on circuit #\2; rows: Desk circuit #\1\. Site circuit #\2\.$/,
+    run: async (mutant, url) => {
+      const foreign = await circuitSentIn();
+      const [deskId, siteId] = await ownTapeIds();
+      must(foreign.id !== deskId && foreign.id !== siteId, 'the sent-in circuit is one of the own circuits');
+      await open(url);
+      await reject();
+      const out = await clickStep('switch-on', true);
+      const tx = await lastTx();
+      const asked = tx ? `the wallet was asked to switch on circuit #${BigInt('0x' + tx.data.slice(74, 138))}` : 'the wallet was asked for nothing';
+      const rows = await ev(`document.getElementById('line-desk-tapeout').textContent + ' ' + document.getElementById('line-site-tapeout').textContent`);
+      return `${out}; locked ${await lockedNow()}; the sent-in circuit #${foreign.id} (${foreign.hash}), own circuits #${deskId} and #${siteId}; ${asked}; rows: ${rows}`;
+    },
+  },
+  'foreign-nand-cleared': {
+    // the reverse case after step 1: storage cleared and a NAND sent in; the history is not complete, so the counts
+    // lock every step; the owner's own purchase hash is pasted, the history is complete, and step 2 is sent. The
+    // mutant never counts the holdings
+    soft: true, mutant: 'count-never',
+    caught: /^before the paste: ended in locked; eth_sendTransaction was not requested; Step 1 is not verified/,
+    pass: /^before the paste: ended in locked; eth_sendTransaction was not requested; This account holds 2 NAND transistors and the saved transactions explain 0\..*; the stranger 0x[0-9a-f]{40} sent NAND id \d+ in 0x[0-9a-f]{64}; paste: paste-ok: .*; locked after the paste no; step 2: ended in done; eth_sendTransaction was requested; Circuit #\d+\..*$/,
+    run: async (mutant, url) => {
+      const saved = await hashes();
+      must(saved.length === 1, `${saved.length} hashes saved after step 1`);
+      const sent = await nandSentIn();
+      await setStore(null);
+      await open(url);
+      let out = `before the paste: ${await clickStep('desk-tapeout', true)}; ${sent}`;
+      if (mutant) return out;
+      out += `; paste: ${await pasteHash(saved[0])}; locked after the paste ${await lockedNow()}`;
+      return `${out}; step 2: ${await clickStep('desk-tapeout')}`;
+    },
+  },
+  'storage-cleared-counts': {
+    // the storage-cleared scenario after step 2, with the mutant that never counts the holdings: the circuit count is
+    // the lock text there (another lock still holds the send)
+    soft: true, mutant: 'count-never',
+    caught: /^ended in locked; eth_sendTransaction was not requested; This account has sent 2 transactions and this browser knows 0\./,
+    pass: /^ended in locked; eth_sendTransaction was not requested; This account holds 1 circuit of this processor and the saved transactions explain 0\..*; after pasting the tape-out hash: locked yes; after pasting the purchase hash: locked no, step 1 done$/,
+    run: async (mutant, url) => {
+      const saved = await hashes();
+      const byKind = {};
+      for (const h of saved) byKind[lower((await anvil('eth_getTransactionByHash', [h])).input).slice(0, 10)] = h;
+      await setStore(null);
+      await open(url);
+      await reject();
+      let out = await clickStep('desk-mint', true);
+      if (mutant) return out;
+      await pasteHash(byKind[SEL.tapeout]);
+      out += `; after pasting the tape-out hash: locked ${await lockedNow()}`;
+      await pasteHash(byKind[SEL.mint]);
+      return `${out}; after pasting the purchase hash: locked ${await lockedNow()}, step 1 ${await ev(`document.getElementById('row-desk-mint').dataset.state`)}`;
+    },
+  },
+  'recover-after-6-counts': {
+    // the recover-after-6 scenario with the mutant that never counts the holdings: two circuits held, one explained
+    ...recoverProbe(['deploy', 'handover']), mutant: 'count-never',
+    caught: /^deploy: ended in locked; eth_sendTransaction was not requested; Step 1 is not verified/,
+    pass: /^deploy: ended in locked; eth_sendTransaction was not requested; This account holds 2 circuits of this processor and the saved transactions explain 1\..*; handover: ended in locked; eth_sendTransaction was not requested; This account holds 2 circuits of this processor and the saved transactions explain 1\..*; the wallet was asked for nothing$/,
+  },
+  'stranger-opens-desk': {
+    // T3: the stranger opens the desk container before step 3 is clicked: step 3 reads done and sends nothing, step 4
+    // is bought and step 5 is asked for (the wallet refuses it). The mutant takes the opening by anyone out of the
+    // verified steps
+    soft: true, mutant: 'open-verified',
+    caught: /; step 4: ended in locked; eth_sendTransaction was not requested; Step 3 is not verified/,
+    pass: /^the stranger opened #\d+ in 0x[0-9a-f]{64}; step 3: ended in already-done; eth_sendTransaction was not requested; The container of the desk circuit #\d+ is already opened\..*; step 4: ended in done; eth_sendTransaction was requested; .*; step 5: ended in rejected; eth_sendTransaction was requested; .*; locked no$/,
+    run: async (mutant, url) => {
+      const [deskId] = await ownTapeIds();
+      const fee = await uintAt(CFG.opener, SEL.FEE);
+      const { hash } = await strangerMined(CFG.opener, callData('open', P, deskId), fee, 'the stranger opening');
+      must(await boolAt(CFG.opener, callData('isOpened', P, deskId)), 'the desk container does not read as opened');
+      await open(url);
+      await clickStep('desk-open', true);
+      let out = `the stranger opened #${deskId} in ${hash}; step 3: ${await statusOutcome()}`;
+      out += `; step 4: ${await clickStep('site-mint', true)}`;
+      await reject();
+      out += `; step 5: ${await clickStep('site-tapeout', true)}`;
+      return `${out}; locked ${await lockedNow()}`;
+    },
+  },
+  'stranger-opens-site': {
+    // T3: step 6 is sent and in flight (automine off) when the stranger opens the site container at a higher gas price;
+    // one block holds both, the stranger's opening comes before the owner's, and the owner's reverts. The failed
+    // halt asks for a reload; after it the reverted transaction proves nothing, the opening stands in for step 6, step 7
+    // is sent and step 8 is asked for (the wallet refuses it). The mutant takes the opening by anyone out of the history
+    soft: true, mutant: 'open-history',
+    caught: /; step 8: ended in locked; eth_sendTransaction was not requested; This account has sent \d+ transactions and this browser knows \d+\./,
+    pass: /^the owner opening 0x[0-9a-f]{64} status 0x0 and the stranger opening 0x[0-9a-f]{64} status 0x1 in block \d+, the stranger at index \d+ before the owner at index \d+; step 6: ended in failed; eth_sendTransaction was requested; Transaction 0x[0-9a-f]{64} failed on chain.*; after the reload: step 6 done: Container of #\d+ opened\.; step 7: ended in done; eth_sendTransaction was requested; .*; step 8: ended in rejected; eth_sendTransaction was requested; .*; locked no$/,
+    run: async (mutant, url) => {
+      const [, siteId] = await ownTapeIds();
+      const fee = await uintAt(CFG.opener, SEL.FEE);
+      const before = await hashes();
+      await anvil('evm_setAutomine', [false]);
+      try {
+        await ev(`window.__fdWallet = []; (() => { const b = document.getElementById('go-site-open'); b.disabled = false; b.click(); })(); true`);
+        await waitFor(`document.getElementById('row-site-open').dataset.state === 'pending'`, 60000, 'the site opening did not go pending');
+        const sent = (await hashes()).filter((h) => !before.includes(h));
+        must(sent.length === 1, `${sent.length} new hashes saved for the pending opening`);
+        const own = sent[0];
+        const sh = await strangerTx(CFG.opener, callData('open', P, siteId), fee, 10n ** 12n);
+        await anvil('evm_mine', []);
+        await anvil('evm_setAutomine', [true]);
+        const orc = await minedReceipt(own, 'the owner opening');
+        const src = await minedReceipt(sh, 'the stranger opening');
+        must(src.status === '0x1' && orc.status === '0x0', `the stranger opening status ${src.status}, the owner opening status ${orc.status}`);
+        must(src.blockNumber === orc.blockNumber && BigInt(src.transactionIndex) < BigInt(orc.transactionIndex), 'the stranger opening is not before the owner opening in one block');
+        await waitFor(`document.body.dataset.busy === '0'`, 300000, 'the step 6 click did not end');
+        let out = `the owner opening ${own} status ${orc.status} and the stranger opening ${sh} status ${src.status} in block ${BigInt(src.blockNumber)}, the stranger at index ${BigInt(src.transactionIndex)} before the owner at index ${BigInt(orc.transactionIndex)}; step 6: ${await outcome('site-open')}`;
+        await open(url);
+        out += `; after the reload: step 6 ${await ev(`document.getElementById('row-site-open').dataset.state + ': ' + document.getElementById('line-site-open').textContent`)}`;
+        out += `; step 7: ${await clickStep('site-key', true)}`;
+        await reject();
+        out += `; step 8: ${await clickStep('deploy', true)}`;
+        return `${out}; locked ${await lockedNow()}`;
+      } finally {
+        await anvilRaw('anvil_dropAllTransactions', []);
+        await anvil('evm_setAutomine', [true]);
+      }
+    },
+  },
+  'deploy-body-null': {
+    // F3: xlayerrpc.okx.com answers null for the body of the deploy this click sends, every time it is asked, while
+    // rpc.xlayer.tech answers honestly; after the bounded retry the null is an answer (bar line 2), so the step stops
+    soft: true, mutant: 'body-null',
+    caught: /^ended in done; eth_sendTransaction was requested; Desk 0x[0-9a-f]{40}, read back as deployed\./,
+    pass: /^ended in node-disagrees; eth_sendTransaction was requested; xlayerrpc\.okx\.com reports an answer that could not be read \(this node answers null for the body of the sent deploy\), not what the other reads gave\. Transaction 0x[0-9a-f]{64} was sent and its hash is saved\. Nothing more is sent from this page: reload it and read the chain again\./,
+    run: async () => {
+      const before = await hashes();
+      net.edit = (m, req, json, h) => (h === OKX && m === 'eth_getTransactionByHash' && json && json.result && !before.includes(lower(String(req?.params?.[0] ?? ''))) ? { ...json, result: null } : null);
+      return clickStep('deploy');
+    },
+  },
+});
 // the impersonation is node state, not chain state; it is set again after every revert in case a revert drops it
 const reimpersonate = async () => {
   for (const a of [OWNER, VISITOR]) await anvil('anvil_impersonateAccount', [a]);
@@ -1266,6 +1486,7 @@ await check('build fingerprint on screen equals the build file', async () => {
 // step 1 and its probes
 for (const n of ['fee-one-wei-over', 'node-fee-forged', 'node-unreadable', 'node-revert', 'node-disagree-silent', 'node-all-silent']) await probe(n);
 for (const n of ['node-nand-forged', 'click-during-connect', 'storage-write-fails']) await probe(n);
+await probe('nand-sent-before-1'); // round 5 T1: a NAND sent in before step 1
 await probe('node-one-silent'); // this is step 1 itself, with one node not answering
 await check('step 1 desk-mint', async () => {
   must((await uintAt(transistors, callData('balanceOf1155', OWNER, 0n))) === 1n, 'the owner does not hold one NAND');
@@ -1273,6 +1494,7 @@ await check('step 1 desk-mint', async () => {
   return 'the owner holds one NAND transistor, owed(owner) 0 (exact payment)';
 });
 await probe('second-click-mint');
+await probe('foreign-nand-cleared'); // round 5: storage cleared and a NAND sent in
 // step 2
 await probe('sim-refused');
 await probe('receipt-forged-once');
@@ -1288,21 +1510,27 @@ await check('after a send, a node disagreement says the transaction was sent', a
 await probe('pending-nonce-forged');
 await doStep('desk-tapeout');
 await probe('storage-cleared');
+await probe('storage-cleared-counts');
 await probe('gate-facts-one-host');
 // step 3, after the wallet account and network are switched during a click
 await probe('wallet-account-changed');
 await probe('wallet-chain-changed');
+await probe('stranger-opens-desk'); // round 5 T3: the desk container opened by another account
 await doStep('desk-open');
 await probe('second-click-open');
 await probe('cancel-exit'); // round 4: a stuck step 4, a wallet cancel at its nonce, the cancel pasted, step 4 sent
+await probe('nand-sent-between-3-4'); // round 5 T1: a NAND sent in between steps 3 and 4
 // steps 4 and 5
 await doStep('site-mint');
 await probe('reload-pending'); // this is step 5 itself, sent, reloaded while pending, then mined
+await probe('stranger-opens-site'); // round 5 T3: the site container opened by another account while step 6 is in flight
 await doStep('site-open');
 await probe('recover-after-6');
+await probe('recover-after-6-counts');
 await doStep('site-key');
 // step 8
 await probe('ctor-swap');
+await probe('deploy-body-null'); // round 5 F3: a null deploy body after the retry
 await doStep('deploy');
 // round 3: the hand-over tie checked on the journey's own deploy
 await check('deploy address: receipt, console address function and cast compute-address agree', async () => {
@@ -1322,6 +1550,7 @@ await probe('desk-readback-disagrees');
 await probe('desk-twin-silent');
 await doStep('handover');
 await probe('recover-after-9');
+await probe('circuit-sent-in'); // round 5 T2: a circuit sent in after step 9
 await doStep('switch-on');
 await probe('switch-on-again');
 await probe('consent-elsewhere');

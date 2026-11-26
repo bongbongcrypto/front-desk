@@ -13,7 +13,7 @@ import {
   withdrawnAmount, chunksOf, CHUNK, CHUNKS_MAX, SEGMENT, decodeFileInfo, dynAt, bytesOf, sha256Hex, keccakHex, siteName,
   NETLIST, XLAYER_CHAIN_BIT, utf8, createAddress,
 } from './console-abi.js';
-import { classifyTx, fundedTo, historyComplete, lostToForget } from './console-recognise.js';
+import { classifyTx, fundedTo, historyRoles, lostToForget, rolesOf } from './console-recognise.js';
 
 const CFG = JSON.parse(document.getElementById('fd-config').textContent);
 const $ = (id) => document.getElementById(id);
@@ -385,6 +385,18 @@ async function refresh() {
         }
       }
     }
+    // openings by anyone (brief section 3, round 5): the container of each tape-out circuit of this account, read on
+    // every answering node; an opening every answering node reports stands in for step 3 or step 6, whoever paid for
+    // it. A disagreement or no answer leaves it unknown, and an unknown opening stands in for nothing
+    c.openedAll = {};
+    for (const id of S.tapeIds.slice(0, 2)) {
+      try {
+        const { values } = await onNodes([['opened', rBool(CFG.opener, callData('isOpened', P, id))]], null);
+        c.openedAll[id] = values.opened === 'true';
+      } catch {
+        c.unknown++;
+      }
+    }
     const R = recovery(c); // guard: recovery
     S.gate = R;
     S.ids = R.ids;
@@ -426,27 +438,46 @@ async function refresh() {
 // Lost storage: after a tape-out the NAND is spent, so a cleared browser would show step 1 as undone. When the account
 // holds a circuit or a transistor that no verified saved transaction explains, every step is locked, deploy and
 // hand-over included, until the owner pastes the transaction hashes.
-function holdingsLock(c) {
+// Third-party tokens (brief section 3, round 5): with a complete, recognised history this browser knows every
+// transaction the account sent, and an incoming transfer does not move the nonce, so a circuit or a NAND the history
+// does not explain is someone else's: the two counts are not checked then. The other checks stay as they are.
+function holdingsLock(c, complete) {
   if (c.savedRead === false) return `The saved transactions could not be confirmed on every node (${c.savedError}), so every step is locked. Read the chain again.`;
   if (S.deskUnread) return `The desk ${S.deskUnread.address} of a saved deploy could not be read back on every node (${S.deskUnread.text}), so every step is locked, deploy included. Read the chain again.`; // guard: an unresolved desk read-back locks every step
   if (S.deskUntied) return `The saved deploy ${S.deskUntied.hash} names the contract ${S.deskUntied.address || 'none'}, but this account's creation at nonce ${S.deskUntied.nonce} makes ${createAddress(S.account, S.deskUntied.nonce)}. Every step is locked, hand-over included. Read the chain again.`;
   if (c.nonce === null || c.circuitsHeld === null || c.nand === null || c.holders.some((h) => h === null)) {
     return 'The transactions, circuits and transistors of this account could not be read, so every step is locked. Read the chain again.';
   }
+  if (complete) return null; // guard: a token the complete history does not explain is someone else's and locks nothing
   const explained = c.holders.filter((h) => h === S.account).length;
   if (c.circuitsHeld > BigInt(explained)) {
     return `This account holds ${c.circuitsHeld} circuit${c.circuitsHeld === 1n ? '' : 's'} of this processor and the saved transactions explain ${explained}. Every step is locked until you paste the tape-out transaction hashes below.`;
   }
-  const spare = BigInt(Math.max(0, okTxs('mint').length - S.tapeIds.length));
+  const spare = spareNand();
   if (c.nand > spare) {
     return `This account holds ${c.nand} NAND transistor${c.nand === 1n ? '' : 's'} and the saved transactions explain ${spare}. Every step is locked until you paste the purchase transaction hash below.`;
   }
   return null;
 }
 
+// The NAND transistors this account's own confirmed purchases explain: its successful mints less its tape-outs. A
+// transistor someone else sent in is not counted, so it never marks a purchase done (brief section 3, round 5)
+function spareNand() {
+  return BigInt(Math.max(0, okTxs('mint').length - S.tapeIds.length));
+}
+// of the `held` NAND transistors (a bigint read, or null when unknown), the ones this account's purchases explain
+function ownNand(held) {
+  const spare = spareNand();
+  if (typeof held !== 'bigint') return 0n;
+  return held < spare ? held : spare;
+}
+
 /** The steps verified from saved transactions confirmed on every node, for the roles `ids` ([desk, site]). A purchase is
- *  placed by chain order: the desk transistor before the desk tape-out, the site transistor between the two tape-outs. */
-function verifiedOf(ids, complete) {
+ *  placed by chain order: the desk transistor before the desk tape-out, the site transistor between the two tape-outs.
+ *  An opening (step 3 or 6) is this account's own successful opening or one every answering node reports, whoever
+ *  paid for it (`opened`, brief section 3, round 5); a reverted opening proves nothing. */
+function verifiedOf(ids, complete, opened = () => false) {
+  const openedStep = (id) => id !== undefined && (okTxs('open').some((t) => t.tid === id) || opened(id) === true); // guard: an opening by anyone stands in for its step (verified steps)
   const [deskId, siteId] = ids;
   const tapeOf = (id) => (id === undefined ? null : okTxs('tapeout').find((t) => t.tid === id) || null);
   const dT = tapeOf(deskId);
@@ -457,10 +488,10 @@ function verifiedOf(ids, complete) {
   return {
     'desk-mint': dT ? mints.some((m) => before(m, dT)) : complete && mints.length >= 1,
     'desk-tapeout': Boolean(dT),
-    'desk-open': deskId !== undefined && okTxs('open').some((t) => t.tid === deskId),
+    'desk-open': openedStep(deskId),
     'site-mint': sT && dT ? mints.some((m) => before(dT, m) && before(m, sT)) : complete && Boolean(dT) && mints.some((m) => before(dT, m)),
     'site-tapeout': Boolean(sT),
-    'site-open': siteId !== undefined && okTxs('open').some((t) => t.tid === siteId),
+    'site-open': openedStep(siteId),
     'site-key': siteId !== undefined && okTxs('key').some((t) => t.tid === siteId),
     deploy: Boolean(D) && deskId !== undefined && S.deskTokenId === deskId,
     handover: Boolean(D) && deskId !== undefined && okTxs('handover').some((t) => t.desk === D && t.tid === deskId),
@@ -484,19 +515,21 @@ function verifiedOf(ids, complete) {
 // - with a history this browser does not hold in full, a step the chain cannot show as done stays locked until its own
 //   hash is pasted and verified.
 function recovery(c) {
-  const held = holdingsLock(c);
-  const complete = historyComplete(S.txs, c.nonce, S.account);
+  // an opening every answering node reports, for a tape-out circuit of this account (read in refresh)
+  const opened = (id) => (c.openedAll || {})[id] === true;
+  const H = historyRoles(S.txs, c.nonce, S.account, opened);
+  const complete = H.complete;
+  const held = holdingsLock(c, complete);
   const t = S.tapeIds;
   let ids = [];
   let roleLock = null;
-  if (t.length === 2) ids = [t[0], t[1]];
-  else if (t.length === 1 && (complete || S.deskTokenId === t[0])) ids = [t[0]];
-  else if (t.length > 2) roleLock = `The saved transactions hold ${t.length} tape-outs, so the desk and site circuits are not fixed. Every step is locked.`;
+  if (t.length > 2) roleLock = `The saved transactions hold ${t.length} tape-outs, so the desk and site circuits are not fixed. Every step is locked.`;
+  else ids = rolesOf(t, H, S.deskTokenId);
   if (S.desk && ids.length && S.deskTokenId !== ids[0]) {
     roleLock = `The desk ${S.desk} reads back circuit #${S.deskTokenId}, and the tape-out receipts name circuit #${ids[0]} as the desk circuit. Every step is locked.`;
     ids = [];
   }
-  const V = verifiedOf(ids, complete);
+  const V = verifiedOf(ids, complete, opened);
   const sent = typeof c.nonce === 'bigint' ? c.nonce : 'unknown';
   const lock = (id) => {
     if (held) return held;
@@ -610,7 +643,7 @@ function baseState(id) {
       return st('ready', '', c.transistorCost);
     case 'desk-tapeout':
       if (deskId !== undefined) return st('done', `Desk circuit #${deskId}.`, c.tapeoutFee);
-      if (!V['desk-mint'] && !(c.nand > 0n)) return st('not-yet', 'Step 1 comes before this one.', c.tapeoutFee);
+      if (!V['desk-mint'] && !(ownNand(c.nand) > 0n)) return st('not-yet', 'Step 1 comes before this one.', c.tapeoutFee);
       return st('ready', '', c.tapeoutFee);
     case 'desk-open':
       if (deskId === undefined) return st('not-yet', 'The desk circuit is taped out in step 2.', c.openFee);
@@ -622,7 +655,7 @@ function baseState(id) {
       return st('ready', '', c.transistorCost);
     case 'site-tapeout':
       if (siteId !== undefined) return st('done', `Site circuit #${siteId}.`, c.tapeoutFee);
-      if (!V['site-mint'] && !(c.nand > 0n && deskId !== undefined)) return st('not-yet', 'Step 4 comes before this one.', c.tapeoutFee);
+      if (!V['site-mint'] && !(ownNand(c.nand) > 0n && deskId !== undefined)) return st('not-yet', 'Step 4 comes before this one.', c.tapeoutFee);
       return st('ready', '', c.tapeoutFee);
     case 'site-open':
       if (siteId === undefined) return st('not-yet', 'The site circuit is taped out in step 5.', c.openFee);
@@ -723,8 +756,11 @@ async function planFor(id, snap) {
       const pre = await readVia(rpc, reads);
       if (pre.transistors !== T) throw new Stop('unknown', `The processor now names transistors ${pre.transistors}, not ${T}. Reload the page.`);
       if (pre.nandId !== S.nandId.toString()) throw new Stop('unknown', `The transistor contract now names NAND id ${pre.nandId}, not ${S.nandId}. Reload the page.`);
-      if (desk && BigInt(pre.nand) >= 1n) return { done: 'This account holds a NAND transistor for the desk circuit. It is not bought again. Nothing was sent.' }; // guard: a held transistor is not bought again (desk)
-      if (!desk && BigInt(pre.nand) >= 1n) return { done: 'This account holds a NAND transistor for the site circuit. It is not bought again. Nothing was sent.' }; // guard: a held transistor is not bought again (site)
+      // a held transistor counts when this account's own confirmed purchases explain it (its mints less its tape-outs);
+      // one someone else sent in is not this step's purchase (brief section 3, round 5)
+      const own = ownNand(BigInt(pre.nand));
+      if (desk && own >= 1n) return { done: 'This account holds a NAND transistor for the desk circuit. It is not bought again. Nothing was sent.' }; // guard: a held transistor is not bought again (desk)
+      if (!desk && own >= 1n) return { done: 'This account holds a NAND transistor for the site circuit. It is not bought again. Nothing was sent.' }; // guard: a held transistor is not bought again (site)
       // one transistor: mintPrice plus one protocolFee per call
       const value = (v) => BigInt(v.mintPrice) + BigInt(v.protocolFee);
       return {
@@ -827,11 +863,16 @@ async function planFor(id, snap) {
             rateInterval: CFG.desk.rateInterval, codeLength: CFG.codeRule.length, prefixLength: CFG.codeRule.prefixLength, prefix: CFG.codeRule.prefix,
           }),
         }),
-        // the nonce of the sent creation, from its body on every answering node; a node without it yet is silent
+        // the nonce of the sent creation, from its body on every answering node. A node without the body yet is asked
+        // again for a bounded time (15 times 2 seconds, as the fresh receipt); a node that still answers null names no
+        // such transaction, which disagrees with the node that gave it (bar line 2: a null is an answer, round 5 F3)
         verifyReads: (bn, hash) => [['txNonce', async (r) => {
-          const t = await r.call('eth_getTransactionByHash', [hash]);
-          if (t === null || t === undefined) throw new RpcError(0, 'no transaction yet');
-          return hexQty(t.nonce).toString();
+          for (let i = 0; i < 15; i++) {
+            const t = await r.call('eth_getTransactionByHash', [hash]);
+            if (t !== null && t !== undefined) return hexQty(t.nonce).toString();
+            await sleep(2000);
+          }
+          throw new Error('this node answers null for the body of the sent deploy'); // guard: a null deploy body is a disagreement
         }]],
         after: async (rc, vv) => {
           const a = lower(rc.contractAddress || '');
@@ -1253,6 +1294,11 @@ function factReads(snap) {
     reads.push([`tapeHolder${i}`, rAddr(CFG.processor, callData('ownerOf', id))]);
     expected[`tapeHolder${i}`] = String(c.holders[i]);
   });
+  // the openings that stand in for step 3 or 6 (round 5), so a gate one host opened sends nothing
+  snap.tapeIds.slice(0, 2).forEach((id, i) => {
+    reads.push([`tapeOpened${i}`, rBool(CFG.opener, callData('isOpened', CFG.processor, id))]);
+    expected[`tapeOpened${i}`] = String(Boolean(c.openedAll) && c.openedAll[id] === true);
+  });
   return { reads, expected };
 }
 
@@ -1304,7 +1350,7 @@ async function sendStep(id, plan, snap) {
   } catch (e) {
     // anything that goes wrong after a send stops the page: nothing more is sent until it is reloaded. The transaction
     // was sent and its hash is saved, so a node rule stop or a failed read here never says that nothing was sent
-    const after = `Transaction ${hash} was sent and its hash is saved. Nothing more is sent from this page: reload it and read the chain again, and the step reads as done from its saved hash once every answering node has its receipt.`;
+    const after = `Transaction ${hash} was sent and its hash is saved. Nothing more is sent from this page: reload it and read the chain again. The console then reads the saved transaction and its receipt on every answering node and the step's own state on chain: a transaction that failed on chain proves no step, a file chunk is one part of the file, and a deploy counts once the desk reads back.`;
     const x = e instanceof Stop ? (e.fact ? new Stop(e.state, `${e.fact}. ${after}`) : e) : new Stop('stopped', `The check after the send could not finish (${msgOf(e)}). ${after}`);
     if (!S.stopped) S.stopped = x.message;
     throw x;
@@ -1363,7 +1409,7 @@ async function runStep(id) {
       const kept = savedNonces()[u];
       // a lost hash: set aside once its nonce is used (loadSaved); a hash of another build: the session's console file
       throw new Stop('pending-blocks', S.lost.includes(u)
-        ? `Saved transaction ${u}${kept === undefined ? ' (no nonce kept with it)' : ` (nonce ${kept})`} is not known to any node that answered. A transaction that is not mined can still be, so nothing is sent while its nonce is unused. If your wallet still shows it, cancel it there, or send 0 OKB from this account to itself; once that is mined, read the chain again: the hash is set aside, and the new transaction's hash can be pasted below.`
+        ? `Saved transaction ${u}${kept === undefined ? ' (no nonce kept with it)' : ` (nonce ${kept})`} is not known to any node that answered. A transaction that is not mined can still be, so nothing is sent while its nonce is unused. If your wallet still shows it, cancel it there, or send 0 OKB from this account to itself at the same nonce${kept === undefined ? '' : ` (${kept})`} (a transfer at the next nonce waits behind the stuck one); once that is mined, read the chain again: the hash is set aside, and the new transaction's hash can be pasted below.`
         : `Saved transaction ${u} is known to the node but is not a step this console build recognises. Open the console file this session started with (its build fingerprint is at the foot of the page) and read the chain again. Nothing is sent until then.`);
     }
     if (S.pending.length) throw new Stop('pending-blocks', `Transaction ${S.pending[0].hash} is still pending. No step is sent while a saved transaction is pending. Wait for it, then read the chain again.`); // guard: a pending saved hash blocks a resend
