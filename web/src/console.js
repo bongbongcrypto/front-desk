@@ -593,7 +593,7 @@ function recovery(c) {
     return null;
   };
   const text = held || roleLock || (complete ? null : `This account has sent ${sent} transactions and this browser knows ${S.txs.length}. A step unlocks when every step before it is verified from its transaction hash: paste the hashes below, a wallet cancel of this account among them.`);
-  return { ids, V, lock, text };
+  return { ids, V, lock, text, complete };
 }
 
 // ------------------------------------------------------------------ the desk read-back
@@ -708,7 +708,7 @@ function baseState(id) {
     case 'site-tapeout':
       if (siteId !== undefined) return st('done', `Site circuit #${siteId}.`, c.tapeoutFee);
       if (deskId === undefined || c.deskOpened !== true) return st('not-yet', 'The desk container is opened in step 3.', c.tapeoutFee);
-      if (!V['site-mint'] && !(ownNand(c.nand) > 0n && deskId !== undefined)) return st('not-yet', 'Step 4 comes before this one.', c.tapeoutFee);
+      if (!V['site-mint'] && !(ownNand(c.nand) > 0n && deskId !== undefined)) return st('not-yet', 'Step 1 comes before this one: it buys the site transistor with the desk transistor.', c.tapeoutFee);
       return st('ready', '', c.tapeoutFee);
     case 'site-open':
       if (siteId === undefined) return st('not-yet', 'The site circuit is taped out in step 5.', c.openFee);
@@ -1389,6 +1389,15 @@ function factReads(snap) {
   return { reads, expected };
 }
 
+// a refused step 1 (round 6b, H2): the shared refusal text says this attempt sent nothing, and this adds a claim about
+// the session from the confirmed history alone. A step 1 reverted on chain (a buy-out mined ahead of it, H1) or a
+// wallet cancel spent gas, so no claim says the session paid nothing; with a complete history in which no transaction
+// succeeded as a step, nothing was bought
+function stepOneRefused() {
+  const none = Boolean(S.gate) && S.gate.complete === true && !S.txs.some((t) => t.ok && t.kind !== 'cancel');
+  return none ? ' Every transaction this account has sent is known here and none of them is a step that succeeded on chain, so no step of this session is done and nothing was bought.' : '';
+}
+
 async function sendStep(id, plan, snap) {
   const step = STEP[id];
   const gasPrice = snap.chain.gasPrice;
@@ -1409,7 +1418,7 @@ async function sendStep(id, plan, snap) {
       const r = decodeRevert(e.data);
       // a reason string is shown as the contract gave it (as text), for example "supply cap" when the NAND supply is sold out
       const why = r.name === 'Error' && typeof r.args[0] === 'string' ? r.args[0].slice(0, 120) : r.name === 'unknown' ? r.selector || 'no reason given' : r.name;
-      throw new Stop('sim-refused', `The node refused this call (${why}), so nothing was sent.${id === 'desk-mint' ? ' Step 1 comes before every other paid step, so this session has paid nothing.' : ''}`);
+      throw new Stop('sim-refused', `The node refused this call (${why}), so nothing was sent.${id === 'desk-mint' ? stepOneRefused() : ''}`);
     }
     throw e;
   }

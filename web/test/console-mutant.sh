@@ -64,7 +64,7 @@ build held second-click-mint \
   'if (desk && own >= 1n) return' 'if (false) return'
 build opened second-click-open \
   "if (desk && pre.opened === 'true') return" 'if (false) return'
-build pending reload-pending \
+build pending reload-pending,withdraw-pending \
   "    if (S.pending.length) throw new Stop('pending-blocks'" "    if (false) throw new Stop('pending-blocks'"
 build lock storage-cleared \
   'if (lk) throw' 'if (false) throw'
@@ -180,6 +180,9 @@ build share-split share-null-silent \
   "if (sh && sh.split) throw new Stop('node-disagrees'" "if (false) throw new Stop('node-disagrees'"
 build later-wait later-free \
   "for (const id of ['withdraw-site', 'withdraw-desk', 'bind', 'file']) PRE[id] = CORE;" "for (const id of ['withdraw-site', 'withdraw-desk']) PRE[id] = CORE; for (const id of ['bind', 'file']) PRE[id] = [...CORE, 'withdraw-site', 'withdraw-desk']; // mutant"
+# round 6b: a failed transaction counted as its step (H1, a step 1 reverted on chain by a buy-out mined ahead of it)
+build ok-filter step1-reverted \
+  'const okTxs = (kind) => S.txs.filter((t) => t.ok && t.kind === kind);' 'const okTxs = (kind) => S.txs.filter((t) => t.kind === kind); // mutant: a failed transaction counts as its step'
 note "console mutants: $BUILT built into $DIR"
 
 # unit ID FILE TEST OLD NEW SAYS: one guard taken out of FILE; the unit test named TEST must fail with SAYS
@@ -210,4 +213,7 @@ unit nonce-each web/src/console-recognise.js 'an equal count with a repeated or 
 # round 5: an opening no node reports stands in for nothing (T3), and recognition reads no implementation pin
 unit open-circuit web/src/console-recognise.js 'an absent or failed opening never changes the desk role' 'opened(p === 2 ? d : s) === true' 'true' 'an absent opening that no node reports stands in for nothing'
 unit pin-free web/src/console-recognise.js 'recognition is the same with a changed implementation pin' '  const A = lower(f.account);' "  if (f.hubImplementation && lower(f.hubImplementation) !== '0x' + 'c1'.repeat(20)) return null; const A = lower(f.account);" 'recognised the same with a changed implementation pin'
-note "console unit mutants: 9 caught"
+# round 6b: the two round 6 unit tests, each with the guard it checks taken out
+unit mint-units web/src/console-recognise.js 'step 1 buys both NAND transistors in one purchase' "return out('mint', { units: uintAt(1) });" "return out('mint', { units: 1n }); // mutant" 'a purchase of 2 NAND transistors is step 1 with its 2 units'
+unit withdraw-to-desk web/src/console-recognise.js 'withdrawals after step 12 come in any number and any order' " && (!t.kind.startsWith('withdraw') || t.to === desk)" '' 'a withdrawal from another desk is not'
+note "console unit mutants: 11 caught"

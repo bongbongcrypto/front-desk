@@ -7,8 +7,8 @@ Work in progress. Nothing is deployed yet. Built for X Layer Build X: TapeOut Ac
 
 ## How it works
 
-TapeSend only lets the holder of a TapeOut circuit with an opened container write to an inbox. The desk is a small
-contract (not upgradeable) that holds one such circuit. A site holder switches the desk on and sets a postage. The
+TapeSend lets the holder of a TapeOut circuit with an opened container write to an inbox, and nobody else.
+The desk is a small contract (not upgradeable) that holds one such circuit. A site holder switches the desk on and sets a postage. The
 visitor's browser seals the note to the site's TapeSend key in the standard TAP-10 format, and the desk passes it to
 the TapeSend hub, which records it in the site's own inbox. The postage is split between the site and the desk and
 withdrawn by pull. Full rules and every refusal: [SPEC.md](SPEC.md).
@@ -20,10 +20,19 @@ withdrawn by pull. Full rules and every refusal: [SPEC.md](SPEC.md).
 | `web/seal.js` | browser sealing (X25519, HKDF-SHA256, XChaCha20-Poly1305), TAP-10 v2 payloads |
 | `web/src/` | the note page (`index.html`, `app.js`): seal a note in the browser, check it with the desk, send it from the visitor's wallet, show the receipt and the digest the hub stored; the demo inbox opens desk notes when the page has a demo key |
 | `web/src/checker.html`, `web/src/checker.js` | the site checker: reads a site name on X Layer, shows what the site still needs, and lets the holder switch the desk on from their own wallet |
+| `web/src/console.html`, `web/src/console.js`, `web/src/console-abi.js`, `web/src/console-recognise.js` | the owner console (not deployed yet): the owner's session steps on X Layer, one click and one wallet signature each. Session 1 has 15 rows and 13 sends: both NAND transistors bought in one purchase (row 4 reads that purchase and sends nothing), two circuits taped out and opened, the site key, the desk deployed and read back, the hand-over, the switch-on, the consent message, the visitor's postage, and the two withdrawals of the site and desk shares; row 13 is the visitor's note, sent from the note page by the visitor account written in the console, which step 12 funds. Session 2 binds the gateway name and publishes the site files. Before each send it reads the fee and the state on both X Layer nodes (nodes that answer must agree, a silent node does not block, and nothing is sent when no node answers), checks the call with `eth_call`, and refuses a plan over the 0.35 OKB cap; after the send it compares the balance change with the receipt and never resends. The browser keeps transaction hashes and nothing else. `web/build.mjs --page console` builds it into one self-contained file, `web/dist/console.html`, with its code and configuration inside; it is to be served from the project's own pages, never through the DeWEB gateway and never on chain |
 | `web/build.mjs` | builds each page into one self-contained HTML file (same inputs, same bytes), prints its size and sha256, and refuses a config without a pinned site endpoint or with a link that is not https |
 | `k1/` | the fork check: seal with `web/seal.js`, deliver through the desk on a fork, open with the TapeKit reference module |
 | `ci/setup.sh` | pinned toolchain, every download checked against its publisher's sha256 |
 | `ci/check-deploy-inputs.sh`, `ci/mutants.py`, `ci/k1-removal.sh` | deploy input checks (checksummed addresses); the removal tests of the unit suite and of K1 |
+
+## Reading notes today
+
+The TapeSend hub on X Layer was upgraded on 2026-11-18. The TapeKit reference reader (`apps/tapesend`, main `ebf861b`)
+still pins the old hub implementation for chain 196, so it hides X Layer messages and does not unlock the key there.
+The community readers we checked on 2026-11-25 pin the same implementation. Until they add the new one, a note sent
+through the desk sits in the site's TapeSend inbox on chain, but no known reader lists it. The note page opens desk
+notes itself with the pinned reference module `send/module`, and CI opens every test note with the same module.
 
 ## Checks
 
@@ -50,6 +59,20 @@ withdrawn by pull. Full rules and every refusal: [SPEC.md](SPEC.md).
   chosen set, not every guard), two take out checks that back each other up (three network checks, two account
   checks), and two change the test or the fork start instead of the page. The probe or unit test named for each must
   fail with its own message. Last, the journey must fail on the inbox check with the desk's `hub.send` taken out.
+  Every value a send depends on (site key and floor, whether the site is on, the desk endpoint, the hub implementation)
+  is read from both X Layer nodes; nodes that answer must agree, a silent node does not block, and nothing is sent when
+  no node answers. Both nodes are run by OKX.
+- `console` (pushes to `feat/console` that change the console, the page code, the contracts or `ci/`, or on demand):
+  parse checks, the console unit tests (helpers, the l1 fee term with a fake receipt, the recognition rules, the desk
+  address, the copy rules), the note page and the site checker built byte-identical to the merged page build, the
+  Session1 rehearsal on a fork at block 76,800,000, the console's selectors, topics, calldata and desk address checked
+  against `forge inspect` and `cast compute-address`, and the console built twice with the same bytes. Then the console
+  journey runs in headless Chrome on an anvil fork of X Layer mainnet, with a test wallet on a throwaway owner account
+  funded with exactly 0.35 OKB: session 1 (the 13 console sends, and the visitor's note sent by the harness) and
+  session 2 (the gateway name, the built page published and then replaced, each read back with the build's sha256).
+  Each mutant in `web/test/console-mutant.sh` takes out one console guard and runs before the real console at its
+  probe's point on the fork; the probe named for it must fail with its own message, and the real console must pass
+  it. The unit mutants do the same for the unit tests. The DOM snapshot of every screenshot must be script-free.
 - `deploy-desk`: manual mainnet deployment, never run automatically.
 
 A site holder who sells, lends or deposits the site NFT should withdraw the site's share first: the unpaid share goes

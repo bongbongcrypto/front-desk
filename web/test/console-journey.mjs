@@ -1522,7 +1522,7 @@ Object.assign(PROBES, {
     // wallet ("supply cap"), nothing is spent and the reason is on screen. The mutant sends no eth_call before the wallet
     soft: true, mutant: 'sim',
     caught: /; ended in rejected; eth_sendTransaction was requested; /,
-    pass: /^the stranger bought \d+ NAND transistors in 0x[0-9a-f]{64}, (\d+) of \1 minted; ended in sim-refused; eth_sendTransaction was not requested; The node refused this call \(supply cap\), so nothing was sent\. Step 1 comes before every other paid step, so this session has paid nothing\.; the owner balance unchanged yes, the owner holds 0 NAND$/,
+    pass: /^the stranger bought \d+ NAND transistors in 0x[0-9a-f]{64}, (\d+) of \1 minted; ended in sim-refused; eth_sendTransaction was not requested; The node refused this call \(supply cap\), so nothing was sent\. Every transaction this account has sent is known here and none of them is a step that succeeded on chain, so no step of this session is done and nothing was bought\.; the owner balance unchanged yes, the owner holds 0 NAND$/,
     run: async (mutant, url) => {
       const bought = await buyRest();
       const before = await balance(OWNER);
@@ -1687,6 +1687,100 @@ Object.assign(PROBES, {
       return `${out}; file: ${await clickStep('file', true)}`;
     },
   },
+  // ---- round 6b: a failed step 1 (H1) and a pending withdrawal, soft probes, each inside its own snapshot
+  'step1-reverted': {
+    // H1: the owner's mint(NAND, 2) is sent while anvil mines nothing; the stranger's buy-out of the rest of the supply,
+    // priced above it, is mined ahead of it in the same block, so the purchase reverts "supply cap". The page halts on
+    // the failed receipt; after a reload the history is complete with the reverted purchase skipped, row 1 reads ready,
+    // its next eth_call is refused, nothing is held and the owner paid the reverted gas alone. The mutant counts a
+    // failed transaction as its step (the ok filter of okTxs taken out), so row 1 reads done
+    soft: true, mutant: 'ok-filter',
+    caught: /; after the reload: 1 hash saved, locked (yes|no), row 1 done: /,
+    pass: /^the owner's purchase (0x[0-9a-f]{64}) in block (\d+) at index \d+ \(status 0x0\); the stranger's buy-out of \d+ NAND transistors 0x[0-9a-f]{64} in block \2 at index \d+ \(status 0x1\), the buy-out ahead; (\d+) of \3 minted; step 1: ended in failed; eth_sendTransaction was requested; Transaction \1 failed on chain in block \2\. Its gas was spent and its value came back\. The flow stops here; read the chain again before deciding\.; after the reload: 1 hash saved, locked no, row 1 ready: ; step 1: ended in sim-refused; eth_sendTransaction was not requested; The node refused this call \(supply cap\), so nothing was sent\. Every transaction this account has sent is known here and none of them is a step that succeeded on chain, so no step of this session is done and nothing was bought\.; the owner holds 0 NAND and 0 circuits; the owner balance fell by (\d+) wei, the gas of the reverted purchase \4 wei$/,
+    run: async (mutant, url) => {
+      const nand = await uintAt(transistors, SEL.NAND);
+      const before = await balance(OWNER);
+      must((await hashes()).length === 0, 'the probe starts with saved hashes');
+      await anvil('anvil_impersonateAccount', [STRANGER]);
+      await anvil('evm_setAutomine', [false]);
+      try {
+        await ev(`window.__fdWallet = []; (() => { const b = document.getElementById('go-desk-mint'); b.disabled = false; b.click(); })(); true`);
+        await waitFor(`document.getElementById('row-desk-mint').dataset.state === 'pending'`, 60000, 'the purchase did not go pending');
+        const sent = await hashes();
+        must(sent.length === 1, `${sent.length} hashes saved for the pending purchase`);
+        const own = sent[0];
+        const body = await anvil('eth_getTransactionByHash', [own]);
+        must(body && !body.blockNumber, `the purchase ${own} is not pending in the pool`);
+        // the buy-out is priced above the purchase, so anvil (transactions ordered by fees) mines it ahead
+        const price = BigInt(body.maxFeePerGas ?? body.gasPrice) * 2n + 10n ** 9n;
+        const rest = (await uintAt(transistors, SUPPLY_CAP)) - (await uintAt(transistors, MINTED));
+        must(rest > 2n, `${rest} NAND transistors left before the buy-out`);
+        const cost = rest * (await uintAt(transistors, SEL.mintPrice)) + (await uintAt(transistors, SEL.protocolFee));
+        await anvil('anvil_setBalance', [STRANGER, abi.toQuantity(cost + 1500000n * price + 10n ** 19n)]);
+        const buy = await strangerTx(transistors, callData('mint', nand, rest), cost, price);
+        await anvil('evm_mine', []);
+        const orc = await anvil('eth_getTransactionReceipt', [own]);
+        const brc = await anvil('eth_getTransactionReceipt', [buy]);
+        must(orc && brc, `after one evm_mine: purchase receipt ${orc ? 'yes' : 'none (unknown)'}, buy-out receipt ${brc ? 'yes' : 'none (unknown)'}`);
+        await anvil('evm_setAutomine', [true]);
+        const ob = BigInt(orc.blockNumber);
+        const bb = BigInt(brc.blockNumber);
+        const oi = BigInt(orc.transactionIndex);
+        const bi = BigInt(brc.transactionIndex);
+        const ahead = bb === ob && bi < oi;
+        let out = `the owner's purchase ${own} in block ${ob} at index ${oi} (status ${orc.status}); the stranger's buy-out of ${rest} NAND transistors ${buy} in block ${bb} at index ${bi} (status ${brc.status}), the buy-out ${ahead ? 'ahead' : 'not ahead'}; ${await uintAt(transistors, MINTED)} of ${await uintAt(transistors, SUPPLY_CAP)} minted`;
+        must(ahead, `anvil did not mine the buy-out ahead of the purchase in one block: ${out}`);
+        await waitFor(`document.body.dataset.busy === '0' && document.getElementById('row-desk-mint').dataset.state !== 'pending'`, 120000, 'the purchase click did not end');
+        out += `; step 1: ${await outcome('desk-mint')}`;
+        await open(url);
+        const saved = await hashes();
+        out += `; after the reload: ${saved.length} hash${saved.length === 1 ? '' : 'es'} saved, locked ${await lockedNow()}, row 1 ${await rowOf('desk-mint')}`;
+        await reject();
+        out += `; step 1: ${await clickStep('desk-mint', true)}`;
+        const circuits = await uintAt(P, callData('balanceOf721', OWNER));
+        const fell = before - (await balance(OWNER));
+        const gas = BigInt(orc.gasUsed) * BigInt(orc.effectiveGasPrice) + (orc.l1Fee ? BigInt(orc.l1Fee) : 0n);
+        return `${out}; the owner holds ${await nandOf(OWNER)} NAND and ${circuits} circuits; the owner balance fell by ${fell} wei, the gas of the reverted purchase ${gas} wei`;
+      } finally {
+        await anvilRaw('anvil_dropAllTransactions', []);
+        await anvil('evm_setAutomine', [true]);
+      }
+    },
+  },
+  'withdraw-pending': {
+    // a withdrawal sent and not yet mined, then a reload: a click on the same withdrawal row ends pending-blocks and the
+    // wallet is not asked; once it is mined the row reads done. The mutant (the one reload-pending catches) takes out
+    // the block of a pending saved transaction, so the click after the reload asks the wallet for a second withdrawal
+    soft: true, mutant: 'pending',
+    caught: /^withdrawal 0x[0-9a-f]{64} pending; after the reload: withdraw-site pending; ended in rejected; eth_sendTransaction was requested; /,
+    pass: /^withdrawal (0x[0-9a-f]{64}) pending; after the reload: withdraw-site pending; ended in pending-blocks; eth_sendTransaction was not requested; Transaction \1 is still pending\. No step is sent while a saved transaction is pending\. Wait for it, then read the chain again\.; after mining: withdraw-site done: Withdrawn in \1\.$/,
+    run: async (mutant, url) => {
+      const before = await hashes();
+      await anvil('evm_setAutomine', [false]);
+      try {
+        await ev(`window.__fdWallet = []; (() => { const b = document.getElementById('go-withdraw-site'); b.disabled = false; b.click(); })(); true`);
+        await waitFor(`document.getElementById('row-withdraw-site').dataset.state === 'pending'`, 60000, 'the withdrawal did not go pending');
+        const sent = (await hashes()).filter((h) => !before.includes(h));
+        must(sent.length === 1, `${sent.length} new hashes saved for the pending withdrawal`);
+        await open(url);
+        const row = await ev(`document.getElementById('row-withdraw-site').dataset.state`);
+        await reject();
+        const out = `withdrawal ${sent[0]} pending; after the reload: withdraw-site ${row}; ${await clickStep('withdraw-site', true)}`;
+        if (mutant) {
+          // the pending withdrawal of the mutant run leaves the pool before the snapshot is reverted
+          const drop = await anvilRaw('anvil_dropTransaction', [sent[0]]);
+          if (drop.error) await anvil('anvil_dropAllTransactions', []);
+          return out;
+        }
+        await anvil('evm_setAutomine', [true]);
+        await anvil('evm_mine', []);
+        await open(url);
+        return `${out}; after mining: withdraw-site ${await rowOf('withdraw-site')}`;
+      } finally {
+        await anvil('evm_setAutomine', [true]);
+      }
+    },
+  },
 });
 // the impersonation is node state, not chain state; it is set again after every revert in case a revert drops it
 const reimpersonate = async () => {
@@ -1788,6 +1882,7 @@ for (const n of ['node-nand-forged', 'click-during-connect', 'storage-write-fail
 await probe('nand-sent-before-1'); // round 5 T1: a NAND sent in before step 1
 await probe('t11-before'); // round 6 T11: the rest of the NAND supply bought before step 1
 await probe('t11-after'); // round 6 T11: the rest of the NAND supply bought right after step 1, steps 2 to 6 go on
+await probe('step1-reverted'); // round 6b H1: a buy-out mined ahead of step 1 in its block, step 1 reverts
 await probe('node-one-silent'); // this is step 1 itself, with one node not answering
 await check('step 1 desk-mint', async () => {
   must((await uintAt(transistors, callData('balanceOf1155', OWNER, 0n))) === 2n, 'the owner does not hold two NAND');
@@ -1926,6 +2021,7 @@ await check('step 13 note from the visitor (harness)', async () => {
 await probe('withdraw-endpoint-forged');
 await probe('share-silent'); // round 6 T13: one node does not answer the share reads
 await probe('share-null-silent'); // round 6 T13: a null share, then no answer
+await probe('withdraw-pending'); // round 6b: a pending withdrawal blocks a second send of its row
 await doStep('withdraw-site');
 await doStep('withdraw-desk');
 
