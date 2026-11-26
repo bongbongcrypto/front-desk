@@ -4,8 +4,9 @@
 //   what cannot be read, revert, or not answer;
 // - injects an EIP-1193 / EIP-6963 test wallet that forwards to anvil for a throwaway owner account (anvil
 //   impersonates it; no key exists), funded with exactly the cap;
-// - session 1: the 14 console transactions in the brief's order, the visitor's note (transaction 13) sent by this
-//   harness, every red probe with its mutant run first inside an anvil snapshot, then the real console;
+// - session 1: the 13 console transactions in the brief's order (round 6: step 1 buys both NAND transistors, step 4
+//   sends nothing), the visitor's note (step 13) sent by this harness, every red probe with its mutant run first
+//   inside an anvil snapshot, then the real console;
 // - session 2 on the same fork: the gateway name, the built page published chunk by chunk, then replaced;
 // - every check is read from anvil directly and logged on its own line; screenshots at 1280 and 390 with script-free
 //   DOM snapshots.
@@ -615,7 +616,7 @@ const PROBES = {
   },
   'second-click-mint': {
     mutant: 'held', caught: /^ended in rejected; eth_sendTransaction was requested/,
-    pass: /^ended in already-done; eth_sendTransaction was not requested; This account holds a NAND transistor for the desk circuit/,
+    pass: /^ended in already-done; eth_sendTransaction was not requested; This account holds 2 NAND transistors that its own purchase explains, so they are not bought again\./,
     run: async () => {
       await reject();
       await clickStep('desk-mint', true);
@@ -854,49 +855,50 @@ const PROBES = {
   },
   // ---- round 4: the cancel exit walked on the fork (brief section 7)
   'cancel-exit': {
-    // after step 3 the site purchase (step 4, outside SHOWN) is sent and stays pending; it leaves the pool unmined and a
-    // self-transfer of 0 with empty calldata is mined at its nonce, as a cancel in the wallet does. On the reload the old
-    // hash is set aside (its kept nonce is used), the history lacks the cancel, so step 4 is locked; the cancel hash is
-    // pasted, and step 4 is sent. The mutant keeps no nonce at the send, so the old hash blocks for good
+    // after step 3 the site tape-out (step 5, outside SHOWN; round 6: step 4 sends nothing) is sent and stays pending; it
+    // leaves the pool unmined and a self-transfer of 0 with empty calldata is mined at its nonce, as a cancel in the
+    // wallet does. On the reload the old hash is set aside (its kept nonce is used), the history lacks the cancel, so
+    // step 5 is locked; the cancel hash is pasted, and step 5 is sent. The mutant keeps no nonce at the send, so the old
+    // hash blocks for good
     soft: true, mutant: 'kept-nonce',
     caught: /; kept nonce none; .*; next step: ended in pending-blocks; eth_sendTransaction was not requested; Saved transaction 0x[0-9a-f]{64} \(no nonce kept with it\) is not known to any node that answered\./,
-    pass: /^stuck 0x[0-9a-f]{64} at nonce (\d+); kept nonce \1; cancel 0x[0-9a-f]{64} mined at nonce \1, the stuck hash unknown to the fork; after the reload: set aside yes, saved no, step 4 not-yet, status locked: .*This account has sent \d+ transactions and this browser knows \d+\. A step unlocks when every step before it is verified from its transaction hash: paste the hashes below, a wallet cancel of this account among them\..*; paste: paste-ok: Transaction 0x[0-9a-f]{64} \(cancel\) is saved.*; button enabled yes; next step: ended in done; eth_sendTransaction was requested; .*$/,
+    pass: /^stuck 0x[0-9a-f]{64} at nonce (\d+); kept nonce \1; cancel 0x[0-9a-f]{64} mined at nonce \1, the stuck hash unknown to the fork; after the reload: set aside yes, saved no, step 5 not-yet, status locked: .*This account has sent \d+ transactions and this browser knows \d+\. A step unlocks when every step before it is verified from its transaction hash: paste the hashes below, a wallet cancel of this account among them\..*; paste: paste-ok: Transaction 0x[0-9a-f]{64} \(cancel\) is saved.*; button enabled yes; next step: ended in done; eth_sendTransaction was requested; .*$/,
     run: async (mutant, url) => {
       const before = await hashes();
       await anvil('evm_setAutomine', [false]);
       try {
-        await ev(`window.__fdWallet = []; (() => { const b = document.getElementById('go-site-mint'); b.disabled = false; b.click(); })(); true`);
-        await waitFor(`document.getElementById('row-site-mint').dataset.state === 'pending'`, 60000, 'the site purchase did not go pending');
+        await ev(`window.__fdWallet = []; (() => { const b = document.getElementById('go-site-tapeout'); b.disabled = false; b.click(); })(); true`);
+        await waitFor(`document.getElementById('row-site-tapeout').dataset.state === 'pending'`, 60000, 'the site tape-out did not go pending');
         const sent = (await hashes()).filter((h) => !before.includes(h));
-        must(sent.length === 1, `${sent.length} new hashes saved for the pending purchase`);
+        must(sent.length === 1, `${sent.length} new hashes saved for the pending tape-out`);
         const stuck = sent[0];
         const nonce = BigInt((await anvil('eth_getTransactionByHash', [stuck])).nonce);
         const kept = JSON.parse((await ev(`localStorage.getItem(${JSON.stringify(STORE_KEY + '/nonces')})`)) || '{}')[stuck];
         const drop = await anvilRaw('anvil_dropTransaction', [stuck]);
         if (drop.error) await anvil('anvil_dropAllTransactions', []);
-        must((await anvil('eth_getTransactionByHash', [stuck])) === null, 'the stuck purchase is still known to anvil after the drop');
+        must((await anvil('eth_getTransactionByHash', [stuck])) === null, 'the stuck tape-out is still known to anvil after the drop');
         const cancel = lower(await anvil('eth_sendTransaction', [{ from: OWNER, to: OWNER, value: '0x0', data: '0x', nonce: abi.toQuantity(nonce), gas: abi.toQuantity(21000n), gasPrice: abi.toQuantity(await legacyPrice()) }]));
         await anvil('evm_mine', []);
         const rc = await minedReceipt(cancel, 'the cancel');
         must(rc.status === '0x1', `the cancel reverted (status ${rc.status})`);
         const cn = BigInt((await anvil('eth_getTransactionByHash', [cancel])).nonce);
-        must((await anvil('eth_getTransactionByHash', [stuck])) === null, 'the stuck purchase was mined after the cancel');
+        must((await anvil('eth_getTransactionByHash', [stuck])) === null, 'the stuck tape-out was mined after the cancel');
         await anvil('evm_setAutomine', [true]);
         let out = `stuck ${stuck} at nonce ${nonce}; kept nonce ${kept ?? 'none'}; cancel ${cancel} mined at nonce ${cn}, the stuck hash unknown to the fork`;
         await open(url);
         const aside = JSON.parse((await ev(`localStorage.getItem(${JSON.stringify(STORE_KEY + '/set-aside')})`)) || '[]').includes(stuck);
         const saved = (await hashes()).includes(stuck);
-        // with one tape-out and an incomplete history no role is fixed, so step 4 reads "not yet" and the status line
+        // with one tape-out and an incomplete history no role is fixed, so step 5 reads "not yet" and the status line
         // carries the lock text of the account
-        const row = await ev(`document.getElementById('row-site-mint').dataset.state`);
+        const row = await ev(`document.getElementById('row-site-tapeout').dataset.state`);
         const status = await ev(`document.getElementById('status').dataset.state + ': ' + document.getElementById('status').textContent`);
-        out += `; after the reload: set aside ${aside ? 'yes' : 'no'}, saved ${saved ? 'yes' : 'no'}, step 4 ${row}, status ${status}`;
+        out += `; after the reload: set aside ${aside ? 'yes' : 'no'}, saved ${saved ? 'yes' : 'no'}, step 5 ${row}, status ${status}`;
         await fill('paste', cancel);
         await ev(`document.getElementById('paste-use').click(); true`);
         await waitFor(`document.body.dataset.busy === '0' && ['paste-ok', 'paste-bad'].includes(document.getElementById('status').dataset.state)`, 60000, 'paste did not end');
         out += `; paste: ${await ev(`document.getElementById('status').dataset.state + ': ' + document.getElementById('status').textContent`)}`;
-        const enabled = !(await ev(`document.getElementById('go-site-mint').disabled`));
-        out += `; button enabled ${enabled ? 'yes' : 'no'}; next step: ${await clickStep('site-mint', true)}`;
+        const enabled = !(await ev(`document.getElementById('go-site-tapeout').disabled`));
+        out += `; button enabled ${enabled ? 'yes' : 'no'}; next step: ${await clickStep('site-tapeout', true)}`;
         return out;
       } finally {
         await anvilRaw('anvil_dropAllTransactions', []);
@@ -1233,7 +1235,7 @@ Object.assign(PROBES, {
     // else's: step 1 is bought and nothing locks. The mutant counts the holdings with a complete history too
     soft: true, mutant: 'count-always',
     caught: /^ended in locked; eth_sendTransaction was not requested; This account holds 1 NAND transistor and the saved transactions explain 0\..*; locked yes; /,
-    pass: /^ended in done; eth_sendTransaction was requested; .*Paid .*; locked no; the stranger 0x[0-9a-f]{40} sent NAND id \d+ in 0x[0-9a-f]{64}; the owner holds 2 NAND transistors$/,
+    pass: /^ended in done; eth_sendTransaction was requested; .*Paid .*; locked no; the stranger 0x[0-9a-f]{40} sent NAND id \d+ in 0x[0-9a-f]{64}; the owner holds 3 NAND transistors$/,
     run: async (mutant, url) => {
       const sent = await nandSentIn();
       await open(url);
@@ -1242,15 +1244,17 @@ Object.assign(PROBES, {
     },
   },
   'nand-sent-between-3-4': {
-    // T1: a NAND sent in after step 3: step 4 is bought (the held NAND is not this account's purchase) and nothing locks
+    // T1: a NAND sent in after step 3 (round 6: between steps 3 and 5): step 4 reads done from step 1 and sends
+    // nothing, step 5 is sent, nothing locks and no purchase is planned (the held NAND is not this account's purchase)
     soft: true, mutant: 'count-always',
-    caught: /^ended in locked; eth_sendTransaction was not requested; This account holds 1 NAND transistor and the saved transactions explain 0\..*; locked yes; /,
-    pass: /^ended in done; eth_sendTransaction was requested; .*Paid .*; locked no; the stranger 0x[0-9a-f]{40} sent NAND id \d+ in 0x[0-9a-f]{64}; the owner holds 2 NAND transistors$/,
+    caught: /^step 4: ended in locked; eth_sendTransaction was not requested; This account holds 2 NAND transistors and the saved transactions explain 1\./,
+    pass: /^step 4: ended in already-done; eth_sendTransaction was not requested; The site transistor was bought in step 1 with the desk transistor\. Nothing was sent\.; step 5: ended in done; eth_sendTransaction was requested; Circuit #\d+\..*; locked no; the stranger 0x[0-9a-f]{40} sent NAND id \d+ in 0x[0-9a-f]{64}; the owner holds 1 NAND$/,
     run: async (mutant, url) => {
       const sent = await nandSentIn();
       await open(url);
-      const out = await clickStep('site-mint', true);
-      return `${out}; locked ${await lockedNow()}; ${sent}; the owner holds ${await nandOf(OWNER)} NAND transistors`;
+      let out = `step 4: ${await clickStep('site-mint', true)}`;
+      out += `; step 5: ${await clickStep('site-tapeout', true)}`;
+      return `${out}; locked ${await lockedNow()}; ${sent}; the owner holds ${await nandOf(OWNER)} NAND`;
     },
   },
   'circuit-sent-in': {
@@ -1278,7 +1282,7 @@ Object.assign(PROBES, {
     // mutant never counts the holdings
     soft: true, mutant: 'count-never',
     caught: /^before the paste: ended in locked; eth_sendTransaction was not requested; Step 1 is not verified/,
-    pass: /^before the paste: ended in locked; eth_sendTransaction was not requested; This account holds 2 NAND transistors and the saved transactions explain 0\..*; the stranger 0x[0-9a-f]{40} sent NAND id \d+ in 0x[0-9a-f]{64}; paste: paste-ok: .*; locked after the paste no; step 2: ended in done; eth_sendTransaction was requested; Circuit #\d+\..*$/,
+    pass: /^before the paste: ended in locked; eth_sendTransaction was not requested; This account holds 3 NAND transistors and the saved transactions explain 0\..*; the stranger 0x[0-9a-f]{40} sent NAND id \d+ in 0x[0-9a-f]{64}; paste: paste-ok: .*; locked after the paste no; step 2: ended in done; eth_sendTransaction was requested; Circuit #\d+\..*$/,
     run: async (mutant, url) => {
       const saved = await hashes();
       must(saved.length === 1, `${saved.length} hashes saved after step 1`);
@@ -1320,11 +1324,11 @@ Object.assign(PROBES, {
   },
   'stranger-opens-desk': {
     // T3: the stranger opens the desk container before step 3 is clicked: step 3 reads done and sends nothing, step 4
-    // is bought and step 5 is asked for (the wallet refuses it). The mutant takes the opening by anyone out of the
+    // reads done from step 1 (round 6) and step 5 is asked for (the wallet refuses it). The mutant takes the opening by anyone out of the
     // verified steps
     soft: true, mutant: 'open-verified',
     caught: /; step 4: ended in locked; eth_sendTransaction was not requested; Step 3 is not verified/,
-    pass: /^the stranger opened #\d+ in 0x[0-9a-f]{64}; step 3: ended in already-done; eth_sendTransaction was not requested; The container of the desk circuit #\d+ is already opened\..*; step 4: ended in done; eth_sendTransaction was requested; .*; step 5: ended in rejected; eth_sendTransaction was requested; .*; locked no$/,
+    pass: /^the stranger opened #\d+ in 0x[0-9a-f]{64}; step 3: ended in already-done; eth_sendTransaction was not requested; The container of the desk circuit #\d+ is already opened\..*; step 4: ended in already-done; eth_sendTransaction was not requested; The site transistor was bought in step 1 with the desk transistor\. Nothing was sent\.; step 5: ended in rejected; eth_sendTransaction was requested; .*; locked no$/,
     run: async (mutant, url) => {
       const [deskId] = await ownTapeIds();
       const fee = await uintAt(CFG.opener, SEL.FEE);
@@ -1469,6 +1473,218 @@ Object.assign(PROBES, {
     },
   },
 });
+// ---- round 6: T11 both NAND transistors in step 1, T13 the withdrawal rows by share (brief section 3, round 6). The
+// stranger buys the rest of the NAND supply and the visitor sends a later note, each a real transaction on the fork
+// inside the probe's snapshot; a lying node is xlayerrpc.okx.com or rpc.xlayer.tech as each probe says
+const sel4 = (sig) => '0x' + hexOf(keccak_256(utf8(sig))).slice(0, 8);
+const MINTED = sel4('minted()');
+const SUPPLY_CAP = sel4('supplyCap()');
+// the stranger buys every NAND transistor left under the supply cap, in one purchase at the read prices
+async function buyRest() {
+  const nand = await uintAt(transistors, SEL.NAND);
+  const rest = (await uintAt(transistors, SUPPLY_CAP)) - (await uintAt(transistors, MINTED));
+  must(rest > 0n, 'no NAND transistor is left to buy');
+  const cost = rest * (await uintAt(transistors, SEL.mintPrice)) + (await uintAt(transistors, SEL.protocolFee));
+  await anvil('anvil_impersonateAccount', [STRANGER]);
+  await anvil('anvil_setBalance', [STRANGER, abi.toQuantity(cost + 10n ** 19n)]);
+  const { hash } = await strangerMined(transistors, callData('mint', nand, rest), cost, 'the stranger buy-out');
+  const minted = await uintAt(transistors, MINTED);
+  const cap = await uintAt(transistors, SUPPLY_CAP);
+  must(minted === cap, `${cap - minted} NAND transistors left after the buy-out`);
+  return `the stranger bought ${rest} NAND transistors in ${hash}, ${minted} of ${cap} minted`;
+}
+// a later note from the visitor: two minutes on (the desk's rate interval is 60 s), a payload of its own (the desk
+// refuses the same note twice), and the postage and the gas given to the visitor first
+let laterNotes = 0;
+async function laterNote() {
+  laterNotes++;
+  await anvil('evm_increaseTime', [abi.toQuantity(120n)]);
+  await anvil('evm_mine', []);
+  const acc = abi.decode.accepting(await call(W.desk, callData('accepting', W.site)));
+  const note = new Uint8Array(410);
+  note.set([0x54, 0x53, 0x02, 0x01]);
+  note[409] = laterNotes;
+  const price = await legacyPrice();
+  const GAS = 700000n;
+  await anvil('anvil_setBalance', [VISITOR, abi.toQuantity(acc.floor + GAS * price)]);
+  const h = await anvil('eth_sendTransaction', [{ from: VISITOR, to: W.desk, data: abi.encodeSubmit(W.site, abi.ZERO32, note, SITE_KEY), value: abi.toQuantity(acc.floor), gas: abi.toQuantity(GAS), gasPrice: abi.toQuantity(price) }]);
+  const rc = await minedReceipt(h, 'the later note');
+  must(rc.status === '0x1', `the later note reverted on chain (status ${rc.status}, gasUsed ${rc.gasUsed})`);
+  return `the visitor sent a later note in ${lower(h)}`;
+}
+const rowOf = (id) => ev(`document.getElementById('row-${id}').dataset.state + ': ' + document.getElementById('line-${id}').textContent`);
+const enabledOf = async (id) => ((await ev(`document.getElementById('go-${id}').disabled`)) ? 'no' : 'yes');
+Object.assign(PROBES, {
+  't11-before': {
+    // T11 before step 1: the stranger buys the rest of the NAND supply; step 1 is refused by the eth_call before the
+    // wallet ("supply cap"), nothing is spent and the reason is on screen. The mutant sends no eth_call before the wallet
+    soft: true, mutant: 'sim',
+    caught: /; ended in rejected; eth_sendTransaction was requested; /,
+    pass: /^the stranger bought \d+ NAND transistors in 0x[0-9a-f]{64}, (\d+) of \1 minted; ended in sim-refused; eth_sendTransaction was not requested; The node refused this call \(supply cap\), so nothing was sent\. Step 1 comes before every other paid step, so this session has paid nothing\.; the owner balance unchanged yes, the owner holds 0 NAND$/,
+    run: async (mutant, url) => {
+      const bought = await buyRest();
+      const before = await balance(OWNER);
+      await open(url);
+      await reject();
+      const out = await clickStep('desk-mint', true);
+      return `${bought}; ${out}; the owner balance unchanged ${(await balance(OWNER)) === before ? 'yes' : 'no'}, the owner holds ${await nandOf(OWNER)} NAND`;
+    },
+  },
+  't11-after': {
+    // T11 after step 1: step 1 buys both NAND transistors, the stranger then buys the rest of the supply, and steps 2 to
+    // 6 go on (step 4 reads done from step 1 and sends nothing). The mutant buys one NAND transistor per circuit, so
+    // step 4 buys again and is refused ("supply cap") after steps 1 to 3 were paid
+    soft: true, mutant: 'per-circuit',
+    caught: /; step 4: ended in sim-refused; eth_sendTransaction was not requested; The node refused this call \(supply cap\), so nothing was sent\./,
+    pass: /^step 1: ended in done; eth_sendTransaction was requested; .*; the stranger bought \d+ NAND transistors in 0x[0-9a-f]{64}, (\d+) of \1 minted; step 2: ended in done; eth_sendTransaction was requested; .*; step 3: ended in done; eth_sendTransaction was requested; .*; step 4: ended in already-done; eth_sendTransaction was not requested; The site transistor was bought in step 1 with the desk transistor\. Nothing was sent\.; step 5: ended in done; eth_sendTransaction was requested; .*; step 6: ended in done; eth_sendTransaction was requested; .*; locked no$/,
+    run: async () => {
+      let out = `step 1: ${await clickStep('desk-mint', true)}; ${await buyRest()}`;
+      for (const [n, id] of [[2, 'desk-tapeout'], [3, 'desk-open'], [4, 'site-mint'], [5, 'site-tapeout'], [6, 'site-open']]) {
+        const o = await clickStep(id, true);
+        out += `; step ${n}: ${o}`;
+        if (!/^ended in (done|already-done);/.test(o)) break;
+      }
+      return `${out}; locked ${await lockedNow()}`;
+    },
+  },
+  'units-decide': {
+    // T1 with an incomplete history after step 3: storage cleared, the purchase and the desk tape-out pasted, the
+    // opening left out. The purchase bought 2 NAND transistors and one is spent, so the held NAND is explained and the
+    // lock is the unverified history; once the opening is pasted, step 5 is asked for (the wallet refuses it). The
+    // mutant counts purchase transactions instead of units, so the held NAND reads as unexplained
+    soft: true, mutant: 'units',
+    caught: /^step 5: ended in locked; eth_sendTransaction was not requested; This account holds 1 NAND transistor and the saved transactions explain 0\./,
+    pass: /^step 5: ended in locked; eth_sendTransaction was not requested; Step 1 is not verified from a saved transaction confirmed on every node.*; after pasting the opening: step 5: ended in rejected; eth_sendTransaction was requested; .*$/,
+    run: async (mutant, url) => {
+      const byKind = {};
+      for (const h of await hashes()) byKind[lower((await anvil('eth_getTransactionByHash', [h])).input).slice(0, 10)] = h;
+      await setStore(null);
+      await open(url);
+      await pasteHash(byKind[SEL.mint]);
+      await pasteHash(byKind[SEL.tapeout]);
+      await reject();
+      const out = `step 5: ${await clickStep('site-tapeout', true)}`;
+      await pasteHash(byKind[SEL.open]);
+      await reject();
+      return `${out}; after pasting the opening: step 5: ${await clickStep('site-tapeout', true)}`;
+    },
+  },
+  'nand-cleared-after-5': {
+    // T1 after step 5: a NAND sent in, storage cleared and every saved hash pasted back: nothing locks and no purchase is
+    // planned (steps 1 and 4 read done from the two tape-outs). The mutant counts the holdings with a complete history
+    soft: true, mutant: 'count-always',
+    caught: /; locked after the paste yes; step 1: ended in locked; eth_sendTransaction was not requested; This account holds 1 NAND transistor and the saved transactions explain 0\./,
+    pass: /^the stranger 0x[0-9a-f]{40} sent NAND id \d+ in 0x[0-9a-f]{64}; (\d+) hashes pasted, \1 taken; locked after the paste no; step 1: ended in already-done; eth_sendTransaction was not requested; The desk circuit exists \(#\d+\)\. Nothing was sent\.; step 4: ended in already-done; eth_sendTransaction was not requested; The site circuit exists \(#\d+\)\. Nothing was sent\.$/,
+    run: async (mutant, url) => {
+      const saved = await hashes();
+      const sent = await nandSentIn();
+      await setStore(null);
+      await open(url);
+      let taken = 0;
+      for (const h of saved) if ((await pasteHash(h)).startsWith('paste-ok')) taken++;
+      await reject();
+      let out = `${sent}; ${saved.length} hashes pasted, ${taken} taken; locked after the paste ${await lockedNow()}`;
+      out += `; step 1: ${await clickStep('desk-mint', true)}; step 4: ${await clickStep('site-mint', true)}`;
+      return out;
+    },
+  },
+  'share-silent': {
+    // T13 under the node rule: xlayerrpc.okx.com does not answer the share reads; a node that does not answer does not
+    // block, so the row reads ready from rpc.xlayer.tech and the withdrawal goes through. The mutant blocks on a node that
+    // does not answer
+    soft: true, mutant: 'silent-blocks',
+    caught: /^withdraw-site (unknown|locked)[^;]*; button enabled no; ended in (node-unconfirmed|locked); eth_sendTransaction was not requested; .*; refused [1-9]\d*$/,
+    pass: /^withdraw-site ready: [^;]* to withdraw\.; button enabled yes; ended in done; eth_sendTransaction was requested; .* withdrawn\. .*; refused [1-9]\d*$/,
+    run: async (mutant, url) => {
+      const shares = [lower(callData('siteBalance', W.site)), lower(SEL.deskBalance)];
+      const st = { refused: 0 };
+      net.down = (m, req, h) => (h === OKX && shares.some((d) => isCall(req, d, W.desk)) ? (st.refused++, 'refused') : null);
+      await open(url);
+      const out = `withdraw-site ${await rowOf('withdraw-site')}; button enabled ${await enabledOf('withdraw-site')}`;
+      return `${out}; ${await clickStep('withdraw-site', true)}; refused ${st.refused}`;
+    },
+  },
+  'share-null-silent': {
+    // T13 under the node rule: in the click's refresh xlayerrpc.okx.com answers null for the site share, then does not
+    // answer when it is asked again. The null was an answer, so the nodes disagree and the withdrawal stops (bar line
+    // 2). The mutant takes out the stop on a share the nodes disagreed on, so the second ask reads as silence
+    soft: true, mutant: 'share-split',
+    caught: /^ended in rejected; eth_sendTransaction was requested; .*; null 1, refused [1-9]\d*$/,
+    pass: /^ended in node-disagrees; eth_sendTransaction was not requested; The nodes disagree on this share \(xlayerrpc\.okx\.com reports an answer that could not be read .*\)\. Nothing was sent\..*; null 1, refused \d+$/,
+    run: async () => {
+      const data = lower(callData('siteBalance', W.site));
+      const st = { nulls: 0, refused: 0 };
+      net.down = (m, req, h) => (h === OKX && st.nulls > 0 && isCall(req, data, W.desk) ? (st.refused++, 'refused') : null);
+      net.edit = (m, req, json, h) => {
+        if (h !== OKX || st.nulls > 0 || !isCall(req, data, W.desk) || !json || !json.result) return null;
+        st.nulls++;
+        return { ...json, result: null };
+      };
+      await reject();
+      const out = await clickStep('withdraw-site', true);
+      return `${out}; null ${st.nulls}, refused ${st.refused}`;
+    },
+  },
+  't13-tokens': {
+    // T13 with tokens: after steps 14 and 15 the visitor sends a later note and the stranger sends a NAND in; the
+    // withdrawal rows read ready from their shares and go through from the same profile; then storage is cleared and
+    // every saved hash is pasted back: nothing locks and both rows read done. The mutant decides a row from the saved
+    // withdrawal before the share
+    soft: true, mutant: 'share-first',
+    caught: /^the visitor sent a later note in 0x[0-9a-f]{64}; .*; withdraw-site done: [^;]*; button enabled no$/,
+    pass: /^the visitor sent a later note in 0x[0-9a-f]{64}; the stranger 0x[0-9a-f]{40} sent NAND id \d+ in 0x[0-9a-f]{64}; withdraw-site ready: [^;]* to withdraw\.; button enabled yes; step 14: ended in done; eth_sendTransaction was requested; .*; step 15: ended in done; eth_sendTransaction was requested; .*; (\d+) hashes pasted, \1 taken; locked no; withdraw-site done: Withdrawn in 0x[0-9a-f]{64}\., withdraw-desk done: Withdrawn in 0x[0-9a-f]{64}\.$/,
+    run: async (mutant, url) => {
+      let out = `${await laterNote()}; ${await nandSentIn()}`;
+      await open(url);
+      const enabled = await enabledOf('withdraw-site');
+      out += `; withdraw-site ${await rowOf('withdraw-site')}; button enabled ${enabled}`;
+      if (enabled !== 'yes') return out;
+      out += `; step 14: ${await clickStep('withdraw-site')}; step 15: ${await clickStep('withdraw-desk')}`;
+      const saved = await hashes();
+      await setStore(null);
+      await open(url);
+      let taken = 0;
+      for (const h of saved) if ((await pasteHash(h)).startsWith('paste-ok')) taken++;
+      return `${out}; ${saved.length} hashes pasted, ${taken} taken; locked ${await lockedNow()}; withdraw-site ${await rowOf('withdraw-site')}, withdraw-desk ${await rowOf('withdraw-desk')}`;
+    },
+  },
+  'share-disagree': {
+    // T13 under the node rule: after the withdrawals a later note; rpc.xlayer.tech answers the site share as 0 while
+    // xlayerrpc.okx.com answers the real share. The nodes disagree, so the row says so and the withdrawal stops; the
+    // row never reads done. The mutant reads the share from one host, so the row reads done
+    soft: true, mutant: 'share-nodes',
+    caught: /^the visitor sent a later note in 0x[0-9a-f]{64}; withdraw-site done: [^;]*; button enabled no; /,
+    pass: /^the visitor sent a later note in 0x[0-9a-f]{64}; withdraw-site node-disagrees: The nodes disagree on this share \(xlayerrpc\.okx\.com reports share \d+, not what the other reads gave\)\. Read the chain again\.; button enabled no; ended in node-disagrees; eth_sendTransaction was not requested; The nodes disagree on this share .*; forged [1-9]\d*$/,
+    run: async (mutant, url) => {
+      let out = await laterNote();
+      const data = lower(callData('siteBalance', W.site));
+      const st = { forged: 0 };
+      net.edit = (m, req, json, h) => (h === XL && isCall(req, data, W.desk) && json && json.result ? (st.forged++, { ...json, result: '0x' + abi.word(0n) }) : null);
+      await open(url);
+      out += `; withdraw-site ${await rowOf('withdraw-site')}; button enabled ${await enabledOf('withdraw-site')}`;
+      await reject();
+      return `${out}; ${await clickStep('withdraw-site', true)}; forged ${st.forged}`;
+    },
+  },
+  'later-free': {
+    // T13 and session 2: a later note after steps 14 and 15 makes both shares ready again, and the name and a file chunk
+    // still go: nothing waits on the withdrawal rows. The mutant puts the withdrawal rows before the name and the files
+    soft: true, mutant: 'later-wait',
+    caught: /; bind: ended in locked; eth_sendTransaction was not requested; Step 14 is not verified/,
+    pass: /^the visitor sent a later note in 0x[0-9a-f]{64}; withdraw-site ready, withdraw-desk ready; bind: ended in done; eth_sendTransaction was requested; .*; file: ended in rejected; eth_sendTransaction was requested; .*$/,
+    run: async (mutant, url) => {
+      let out = await laterNote();
+      await open(url);
+      out += `; withdraw-site ${await ev(`document.getElementById('row-withdraw-site').dataset.state`)}, withdraw-desk ${await ev(`document.getElementById('row-withdraw-desk').dataset.state`)}`;
+      const b = await clickStep('bind', true);
+      out += `; bind: ${b}`;
+      if (!/^ended in done;/.test(b)) return out;
+      await pickFile(FILE_A);
+      await reject();
+      return `${out}; file: ${await clickStep('file', true)}`;
+    },
+  },
+});
 // the impersonation is node state, not chain state; it is set again after every revert in case a revert drops it
 const reimpersonate = async () => {
   for (const a of [OWNER, VISITOR]) await anvil('anvil_impersonateAccount', [a]);
@@ -1545,8 +1761,11 @@ await check('console starts and reads the fees', async () => {
   await open('/');
   await shot('s1-start');
   const fees = await ev(`document.getElementById('amt-desk-mint').textContent + ' | ' + document.getElementById('amt-desk-tapeout').textContent + ' | ' + document.getElementById('amt-desk-open').textContent`);
-  must(fees.includes(`(${S1.transistorCostWei} wei)`) && fees.includes(`(${S1.tapeoutFeeWei} wei)`) && fees.includes(`(${S1.openFeeWei} wei)`), `amounts on screen ${fees}`);
-  return `amounts on screen equal session1.json: ${fees}`;
+  // round 6: step 1 buys both NAND transistors, 2 x mintPriceWei + protocolFeeWei = 2 x transistorCostWei - protocolFeeWei
+  const step1 = 2n * BigInt(S1.mintPriceWei) + BigInt(S1.protocolFeeWei);
+  must(step1 === 2n * BigInt(S1.transistorCostWei) - BigInt(S1.protocolFeeWei), `session1.json: 2 x mintPriceWei + protocolFeeWei is ${step1}, not 2 x transistorCostWei - protocolFeeWei`);
+  must(fees.includes(`(${step1} wei)`) && fees.includes(`(${S1.tapeoutFeeWei} wei)`) && fees.includes(`(${S1.openFeeWei} wei)`), `amounts on screen ${fees}`);
+  return `amounts on screen equal session1.json (step 1 = 2 x mintPriceWei ${S1.mintPriceWei} + protocolFeeWei ${S1.protocolFeeWei} = ${step1} wei): ${fees}`;
 });
 // round 3: the build fingerprint on screen is the sha256 of the configuration and of the code block of this build file,
 // so sessions 2 and 3 can open the file session 1 used
@@ -1564,11 +1783,13 @@ await check('build fingerprint on screen equals the build file', async () => {
 for (const n of ['fee-one-wei-over', 'node-fee-forged', 'node-unreadable', 'node-revert', 'node-disagree-silent', 'node-all-silent']) await probe(n);
 for (const n of ['node-nand-forged', 'click-during-connect', 'storage-write-fails']) await probe(n);
 await probe('nand-sent-before-1'); // round 5 T1: a NAND sent in before step 1
+await probe('t11-before'); // round 6 T11: the rest of the NAND supply bought before step 1
+await probe('t11-after'); // round 6 T11: the rest of the NAND supply bought right after step 1, steps 2 to 6 go on
 await probe('node-one-silent'); // this is step 1 itself, with one node not answering
 await check('step 1 desk-mint', async () => {
-  must((await uintAt(transistors, callData('balanceOf1155', OWNER, 0n))) === 1n, 'the owner does not hold one NAND');
+  must((await uintAt(transistors, callData('balanceOf1155', OWNER, 0n))) === 2n, 'the owner does not hold two NAND');
   must((await uintAt(transistors, callData('owed', OWNER))) === 0n, 'owed(owner) is not 0: the payment was not exact');
-  return 'the owner holds one NAND transistor, owed(owner) 0 (exact payment)';
+  return 'the owner holds two NAND transistors from one purchase, owed(owner) 0 (exact payment)';
 });
 await probe('second-click-mint');
 await probe('foreign-nand-cleared'); // round 5: storage cleared and a NAND sent in
@@ -1597,11 +1818,23 @@ await probe('stranger-opens-desk'); // round 5 T3: the desk container opened by 
 await probe('opening-split'); // round 5 G1: the nodes disagree on the desk opening in the refresh
 await doStep('desk-open');
 await probe('second-click-open');
-await probe('cancel-exit'); // round 4: a stuck step 4, a wallet cancel at its nonce, the cancel pasted, step 4 sent
-await probe('nand-sent-between-3-4'); // round 5 T1: a NAND sent in between steps 3 and 4
-// steps 4 and 5
-await doStep('site-mint');
+await probe('units-decide'); // round 6 T1: storage cleared after step 3, the held NAND counted by units
+await probe('cancel-exit'); // round 4: a stuck step 5 (round 6), a wallet cancel at its nonce, the cancel pasted, step 5 sent
+await probe('nand-sent-between-3-4'); // round 5 T1: a NAND sent in between steps 3 and 5
+// steps 4 and 5: step 4 reads done from step 1 and sends nothing (round 6)
+await check('step 4 site-mint reads done from step 1 and sends nothing', async () => {
+  const before = (await hashes()).length;
+  const row = await ev(`document.getElementById('row-site-mint').dataset.state`);
+  must(row === 'done', `row 4 reads ${row} before the click`);
+  const out = await clickStep('site-mint', true);
+  must(/^ended in already-done; eth_sendTransaction was not requested; The site transistor was bought in step 1 with the desk transistor\. Nothing was sent\.$/.test(out), out);
+  const saved = (await hashes()).length;
+  must(saved === before, `${saved - before} hashes saved by row 4`);
+  must((await nandOf(OWNER)) === 1n, 'the owner does not hold the NAND for the site circuit');
+  return `row 4 done before the click; ${out}; no hash saved; the owner holds 1 NAND for step 5`;
+});
 await probe('reload-pending'); // this is step 5 itself, sent, reloaded while pending, then mined
+await probe('nand-cleared-after-5'); // round 6 T1: a NAND sent in, storage cleared after step 5, every hash pasted
 await probe('stranger-opens-site'); // round 5 T3: the site container opened by another account while step 6 is in flight
 await doStep('site-open');
 await probe('recover-after-6');
@@ -1687,6 +1920,8 @@ await check('step 13 note from the visitor (harness)', async () => {
   return `visitor (balance ${vBal} wei, nonce ${vNonce}) sent desk.submit (410-byte note, postage ${acc.floor} wei, gas limit ${GAS} at ${price} wei) in ${h}, gasUsed ${rc.gasUsed}, visitor keeps ${await balance(VISITOR)} wei; site inbox ${count0} -> ${count0 + 1n}; console row 13 ${row}`;
 });
 await probe('withdraw-endpoint-forged');
+await probe('share-silent'); // round 6 T13: one node does not answer the share reads
+await probe('share-null-silent'); // round 6 T13: a null share, then no answer
 await doStep('withdraw-site');
 await doStep('withdraw-desk');
 
@@ -1695,21 +1930,26 @@ await check('session 1: fee fields equal session1.json', async () => {
   const mints = txs.filter((t) => t.to === transistors && t.sel === SEL.mint);
   const tapes = txs.filter((t) => t.to === P && t.sel === SEL.tapeout);
   const opens = txs.filter((t) => t.to === CFG.opener && t.sel === SEL.open);
-  must(mints.length === 2 && tapes.length === 2 && opens.length === 2, `${mints.length} mints, ${tapes.length} tape-outs, ${opens.length} openings`);
-  for (const t of mints) must(t.value === BigInt(S1.transistorCostWei), `mint value ${t.value}, transistorCostWei ${S1.transistorCostWei}`);
+  must(mints.length === 1 && tapes.length === 2 && opens.length === 2, `${mints.length} mints, ${tapes.length} tape-outs, ${opens.length} openings`);
+  // round 6: the rehearsal buys one NAND per circuit (two protocol fees); the console buys both in step 1 (one fee)
+  const step1 = 2n * BigInt(S1.mintPriceWei) + BigInt(S1.protocolFeeWei);
+  must(lower(mints[0].tx.input) === lower(callData('mint', 0n, 2n)), `step 1 calldata ${mints[0].tx.input} is not mint(NAND, 2)`);
+  must(mints[0].value === step1, `step 1 value ${mints[0].value}, 2 x mintPriceWei + protocolFeeWei ${step1}`);
   for (const t of tapes) must(t.value === BigInt(S1.tapeoutFeeWei), `tape-out value ${t.value}, tapeoutFeeWei ${S1.tapeoutFeeWei}`);
   for (const t of opens) must(t.value === BigInt(S1.openFeeWei), `opening value ${t.value}, openFeeWei ${S1.openFeeWei}`);
   const fees = [...mints, ...tapes, ...opens].reduce((a, t) => a + t.value, 0n);
-  must(fees === BigInt(S1.feesTwoCircuitsWei), `fees ${fees}, feesTwoCircuitsWei ${S1.feesTwoCircuitsWei}`);
-  return `transistorCostWei ${S1.transistorCostWei} (2 mint values), tapeoutFeeWei ${S1.tapeoutFeeWei} (2), openFeeWei ${S1.openFeeWei} (2), feesTwoCircuitsWei ${S1.feesTwoCircuitsWei} = sum of the six values sent`;
+  const want = BigInt(S1.feesTwoCircuitsWei) - BigInt(S1.protocolFeeWei);
+  must(fees === want, `fees ${fees}, feesTwoCircuitsWei - protocolFeeWei ${want}`);
+  return `step 1 mint(NAND, 2) value ${step1} = 2 x mintPriceWei ${S1.mintPriceWei} + protocolFeeWei ${S1.protocolFeeWei}; tapeoutFeeWei ${S1.tapeoutFeeWei} (2), openFeeWei ${S1.openFeeWei} (2); console fees ${fees} = feesTwoCircuitsWei ${S1.feesTwoCircuitsWei} - protocolFeeWei = sum of the five values sent`;
 });
-await check('session 1: 15 transactions (14 console, 1 harness)', async () => {
+await check('session 1: 14 transactions (13 console, 1 harness)', async () => {
   const txs = await sessionTxs();
   must(txs.every((t) => t.rc.status === '0x1' && lower(t.tx.from) === OWNER), 'a saved transaction failed or is not from the owner');
   const kinds = txs.map((t) => (t.to === null ? 'deploy' : t.tx.input === '0x' ? 'fund' : t.sel));
-  must(txs.length === 14, `${txs.length} console transactions saved: ${kinds.join(' ')}`);
-  must(txs.length + 1 === Number(S1.transactions), `14 + 1 is not session1.json transactions ${S1.transactions}`);
-  return `14 console transactions (${kinds.join(' ')}) plus the visitor's note = ${S1.transactions} = session1.json transactions`;
+  must(txs.length === 13, `${txs.length} console transactions saved: ${kinds.join(' ')}`);
+  // round 6: one purchase in step 1, so the journey sends one transaction fewer than the rehearsal
+  must(txs.length + 1 === Number(S1.transactions) - 1, `13 + 1 is not session1.json transactions ${S1.transactions} - 1`);
+  return `13 console transactions (${kinds.join(' ')}) plus the visitor's note = ${txs.length + 1} = session1.json transactions ${S1.transactions} - 1 (one purchase in step 1)`;
 });
 let realGas = '';
 await check('session 1: real gas within the rehearsal allowance', async () => {
@@ -1719,7 +1959,7 @@ await check('session 1: real gas within the rehearsal allowance', async () => {
   must(total <= BigInt(S1.gasAllowed), `total gasUsed ${total} over gasAllowed ${S1.gasAllowed}`);
   must(dep.gas <= BigInt(S1.deployGasAllowed), `deploy gasUsed ${dep.gas} over deployGasAllowed ${S1.deployGasAllowed}`);
   for (const t of txs) log(`gas ${t.to === null ? 'deploy' : t.tx.input === '0x' ? 'fund' : t.sel} ${t.hash}: gasUsed ${t.gas}, ceiling in the console config ${t.to === null ? CFG.gas.deploy : ''}`);
-  realGas = `total gasUsed ${total} for 15 transactions (allowance ${S1.gasAllowed}); deploy ${dep.gas} (allowance ${S1.deployGasAllowed}); per step ${txs.map((t) => t.gas).join(', ')}, note ${W.note.gas}`;
+  realGas = `total gasUsed ${total} for ${txs.length + 1} transactions (allowance ${S1.gasAllowed}); deploy ${dep.gas} (allowance ${S1.deployGasAllowed}); per step ${txs.map((t) => t.gas).join(', ')}, note ${W.note.gas}`;
   return realGas;
 });
 await check('session 1: deploy input is the forge creation code and cast abi-encode of the arguments', async () => {
@@ -1757,6 +1997,8 @@ await check('session 1 screen', async () => {
   await shot('s1-done');
   return states;
 });
+await probe('t13-tokens'); // round 6 T13: a later note and a NAND sent in after steps 14 and 15
+await probe('share-disagree'); // round 6 T13: the nodes disagree on the site share after a later note
 
 // ------------------------------------------------------------------ session 2
 
@@ -1766,6 +2008,7 @@ await check('session 2: name check cpuAt(12)', async () => {
   return `factory ${CFG.factory} cpuAt(${CFG.cpuIndex}) = processor ${P}; site name ${siteName(W.siteId, CFG.cpuIndex)}`;
 });
 await probe('bind-container-forged');
+await probe('later-free'); // round 6 T13: a later note, then the name and a file chunk still go
 await check('session 2: bind the gateway name', async () => {
   const name = siteName(W.siteId, CFG.cpuIndex);
   const fee = await uintAt(CFG.binding, SEL.monthlyFee);

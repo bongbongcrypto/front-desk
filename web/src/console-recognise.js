@@ -17,7 +17,10 @@ const lower = (s) => String(s).toLowerCase();
  *  - cancel: a self-transfer of 0 with empty calldata (a cancel in the wallet), a no-op;
  *  - fund: a plain transfer above 0 to another account; it is the funding when its recipient is the visitor
  *    (`fundedTo`), and its value is not compared;
- *  - mint, tape-out, open: the target and the whole calldata, any value;
+ *  - mint: mint(NAND, n) on the transistor contract with n of 1 or 2, any value; the units n are kept (round 6: step 1
+ *    buys both NAND transistors in one call, and a session that bought them one at a time is recognised, so it is
+ *    told so and never sent again);
+ *  - tape-out, open: the target and the whole calldata, any value;
  *  - bind: the binding, the selector and the name of a site of this processor index, any value (a fee above 0 too);
  *  - key, hand-over, consent, switch-on, withdrawals: the target and the whole calldata, value 0;
  *  - file: the registry and the putFile or appendChunk selector, value 0. */
@@ -55,7 +58,7 @@ export function classifyTx(tx, f) {
   }
   if (!Number.isInteger(n) || n < 1) return null;
   const s = input.slice(0, 10);
-  if (f.transistors && f.nandId !== null && f.nandId !== undefined && to === lower(f.transistors) && input === lower(callData('mint', BigInt(f.nandId), 1n))) return out('mint');
+  if (f.transistors && f.nandId !== null && f.nandId !== undefined && to === lower(f.transistors) && s === SEL.mint && n === 2 && uintAt(0) === BigInt(f.nandId) && (uintAt(1) === 1n || uintAt(1) === 2n)) return out('mint', { units: uintAt(1) });
   if (to === P && input === lower(callData('tapeout', NETLIST, 0n, 1n))) return out('tapeout');
   if (to === lower(f.opener) && n === 2 && input === lower(callData('open', P, uintAt(1)))) return out('open', { tid: uintAt(1) });
   if (to === lower(f.binding) && s === SEL.bind) {
@@ -90,14 +93,15 @@ export function fundedTo(txs, visitor) {
   return Boolean(visitor) && txs.some((t) => t.ok && t.kind === 'fund' && t.to === lower(visitor)); // guard: the funding went to the visitor
 }
 
-// the console's step order for steps 1 to 12; after step 12 the withdrawals, the name, the files and a second funding
-// come in any order
-const ORDER = ['mint', 'tapeout', 'open', 'mint', 'tapeout', 'open', 'key', 'deploy', 'handover', 'switch-on', 'consent', 'fund'];
+// the console's step order for steps 1 to 12 (round 6: the purchase of step 1 buys both NAND transistors and step 4 sends
+// nothing, so it has no place here); after step 12 the withdrawals, the name, the files and a second funding come in
+// any order and any number
+const ORDER = ['mint', 'tapeout', 'open', 'tapeout', 'open', 'key', 'deploy', 'handover', 'switch-on', 'consent', 'fund'];
 const LATER = new Set(['fund', 'withdraw-site', 'withdraw-desk', 'bind', 'file']);
 
 /** The history this browser holds is complete when the confirmed saved transactions are this account's nonces 0 to
- *  nonce - 1, each one once, and their steps stand in the console's order: the purchase, tape-out and opening of the
- *  desk circuit, then of the site circuit, the key of the site circuit, the deploy for the desk circuit, the hand-over
+ *  nonce - 1, each one once, and their steps stand in the console's order: the purchase of both NAND transistors, the
+ *  tape-out and opening of the desk circuit, then of the site circuit, the key of the site circuit, the deploy for the desk circuit, the hand-over
  *  of the desk circuit to that deploy's address, the switch-on of the site circuit at that desk, the consent of the
  *  site circuit, the funding, then the later steps. A wallet cancel and a failed transaction change no step. Each
  *  entry is { kind, ok, nonce, tid, to, desk } with `nonce` a bigint from the confirmed body. A single tape-out takes
@@ -117,14 +121,14 @@ export function historyRoles(txs, nonce, account, opened = () => false) {
   let desk;
   for (const t of byNonce) {
     if (t.kind === 'cancel' || !t.ok) continue;
-    if ((p === 2 || p === 5) && t.kind !== 'open' && opened(p === 2 ? d : s) === true) p++; // guard: an opening by anyone stands in for its step (history)
+    if ((p === 2 || p === 4) && t.kind !== 'open' && opened(p === 2 ? d : s) === true) p++; // guard: an opening by anyone stands in for its step (history)
     if (p < ORDER.length && t.kind === ORDER[p]) {
       if (p === 1) d = t.tid;
-      if (p === 4) s = t.tid;
-      if (p === 7) desk = createAddress(account, t.nonce);
+      if (p === 3) s = t.tid;
+      if (p === 6) desk = createAddress(account, t.nonce);
       const fits = {
-        1: d !== undefined, 2: t.tid === d, 4: s !== undefined && s !== d, 5: t.tid === s, 6: t.tid === s, 7: t.tid === d,
-        8: t.tid === d && t.desk === desk, 9: t.to === desk && t.tid === s, 10: t.tid === s,
+        1: d !== undefined, 2: t.tid === d, 3: s !== undefined && s !== d, 4: t.tid === s, 5: t.tid === s, 6: t.tid === d,
+        7: t.tid === d && t.desk === desk, 8: t.to === desk && t.tid === s, 9: t.tid === s,
       }[p];
       if (fits === false) return no;
       p++;

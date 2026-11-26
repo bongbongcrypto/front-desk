@@ -1,5 +1,5 @@
-// Front Desk owner console. The owner's session steps on X Layer, one click and one wallet signature each: two
-// circuits bought, taped out and opened, the site key, the desk deployed and read back, the hand-over, the switch-on,
+// Front Desk owner console. The owner's session steps on X Layer, one click and one wallet signature each: both NAND
+// transistors bought in one purchase, two circuits taped out and opened, the site key, the desk deployed and read back, the hand-over, the switch-on,
 // the consent message, the visitor's postage, the two withdrawals, then the gateway name and the site files.
 // Before a send each step reads its fee and state from the node, checks the call with eth_call, checks the plan against
 // the cap and the balance, asks every node again (the node rule of the note page), and reads the wallet last. After a
@@ -332,7 +332,8 @@ async function refresh() {
   const u = async (to, data) => (to ? tryR(async () => BigInt(await rUint(to, data)(rpc))) : null);
   c.mintPrice = await u(T, SEL.mintPrice);
   c.protocolFee = await u(T, SEL.protocolFee);
-  c.transistorCost = c.mintPrice !== null && c.protocolFee !== null ? c.mintPrice + c.protocolFee : null;
+  // step 1 buys both NAND transistors in one call: two mint prices and one protocol fee (round 6, T11)
+  c.purchaseCost = c.mintPrice !== null && c.protocolFee !== null ? 2n * c.mintPrice + c.protocolFee : null;
   c.tapeoutFee = await u(P, SEL.TAPEOUT_FEE);
   c.openFee = await u(CFG.opener, SEL.FEE);
   c.gasPrice = await tryR(async () => hexQty(await rpc.call('eth_gasPrice', [])));
@@ -418,14 +419,22 @@ async function refresh() {
       const D = S.desk;
       c.deskHolder = deskId !== undefined ? await tryR(() => rAddr(P, callData('ownerOf', deskId))(rpc)) : null;
       c.deskEp = await tryR(() => rB32(D, SEL.deskEndpoint)(rpc));
-      c.deskBalance = await u(D, SEL.deskBalance);
       c.deliveries = await u(D, SEL.deliveries);
       if (c.siteEp) {
         c.siteOf = await tryR(async () => decode.siteOf(await ec(rpc, D, callData('siteOf', c.siteEp))));
-        c.siteBalance = await u(D, callData('siteBalance', c.siteEp));
         c.accepting = await tryR(async () => decode.accepting(await ec(rpc, D, callData('accepting', c.siteEp))));
       }
     }
+    // the shares the two withdrawal steps pay out, each read on every node (brief section 3, round 6, T13): a node that
+    // does not answer does not block, nodes that disagree show as such and stop the withdrawal, and no answer at all is
+    // unknown. A withdrawal row is done when a withdrawal of this account to the desk is saved and every answering node
+    // reads its share as 0; a share above 0 after it (a later note) makes the row ready again in this same profile
+    c.share = {};
+    if (S.desk) {
+      c.share['withdraw-desk'] = await shareOnNodes(c, shareRead('withdraw-desk', S.desk, siteId));
+      if (siteId !== undefined) c.share['withdraw-site'] = await shareOnNodes(c, shareRead('withdraw-site', S.desk, siteId));
+    }
+    for (const k of ['withdraw-site', 'withdraw-desk']) R.V[k] = R.V[k] && Boolean(c.share[k]) && c.share[k].value === 0n; // guard: a withdrawal row is done with its share at 0
     if (c.siteContainer) {
       c.live = await tryR(async () => (await rBool(CFG.binding, callData('isContainerLive', c.siteContainer))(rpc)) === 'true');
       c.paidUntil = await u(CFG.binding, callData('containerPaidUntil', c.siteContainer));
@@ -439,6 +448,29 @@ async function refresh() {
   S.chain = c;
   render();
   return c;
+}
+
+// The share a withdrawal step pays out, each node from its own reads: the site share at the endpoint of the site
+// container, or the desk share. The refresh and the withdrawal plan use the same read.
+function shareRead(id, D, siteId) {
+  if (id === 'withdraw-desk') return rUint(D, SEL.deskBalance);
+  return async (r) => {
+    const container = await rAddr(CFG.hub, callData('accountOf', CFG.processor, siteId))(r);
+    const ep = await rB32(CFG.hub, callData('endpointOf', container))(r);
+    return rUint(D, callData('siteBalance', ep))(r);
+  };
+}
+// a share read under the node rule: { value } when the answering nodes agree, { split } with the fact when they
+// disagree (a null then no answer included), { unknown } when no node answered
+async function shareOnNodes(c, read) {
+  try {
+    const { values } = await onNodes([['share', read]], null); // guard: the share is read on every node
+    return { value: BigInt(values.share) };
+  } catch (e) {
+    c.unknown++;
+    if (e instanceof Stop && e.state === 'node-disagrees') return { split: String(e.fact || msgOf(e)).slice(0, 300) };
+    return { unknown: msgOf(e).slice(0, 300) };
+  }
 }
 
 // Lost storage: after a tape-out the NAND is spent, so a cleared browser would show step 1 as undone. When the account
@@ -455,6 +487,10 @@ function holdingsLock(c, complete) {
     return 'The transactions, circuits and transistors of this account could not be read, so every step is locked. Read the chain again.';
   }
   if (c.openedSplit) return `The nodes disagree on whether the container of circuit #${c.openedSplit.id} is opened (${c.openedSplit.text}), so every step is locked. Read the chain again.`; // guard: an opening the nodes disagree on locks every step
+  // round 6: this build buys both NAND transistors in step 1 with one purchase; a session that bought them in more than
+  // one purchase (an older build) is read by the console file it started with, never planned again here
+  const buys = okTxs('mint').length;
+  if (buys > 1) return `This account bought its NAND transistors in ${buys} purchases, and this console build buys both in one purchase in step 1, so every step is locked and nothing is sent. Open the console file this session started with (its build fingerprint is at the foot of the page).`; // guard: another session shape locks every step
   if (complete) return null; // guard: a token the complete history does not explain is someone else's and locks nothing
   const explained = c.holders.filter((h) => h === S.account).length;
   if (c.circuitsHeld > BigInt(explained)) {
@@ -467,10 +503,13 @@ function holdingsLock(c, complete) {
   return null;
 }
 
-// The NAND transistors this account's own confirmed purchases explain: its successful mints less its tape-outs. A
-// transistor someone else sent in is not counted, so it never marks a purchase done (brief section 3, round 5)
+// The NAND transistors this account's own confirmed purchases explain: the units its successful mints bought (round 6:
+// step 1 buys two in one call) less its tape-outs. A transistor someone else sent in is not counted, so it never marks
+// a purchase done (brief section 3, round 5)
 function spareNand() {
-  return BigInt(Math.max(0, okTxs('mint').length - S.tapeIds.length));
+  const bought = okTxs('mint').reduce((a, t) => a + t.units, 0n); // guard: units bought, not purchase transactions
+  const left = bought - BigInt(S.tapeIds.length);
+  return left > 0n ? left : 0n;
 }
 // of the `held` NAND transistors (a bigint read, or null when unknown), the ones this account's purchases explain
 function ownNand(held) {
@@ -479,8 +518,10 @@ function ownNand(held) {
   return held < spare ? held : spare;
 }
 
-/** The steps verified from saved transactions confirmed on every node, for the roles `ids` ([desk, site]). A purchase is
- *  placed by chain order: the desk transistor before the desk tape-out, the site transistor between the two tape-outs.
+/** The steps verified from saved transactions confirmed on every node, for the roles `ids` ([desk, site]). Step 1 is a
+ *  purchase before the desk tape-out; step 4 sends nothing and is verified when step 1 is and the purchases before the
+ *  site tape-out (all of them, before it) bought 2 NAND transistors (round 6, T11). The withdrawal rows hold a saved
+ *  withdrawal here; the refresh adds that every answering node reads the share as 0.
  *  An opening (step 3 or 6) is this account's own successful opening or one every answering node reports, whoever
  *  paid for it (`opened`, brief section 3, round 5); a reverted opening proves nothing. */
 function verifiedOf(ids, complete, opened = () => false) {
@@ -491,12 +532,14 @@ function verifiedOf(ids, complete, opened = () => false) {
   const sT = tapeOf(siteId);
   const before = (a, b) => a.block < b.block || (a.block === b.block && a.index < b.index);
   const mints = okTxs('mint');
+  const units = (list) => list.reduce((a, m) => a + m.units, 0n);
   const D = S.desk;
+  const deskMint = dT ? mints.some((m) => before(m, dT)) : complete && mints.length >= 1;
   return {
-    'desk-mint': dT ? mints.some((m) => before(m, dT)) : complete && mints.length >= 1,
+    'desk-mint': deskMint,
     'desk-tapeout': Boolean(dT),
     'desk-open': openedStep(deskId),
-    'site-mint': sT && dT ? mints.some((m) => before(dT, m) && before(m, sT)) : complete && Boolean(dT) && mints.some((m) => before(dT, m)),
+    'site-mint': deskMint && units(sT ? mints.filter((m) => before(m, sT)) : mints) >= 2n, // guard: step 4 is the second unit bought in step 1
     'site-tapeout': Boolean(sT),
     'site-open': openedStep(siteId),
     'site-key': siteId !== undefined && okTxs('key').some((t) => t.tid === siteId),
@@ -542,6 +585,7 @@ function recovery(c) {
     if (held) return held;
     if (roleLock) return roleLock;
     for (const p of PRE[id] || []) {
+      if (!V[p] && p === 'site-mint') return `Step 4 is read from the purchase of step 1, and the saved purchases bought ${okTxs('mint').reduce((a, t) => a + t.units, 0n)} NAND transistors, not 2, so this step is locked and nothing is sent. Open the console file this session started with (its build fingerprint is at the foot of the page).`;
       if (!V[p] && p === 'fund' && okTxs('fund').length) return 'Step 12 is checked against the visitor account in its field: write the visitor account this session funded, then read the chain again.';
       if (!V[p]) return `Step ${NO[p]} is not verified from a saved transaction confirmed on every node, so this step is locked. Paste the transaction hash of step ${NO[p]} below.`; // guard: every step before this one is verified
     }
@@ -598,7 +642,7 @@ const STEPS = [
   { id: 'desk-mint', kind: 'mint', paid: true, gas: 'mint' },
   { id: 'desk-tapeout', kind: 'tapeout', paid: true, gas: 'tapeout' },
   { id: 'desk-open', kind: 'open', paid: true, gas: 'open' },
-  { id: 'site-mint', kind: 'mint', paid: true, gas: 'mint' },
+  { id: 'site-mint', kind: 'mint', gas: 'mint', sends: false }, // round 6: bought in step 1, this row sends nothing
   { id: 'site-tapeout', kind: 'tapeout', paid: true, gas: 'tapeout' },
   { id: 'site-open', kind: 'open', paid: true, gas: 'open' },
   { id: 'site-key', kind: 'key', gas: 'key' },
@@ -620,10 +664,11 @@ const NO = { 'desk-mint': 1, 'desk-tapeout': 2, 'desk-open': 3, 'site-mint': 4, 
 // the name as live, inside its own reads)
 const CORE = SESSION1.slice(0, 12);
 const PRE = Object.fromEntries(CORE.map((id, i) => [id, CORE.slice(0, i)]));
+// nothing waits on the withdrawal rows, the name and the files of session 2 included (round 6, T13)
 for (const id of ['withdraw-site', 'withdraw-desk', 'bind', 'file']) PRE[id] = CORE;
 // steps whose done state the chain shows, each read inside that step's own plan before any send: opened, the key, the
 // holder, the site's whole entry in siteOf (on, holder, floor, circuits, token id), the balances, the name, the file.
-// The others (purchases, tape-outs, deploy, consent, funding) are known from their own transaction alone
+// The others (the purchase, tape-outs, deploy, consent, funding) are known from their own transaction alone
 const SHOWN = new Set(['desk-open', 'site-open', 'site-key', 'handover', 'switch-on', 'withdraw-site', 'withdraw-desk', 'bind', 'file']);
 
 /** The step's state from the chain reads and the saved transactions, with the recovery lock: { state, text, amount }. */
@@ -646,8 +691,8 @@ function baseState(id) {
   if (pend) return st('pending', `Transaction ${pend.hash} is waiting to be included. It is not sent again.`);
   switch (id) {
     case 'desk-mint':
-      if (V['desk-mint'] || deskId !== undefined) return st('done', deskId !== undefined ? `Spent on the desk circuit #${deskId}.` : 'Bought.', c.transistorCost);
-      return st('ready', '', c.transistorCost);
+      if (V['desk-mint'] || deskId !== undefined) return st('done', deskId !== undefined ? `Bought both NAND transistors; one is spent on the desk circuit #${deskId}.` : 'Bought both NAND transistors.', c.purchaseCost);
+      return st('ready', 'Both NAND transistors, for the desk and the site circuit, in one purchase.', c.purchaseCost);
     case 'desk-tapeout':
       if (deskId !== undefined) return st('done', `Desk circuit #${deskId}.`, c.tapeoutFee);
       if (!V['desk-mint'] && !(ownNand(c.nand) > 0n)) return st('not-yet', 'Step 1 comes before this one.', c.tapeoutFee);
@@ -657,11 +702,12 @@ function baseState(id) {
       if (c.deskOpened === true) return st('done', `Container of #${deskId} opened.`, c.openFee);
       return st(c.deskOpened === null ? 'unknown' : 'ready', '', c.openFee);
     case 'site-mint':
-      if (V['site-mint'] || siteId !== undefined) return st('done', siteId !== undefined ? `Spent on the site circuit #${siteId}.` : 'Bought.', c.transistorCost);
-      if (c.deskOpened !== true) return st('not-yet', 'The desk container is opened in step 3.', c.transistorCost);
-      return st('ready', '', c.transistorCost);
+      // round 6: never ready, as this row sends nothing; it reads done from the amount 2 of the step 1 purchase
+      if (V['site-mint'] || siteId !== undefined) return st('done', siteId !== undefined ? `Bought in step 1, spent on the site circuit #${siteId}.` : 'Bought in step 1 with the desk transistor. Nothing is sent here.', 0n);
+      return st('not-yet', 'Step 1 buys this transistor with the desk transistor. Nothing is sent here.', 0n);
     case 'site-tapeout':
       if (siteId !== undefined) return st('done', `Site circuit #${siteId}.`, c.tapeoutFee);
+      if (deskId === undefined || c.deskOpened !== true) return st('not-yet', 'The desk container is opened in step 3.', c.tapeoutFee);
       if (!V['site-mint'] && !(ownNand(c.nand) > 0n && deskId !== undefined)) return st('not-yet', 'Step 4 comes before this one.', c.tapeoutFee);
       return st('ready', '', c.tapeoutFee);
     case 'site-open':
@@ -700,13 +746,17 @@ function baseState(id) {
       if (c.deliveries > 0n) return st('done', `The desk delivered ${c.deliveries} note${c.deliveries === 1n ? '' : 's'}.`, c.accepting ? c.accepting.floor : null);
       return st('waiting', 'Waiting for the visitor to send a note from the note page.', c.accepting ? c.accepting.floor : null);
     case 'withdraw-site':
-      if (V['withdraw-site']) return st('done', `Withdrawn in ${okTxs('withdraw-site')[0].hash}.`, 0n);
-      if (!(c.siteBalance > 0n)) return st('not-yet', 'Nothing to withdraw yet.', 0n);
-      return st('ready', `${okb(c.siteBalance)} to withdraw.`, 0n);
-    case 'withdraw-desk':
-      if (V['withdraw-desk']) return st('done', `Withdrawn in ${okTxs('withdraw-desk')[0].hash}.`, 0n);
-      if (!(c.deskBalance > 0n)) return st('not-yet', 'Nothing to withdraw yet.', 0n);
-      return st('ready', `${okb(c.deskBalance)} to withdraw.`, 0n);
+    case 'withdraw-desk': {
+      // round 6 (T13): ready while every answering node reads the share above 0, whatever was withdrawn before; done
+      // when a withdrawal of this account is saved and every answering node reads 0 (the refresh)
+      const sh = c.share ? c.share[id] : undefined;
+      if (!sh) return st('not-yet', 'Nothing to withdraw yet.', 0n);
+      if (sh.split) return st('node-disagrees', `The nodes disagree on this share (${sh.split}). Read the chain again.`, 0n);
+      if (sh.value === undefined) return st('unknown', `The share could not be read (${sh.unknown}). Read the chain again.`, 0n);
+      if (sh.value > 0n) return st('ready', `${okb(sh.value)} to withdraw.`, 0n); // guard: a share above 0 is ready again
+      if (V[id]) return st('done', `Withdrawn in ${okTxs(id).filter((t) => t.to === S.desk).slice(-1)[0].hash}.`, 0n);
+      return st('not-yet', 'Nothing to withdraw yet.', 0n);
+    }
     case 'bind':
       if (siteId === undefined || c.siteOpened !== true) return st('not-yet', 'The site container is opened in step 6.', null);
       if (c.bindLive === true) return st('done', `${siteName(siteId, CFG.cpuIndex)} is live, paid until ${c.paidUntil}.`, null);
@@ -750,6 +800,13 @@ async function planFor(id, snap) {
       const desk = id === 'desk-mint';
       const t = snap.tapeIds;
       if (t.length >= (desk ? 1 : 2)) return { done: `The ${desk ? 'desk' : 'site'} circuit exists (#${t[desk ? 0 : 1]}). Nothing was sent.` };
+      // round 6 (T11): one purchase of both NAND transistors in step 1 checks the supply cap once, before any spend; a
+      // stranger who buys the rest of the supply after it can strand nothing, and step 4 reads done from step 1
+      const units = desk ? 2n : 0n; // guard: step 1 buys both NAND transistors and step 4 buys none
+      if (units === 0n) {
+        if (snap.V['site-mint']) return { done: 'The site transistor was bought in step 1 with the desk transistor. Nothing was sent.' };
+        return { notYet: 'Step 1 buys the site transistor with the desk transistor. Nothing is sent here.' };
+      }
       if (!desk && snap.chain.deskOpened !== true) return { notYet: 'The desk container is opened in step 3.' };
       const T = S.transistors;
       if (!T || S.nandId === null) throw new Stop('unknown', 'The transistor contract could not be read. Read the chain again.');
@@ -763,16 +820,17 @@ async function planFor(id, snap) {
       const pre = await readVia(rpc, reads);
       if (pre.transistors !== T) throw new Stop('unknown', `The processor now names transistors ${pre.transistors}, not ${T}. Reload the page.`);
       if (pre.nandId !== S.nandId.toString()) throw new Stop('unknown', `The transistor contract now names NAND id ${pre.nandId}, not ${S.nandId}. Reload the page.`);
-      // a held transistor counts when this account's own confirmed purchases explain it (its mints less its tape-outs);
+      // a held transistor counts when this account's own confirmed purchases explain it (the units bought less its tape-outs);
       // one someone else sent in is not this step's purchase (brief section 3, round 5)
       const own = ownNand(BigInt(pre.nand));
-      if (desk && own >= 1n) return { done: 'This account holds a NAND transistor for the desk circuit. It is not bought again. Nothing was sent.' }; // guard: a held transistor is not bought again (desk)
+      if (desk && own >= 1n) return { done: `This account holds ${own} NAND transistor${own === 1n ? '' : 's'} that its own purchase explains, so they are not bought again. Nothing was sent.` }; // guard: a held transistor is not bought again (desk)
       if (!desk && own >= 1n) return { done: 'This account holds a NAND transistor for the site circuit. It is not bought again. Nothing was sent.' }; // guard: a held transistor is not bought again (site)
-      // one transistor: mintPrice plus one protocolFee per call
-      const value = (v) => BigInt(v.mintPrice) + BigInt(v.protocolFee);
+      // `units` transistors: mintPrice for each and one protocolFee per call (both hosts, eth_call at the fork block:
+      // 2 x 0.00001 + 0.00066 = 0.00068 OKB is accepted, 1 wei less is refused)
+      const value = (v) => units * BigInt(v.mintPrice) + BigInt(v.protocolFee);
       return {
-        reads, expected: pre, label: `${okbWei(value(pre))} for one NAND transistor`,
-        build: (v) => ({ to: v.transistors, data: callData('mint', BigInt(v.nandId), 1n), value: value(v) }),
+        reads, expected: pre, label: `${okbWei(value(pre))} for ${units} NAND transistor${units === 1n ? '' : 's'}`,
+        build: (v) => ({ to: v.transistors, data: callData('mint', BigInt(v.nandId), units), value: value(v) }),
       };
     }
     case 'desk-tapeout':
@@ -1021,7 +1079,9 @@ async function planFor(id, snap) {
       if (!D) return { notYet: 'The desk is not deployed.' };
       const site = id === 'withdraw-site';
       if (site && siteId === undefined) return { notYet: 'The site circuit is not known.' };
-      const balRead = site ? async (r) => rUint(D, callData('siteBalance', await siteEpRead(r)))(r) : rUint(D, SEL.deskBalance);
+      const sh = snap.chain.share ? snap.chain.share[id] : undefined;
+      if (sh && sh.split) throw new Stop('node-disagrees', `The nodes disagree on this share (${sh.split}). Nothing was sent. Read the chain again before you retry.`); // guard: a share the nodes disagreed on in this click's refresh stops the withdrawal
+      const balRead = shareRead(id, D, siteId);
       const reads = [['amount', balRead], ['owner', rAddr(D, SEL.owner)], ...(site ? [['siteEp', siteEpRead]] : [])];
       const pre = await readVia(rpc, reads);
       if (BigInt(pre.amount) === 0n) return { notYet: 'Nothing to withdraw.' };
@@ -1202,7 +1262,7 @@ function halt(state, text) {
 function plannedSpend(id, value, gasPrice) {
   const c = S.chain;
   const est = {
-    'desk-mint': c.transistorCost, 'site-mint': c.transistorCost, 'desk-tapeout': c.tapeoutFee, 'site-tapeout': c.tapeoutFee,
+    'desk-mint': c.purchaseCost, 'desk-tapeout': c.tapeoutFee, 'site-tapeout': c.tapeoutFee,
     'desk-open': c.openFee, 'site-open': c.openFee, fund: c.accepting ? 3n * c.accepting.floor : 3n * FLOOR,
   };
   const gasOf = (s) => BigInt(CFG.gas[s.gas]) * gasPrice;
@@ -1210,7 +1270,7 @@ function plannedSpend(id, value, gasPrice) {
   let total = 0n;
   for (const sid of SESSION1.slice(SESSION1.indexOf(id))) {
     const s = STEP[sid];
-    if (!s.kind) continue;
+    if (!s.kind || s.sends === false) continue;
     if (sid !== id && stepState(sid).state === 'done') continue;
     const v = sid === id ? value : est[sid] === undefined ? 0n : est[sid];
     if (v === null) return null;
@@ -1347,7 +1407,9 @@ async function sendStep(id, plan, snap) {
   } catch (e) {
     if (e instanceof RevertError) {
       const r = decodeRevert(e.data);
-      throw new Stop('sim-refused', `The node refused this call (${r.name === 'unknown' ? r.selector || 'no reason given' : r.name}), so nothing was sent.`);
+      // a reason string is shown as the contract gave it (as text), for example "supply cap" when the NAND supply is sold out
+      const why = r.name === 'Error' && typeof r.args[0] === 'string' ? r.args[0].slice(0, 120) : r.name === 'unknown' ? r.selector || 'no reason given' : r.name;
+      throw new Stop('sim-refused', `The node refused this call (${why}), so nothing was sent.${id === 'desk-mint' ? ' Step 1 comes before every other paid step, so this session has paid nothing.' : ''}`);
     }
     throw e;
   }
@@ -1650,7 +1712,7 @@ setStatus('loading', 'Reading X Layer.');
 S.busy = true; // the start read holds the step lock too
 refresh().then((c) => {
   S.busy = false;
-  setStatus('ready', `Fees read: transistor ${okb(c.transistorCost)}, tape-out ${okb(c.tapeoutFee)}, opening ${okb(c.openFee)}. Connect the owner wallet to start.`);
+  setStatus('ready', `Fees read: two NAND transistors ${okb(c.purchaseCost)}, tape-out ${okb(c.tapeoutFee)}, opening ${okb(c.openFee)}. Connect the owner wallet to start.`);
   render();
   document.body.dataset.ready = '1';
 }, (e) => {

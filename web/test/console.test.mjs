@@ -225,12 +225,13 @@ test('the deploy is recognised with its desk circuit and refused for another own
   assert.equal(classifyTx({ to: null, input: '0x6080604053' + args(A), value: '0x0' }, F), null, 'another creation code is not');
 });
 
-// a history of the console's steps 1 to 12 and two later ones, nonces 0 to 13; `cancelAt` puts a wallet cancel at
-// that place; the desk is the creation address of the deploy's nonce
+// a history of the console's steps 1 to 12 and two later ones, nonces 0 to 12 (round 6: step 1 buys both NAND
+// transistors, step 4 sends nothing); `cancelAt` puts a wallet cancel at that place; the desk is the creation address
+// of the deploy's nonce
 function history({ cancelAt = -1 } = {}) {
-  const k = [['mint'], ['tapeout', DESK_ID], ['open', DESK_ID], ['mint'], ['tapeout', SITE_ID], ['open', SITE_ID], ['key', SITE_ID], ['deploy', DESK_ID], ['handover', DESK_ID], ['switch-on', SITE_ID], ['consent', SITE_ID], ['fund'], ['withdraw-site'], ['bind', SITE_ID]];
+  const k = [['mint'], ['tapeout', DESK_ID], ['open', DESK_ID], ['tapeout', SITE_ID], ['open', SITE_ID], ['key', SITE_ID], ['deploy', DESK_ID], ['handover', DESK_ID], ['switch-on', SITE_ID], ['consent', SITE_ID], ['fund'], ['withdraw-site'], ['bind', SITE_ID]];
   if (cancelAt >= 0) k.splice(cancelAt, 0, ['cancel']);
-  const txs = k.map(([kind, tid], i) => ({ kind, ok: true, nonce: BigInt(i), ...(tid === undefined ? {} : { tid }) }));
+  const txs = k.map(([kind, tid], i) => ({ kind, ok: true, nonce: BigInt(i), ...(tid === undefined ? {} : { tid }), ...(kind === 'mint' ? { units: 2n } : {}) }));
   const desk = createAddress(A, txs.find((t) => t.kind === 'deploy').nonce);
   for (const t of txs) {
     if (t.kind === 'handover') t.desk = desk;
@@ -242,14 +243,14 @@ function history({ cancelAt = -1 } = {}) {
 
 test('a history out of order or with an unrecognised transaction fixes no role', () => {
   const h = history();
-  assert.equal(historyComplete(h, 14n, A), true, 'the console history in its order is complete');
-  const swapped = h.map((t) => (t.kind === 'key' ? { ...t, nonce: 7n } : t.kind === 'deploy' ? { ...t, nonce: 6n } : t));
-  assert.equal(historyComplete(swapped, 14n, A), false, 'a history out of order is not complete');
+  assert.equal(historyComplete(h, 13n, A), true, 'the console history in its order is complete');
+  const swapped = h.map((t) => (t.kind === 'key' ? { ...t, nonce: 6n } : t.kind === 'deploy' ? { ...t, nonce: 5n } : t));
+  assert.equal(historyComplete(swapped, 13n, A), false, 'a history out of order is not complete');
   const gap = h.map((t) => (t.nonce >= 5n ? { ...t, nonce: t.nonce + 1n } : t));
-  assert.equal(historyComplete(gap, 15n, A), false, 'an unrecognised transaction between the steps leaves the history incomplete');
-  assert.equal(historyComplete(h, 15n, A), false, 'a transaction outside the saved list leaves the history incomplete');
+  assert.equal(historyComplete(gap, 14n, A), false, 'an unrecognised transaction between the steps leaves the history incomplete');
+  assert.equal(historyComplete(h, 14n, A), false, 'a transaction outside the saved list leaves the history incomplete');
   const twin = h.map((t) => (t.kind === 'handover' ? { ...t, desk: '0x' + 'c3'.repeat(20) } : t));
-  assert.equal(historyComplete(twin, 14n, A), false, 'a hand-over to another address than the deploy creates is not the console history');
+  assert.equal(historyComplete(twin, 13n, A), false, 'a hand-over to another address than the deploy creates is not the console history');
   assert.equal(historyComplete(h, null, A), false, 'an unknown nonce is not complete');
 });
 
@@ -257,10 +258,10 @@ test('a history out of order or with an unrecognised transaction fixes no role',
 // both sit after the deploy and its hand-over, so the desk checks cannot refuse them in place of the nonce check
 test('an equal count with a repeated or a skipped nonce is not complete', () => {
   const h = history();
-  const repeated = h.map((t) => (t.kind === 'bind' ? { ...t, nonce: 12n } : t));
-  assert.equal(historyComplete(repeated, 14n, A), false, 'a repeated nonce with an equal count is not complete');
-  const skipped = h.map((t) => (t.kind === 'bind' ? { ...t, nonce: 14n } : t));
-  assert.equal(historyComplete(skipped, 14n, A), false, 'a skipped nonce with an equal count is not complete');
+  const repeated = h.map((t) => (t.kind === 'bind' ? { ...t, nonce: 11n } : t));
+  assert.equal(historyComplete(repeated, 13n, A), false, 'a repeated nonce with an equal count is not complete');
+  const skipped = h.map((t) => (t.kind === 'bind' ? { ...t, nonce: 13n } : t));
+  assert.equal(historyComplete(skipped, 13n, A), false, 'a skipped nonce with an equal count is not complete');
 });
 
 test('a wallet cancel closes the history', () => {
@@ -289,7 +290,7 @@ test('an empty history on a fresh account is complete', () => {
   assert.deepEqual(rolesOf([], H, null), [], 'no tape-out, no role');
 });
 
-// the history with the opening of step 3 (place 2) or of step 6 (place 5) left out, or kept and marked failed
+// the history with the opening of step 3 (place 2) or of step 6 (place 4) left out, or kept and marked failed
 function withOpening(place, how) {
   const h = history();
   if (how === 'failed') return h.map((t, i) => (i === place ? { ...t, ok: false } : t));
@@ -306,25 +307,25 @@ const reports = (...ids) => (id) => ids.includes(id);
 // brief section 3 (round 5, row T3): an opening every answering node reports stands in for step 3 or step 6, whoever
 // paid for it, and an absent or failed opening never changes which circuit gets the desk role
 test('an absent or failed opening never changes the desk role', () => {
-  const own = historyRoles(history(), 14n, A);
+  const own = historyRoles(history(), 13n, A);
   assert.deepEqual([own.complete, own.desk, own.site], [true, DESK_ID, SITE_ID], 'the console history with its own openings');
-  for (const [place, id, step] of [[2, DESK_ID, 3], [5, SITE_ID, 6]]) {
+  for (const [place, id, step] of [[2, DESK_ID, 3], [4, SITE_ID, 6]]) {
     const absent = withOpening(place);
     const n = BigInt(absent.length);
     const H = historyRoles(absent, n, A, reports(id));
     assert.deepEqual([H.complete, H.desk, H.site], [true, DESK_ID, SITE_ID], `step ${step} opened by someone else: complete, desk and site circuits as with the own opening`);
     assert.deepEqual(rolesOf([DESK_ID, SITE_ID], H, null), [DESK_ID, SITE_ID], `step ${step} opened by someone else: the roles of the two tape-outs`);
     const failed = withOpening(place, 'failed');
-    const F2 = historyRoles(failed, 14n, A, reports(id));
+    const F2 = historyRoles(failed, 13n, A, reports(id));
     assert.deepEqual([F2.complete, F2.desk, F2.site], [true, DESK_ID, SITE_ID], `step ${step}: the own opening failed and someone else opened: the same roles`);
     assert.equal(historyComplete(absent, n, A), false, `step ${step} absent and no node reports the opening: an absent opening that no node reports stands in for nothing`);
-    assert.equal(historyComplete(failed, 14n, A), false, `step ${step} failed and no node reports the opening: an absent opening that no node reports stands in for nothing`);
+    assert.equal(historyComplete(failed, 13n, A), false, `step ${step} failed and no node reports the opening: an absent opening that no node reports stands in for nothing`);
   }
-  // one tape-out so far, the desk container opened by someone else, then the site purchase
+  // the purchase and the desk tape-out, the desk container opened by someone else, then the site tape-out
   const early = withOpening(2).slice(0, 3);
   const E = historyRoles(early, 3n, A, reports(DESK_ID));
-  assert.deepEqual([E.complete, E.desk], [true, DESK_ID], 'one tape-out, its opening by someone else, then the site purchase: the desk circuit is the tape-out');
-  assert.deepEqual(rolesOf([DESK_ID], E, null), [DESK_ID], 'the one tape-out gets the desk role');
+  assert.deepEqual([E.complete, E.desk, E.site], [true, DESK_ID, SITE_ID], 'the desk tape-out, its opening by someone else, then the site tape-out: the roles of the two tape-outs');
+  assert.deepEqual(rolesOf([DESK_ID], historyRoles(early.slice(0, 2), 2n, A), null), [DESK_ID], 'the one tape-out of a complete history gets the desk role');
   // an opening of the other circuit does not stand in, and then no circuit gets a role from the history
   const other = historyRoles(early, 3n, A, reports(SITE_ID));
   assert.equal(other.complete, false, 'an opening of another circuit does not stand in for step 3');
@@ -337,14 +338,13 @@ test('recognition is the same with a changed implementation pin', () => {
   const pins = (b) => ({ hubImplementation: '0x' + b.repeat(20), bindingImplementation: '0x' + b.repeat(20), registryImplementation: '0x' + b.repeat(20) });
   const F1 = { ...F, ...pins('c1') };
   const F2 = { ...F, ...pins('c2') };
-  const desk = createAddress(A, 7n);
+  const desk = createAddress(A, 6n);
   const ep = '0x' + 'e5'.repeat(32);
   const deploy = F.creationCode + deskArgs({ hub: HUB, owner: A, circuits: P, tokenId: DESK_ID, shareBps: 2000, minPostage: '500000000000000', rateInterval: 60, codeLength: 295, prefixLength: 242, prefix: F.codeRule.prefix });
   const steps = [
-    ['mint', tx(TR, callData('mint', 0n, 1n), 670000000000000n)],
+    ['mint', tx(TR, callData('mint', 0n, 2n), 680000000000000n)],
     ['tapeout', tx(P, callData('tapeout', NETLIST, 0n, 1n), 1300000000000000n)],
     ['open', tx(OP, callData('open', P, DESK_ID), 80000000000000000n)],
-    ['mint', tx(TR, callData('mint', 0n, 1n), 670000000000000n)],
     ['tapeout', tx(P, callData('tapeout', NETLIST, 0n, 1n), 1300000000000000n)],
     ['open', tx(OP, callData('open', P, SITE_ID), 80000000000000000n)],
     ['key', tx(HUB, callData('publishKey', P, SITE_ID, 1n, 0n, '0x' + '4b'.repeat(32), XLAYER_CHAIN_BIT))],
@@ -368,4 +368,36 @@ test('recognition is the same with a changed implementation pin', () => {
     seen.push({ ...c1, ...tid, ok: true, nonce: BigInt(seen.length) });
   }
   assert.equal(historyComplete(seen, BigInt(seen.length), A), true, 'the recognised session 1 steps make a complete history');
+});
+
+// ------------------------------------------------------------------ round 6: one purchase in step 1, withdrawals by share
+
+// T11: step 1 buys both NAND transistors in one call, so the supply cap is checked once, before any spend; the units
+// are kept, a purchase of one is still recognised (an older session shape, locked with its reason in the console), and
+// the history holds one purchase before the two tape-outs
+test('step 1 buys both NAND transistors in one purchase', () => {
+  const two = classifyTx(tx(TR, callData('mint', 0n, 2n), 680000000000000n), F);
+  assert.deepEqual(two && [two.kind, two.units], ['mint', 2n], 'a purchase of 2 NAND transistors is step 1 with its 2 units');
+  const one = classifyTx(tx(TR, callData('mint', 0n, 1n), 670000000000000n), F);
+  assert.deepEqual(one && [one.kind, one.units], ['mint', 1n], 'a purchase of 1 is recognised with its unit');
+  assert.equal(classifyTx(tx(TR, callData('mint', 0n, 3n), 690000000000000n), F), null, 'a purchase of 3 is not a console step');
+  assert.equal(classifyTx(tx(TR, callData('mint', 1n, 2n), 680000000000000n), F), null, 'a purchase of another transistor id is not');
+  assert.equal(classifyTx(tx(OP, callData('mint', 0n, 2n), 680000000000000n), F), null, 'a purchase from another contract is not');
+  const h = history();
+  assert.equal(h.filter((t) => t.kind === 'mint').length, 1, 'the history fixture holds one purchase');
+  const perCircuit = [{ kind: 'mint', ok: true, nonce: 0n, units: 1n }, { kind: 'tapeout', ok: true, nonce: 1n, tid: DESK_ID }, { kind: 'open', ok: true, nonce: 2n, tid: DESK_ID }, { kind: 'mint', ok: true, nonce: 3n, units: 1n }];
+  assert.equal(historyComplete(perCircuit, 4n, A), false, 'a second purchase after step 3 is not in this build order');
+});
+
+// T13: any number of withdrawals after step 12, in any order with session 2, each to the desk of the history
+test('withdrawals after step 12 come in any number and any order', () => {
+  const h = history();
+  const desk = h.find((t) => t.kind === 'handover').desk;
+  const more = [['withdraw-desk'], ['file'], ['withdraw-site'], ['withdraw-desk'], ['bind', SITE_ID], ['withdraw-site']].map(([kind, tid], i) => ({
+    kind, ok: true, nonce: BigInt(h.length + i), ...(tid === undefined ? {} : { tid }), ...(kind.startsWith('withdraw') ? { to: desk } : {}),
+  }));
+  const all = [...h, ...more];
+  assert.equal(historyComplete(all, BigInt(all.length), A), true, 'withdrawals after step 12 in any number and any order are the console history');
+  const elsewhere = all.map((t, i) => (i === all.length - 1 ? { ...t, to: '0x' + 'c3'.repeat(20) } : t));
+  assert.equal(historyComplete(elsewhere, BigInt(all.length), A), false, 'a withdrawal from another desk is not');
 });

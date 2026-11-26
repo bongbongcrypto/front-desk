@@ -4,7 +4,7 @@ name: console
 # code come first, so a cheap failure ends the job before the toolchain and the fork. Then forge build, the Session1
 # rehearsal at the pinned block (writes k1/out/session1.json), the cross-check against forge and cast, the console
 # build, the mutant builds, and the console journey in headless Chrome on an anvil fork of X Layer mainnet with a
-# throwaway owner account funded with exactly 0.35 OKB: session 1 (14 console transactions, the visitor note from the
+# throwaway owner account funded with exactly 0.35 OKB: session 1 (13 console transactions, the visitor note from the
 # harness, every red probe with its mutant), then session 2 (gateway name, page published and replaced). $0: the fork
 # lives in the job, anvil impersonates accounts that have no key, nothing is sent to the chain.
 
@@ -36,7 +36,7 @@ jobs:
   console:
     name: owner console on an X Layer fork
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       RPC: https://rpc.xlayer.tech
       FORK_BLOCK: '76800000'

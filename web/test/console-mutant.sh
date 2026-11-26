@@ -56,7 +56,7 @@ build() {
 
 build balance fee-one-wei-over \
   '  if (drop !== exp.drop) { // guard: the balance equation' '  if (false) { // mutant: the balance equation taken out'
-build sim sim-refused \
+build sim sim-refused,t11-before \
   "    await rpc.call('eth_call', [txFor(draft, snap, false), 'latest']); // guard: the call is checked with eth_call before the wallet" '    // mutant: no eth_call before the wallet'
 build readback ctor-swap \
   '  if (bad.length) { // guard: read-back' '  if (false) { // mutant: read-back taken out'
@@ -78,7 +78,7 @@ build disagree-silent node-disagree-silent \
   'if (!differs.length) continue;' 'continue;'
 build zero node-all-silent \
   'if (confirmed === 0) {' 'if (false) {'
-build silent-blocks node-one-silent \
+build silent-blocks node-one-silent,share-silent \
   'silent.push(node.host);' "throw new Stop('node-unconfirmed', 'mutant: a node that does not answer blocks the step');"
 # review round 1: C3 NAND id, C6 connect lock, C7 storage failure, C2 polled receipt, C1 saved receipts, C5 funded
 # visitor
@@ -146,14 +146,14 @@ build kept-nonce cancel-exit \
   'try { saveHash(hash, cv.accountNonce); }' 'try { saveHash(hash); }'
 # round 5: T1 and T2 the counts with a complete history (both ways), T3 an opening by anyone in the verified steps and
 # in the history, F3 a null deploy body read as a node that did not answer
-build count-always nand-sent-before-1,nand-sent-between-3-4,circuit-sent-in \
+build count-always nand-sent-before-1,nand-sent-between-3-4,circuit-sent-in,nand-cleared-after-5 \
   '  if (complete) return null; // guard: a token the complete history does not explain' '  // mutant: the counts lock with a complete history too; was: a token the complete history does not explain'
 build count-never foreign-nand-cleared,storage-cleared-counts,recover-after-6-counts \
   '  if (complete) return null; // guard: a token the complete history does not explain' '  return null; // mutant: the counts never lock; was: a token the complete history does not explain'
 build open-verified stranger-opens-desk \
   "(okTxs('open').some((t) => t.tid === id) || opened(id) === true)" "okTxs('open').some((t) => t.tid === id)"
 build open-history stranger-opens-site \
-  "if ((p === 2 || p === 5) && t.kind !== 'open' && opened(p === 2 ? d : s) === true) p++;" '// mutant: no opening by anyone stands in (history)' \
+  "if ((p === 2 || p === 4) && t.kind !== 'open' && opened(p === 2 ? d : s) === true) p++;" '// mutant: no opening by anyone stands in (history)' \
   web/src/console-recognise.js
 build body-null deploy-body-null \
   "throw new Error('this node answers null for the body of the sent deploy'); // guard: a null deploy body is a disagreement" "throw new RpcError(0, 'mutant: a null deploy body read as a node that did not answer');"
@@ -165,6 +165,21 @@ build null-silent receipt-null-silent,deploy-null-silent \
   'if (seenNull && (e instanceof RpcDownError || e instanceof RpcError)) return new Error(' 'if (false) return new Error('
 build saved-body saved-body-silent \
   '  if (tx === null || tx === undefined) return savedKey(tx, null); // guard: a null saved body is a disagreement before its receipt is asked' '  // mutant: the receipt is asked after a null body'
+# round 6: T11 both NAND transistors in step 1 (the per-circuit purchase back; the count by purchase transactions), T13
+# the withdrawal rows by share (done from the saved withdrawal alone; the share from one host; a share the nodes
+# disagreed on in the click's refresh; session 2 waiting on the withdrawal rows)
+build per-circuit t11-after \
+  'const units = desk ? 2n : 0n; // guard: step 1 buys both NAND transistors and step 4 buys none' 'const units = 1n; // mutant: one NAND transistor per circuit, step 4 buys again'
+build units units-decide \
+  "const bought = okTxs('mint').reduce((a, t) => a + t.units, 0n); // guard: units bought, not purchase transactions" "const bought = BigInt(okTxs('mint').length); // mutant: purchase transactions, not units"
+build share-first t13-tokens \
+  "if (sh.value > 0n) return st('ready'" "if (okTxs(id).some((t) => t.to === S.desk)) return st('done', 'Withdrawn.', 0n); if (sh.value > 0n) return st('ready'"
+build share-nodes share-disagree \
+  "const { values } = await onNodes([['share', read]], null); // guard: the share is read on every node" 'const values = { share: await read(rpc) }; // mutant: the share from one host'
+build share-split share-null-silent \
+  "if (sh && sh.split) throw new Stop('node-disagrees'" "if (false) throw new Stop('node-disagrees'"
+build later-wait later-free \
+  "for (const id of ['withdraw-site', 'withdraw-desk', 'bind', 'file']) PRE[id] = CORE;" "for (const id of ['withdraw-site', 'withdraw-desk']) PRE[id] = CORE; for (const id of ['bind', 'file']) PRE[id] = [...CORE, 'withdraw-site', 'withdraw-desk']; // mutant"
 note "console mutants: $BUILT built into $DIR"
 
 # unit ID FILE TEST OLD NEW SAYS: one guard taken out of FILE; the unit test named TEST must fail with SAYS

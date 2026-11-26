@@ -218,6 +218,10 @@ contract Session1ForkTest is Test {
         vm.serializeUint(ledger, "gasAllowed", gasTotal);
         vm.serializeUint(ledger, "deployGasAllowed", deployGasAllowed);
         vm.serializeUint(ledger, "gasCostCeilingWei", gasCost);
+        // the two parts of transistorCostWei, for the console journey: its step 1 buys both NAND transistors in one
+        // call, 2 x mintPriceWei + protocolFeeWei (round 6); this rehearsal keeps one purchase per circuit
+        vm.serializeUint(ledger, "mintPriceWei", tr.mintPrice());
+        vm.serializeUint(ledger, "protocolFeeWei", tr.protocolFee());
         string memory json = vm.serializeUint(ledger, "totalToFundWei", feesPaid + gasCost + 2 * POSTAGE);
         vm.writeJson(json, "k1/out/session1.json");
     }
