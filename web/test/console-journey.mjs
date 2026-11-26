@@ -1392,6 +1392,83 @@ Object.assign(PROBES, {
     },
   },
 });
+// ---- round 5 Codex pass (G1, G2): soft probes, each inside its own snapshot. The lying node is xlayerrpc.okx.com and
+// rpc.xlayer.tech answers honestly; the liar answers once and then does not answer, so silence cannot give the credit
+// xlayerrpc.okx.com answers null once for `method` on the transaction this click sends, then refuses every later ask
+async function nullThenRefused(method, before, click) {
+  const st = { nulls: 0, refused: 0 };
+  const fresh = (req) => typeof req?.params?.[0] === 'string' && !before.includes(lower(req.params[0]));
+  net.down = (m, req, h) => (h === OKX && m === method && st.nulls > 0 && fresh(req) ? (st.refused++, 'refused') : null);
+  net.edit = (m, req, json, h) => {
+    if (h !== OKX || m !== method || st.nulls > 0 || !json || !json.result || !fresh(req)) return null;
+    st.nulls++;
+    return { ...json, result: null };
+  };
+  const out = await click();
+  return `${out}; null ${st.nulls}, refused ${st.refused}`;
+}
+Object.assign(PROBES, {
+  'opening-split': {
+    // G1: after step 2, in the click's refresh xlayerrpc.okx.com answers that the desk container is opened while
+    // rpc.xlayer.tech answers that it is not; every later opening read to xlayerrpc.okx.com is refused, so at the send
+    // it does not answer. One node lied while the other answered, so the step stops (bar line 2): every step is locked
+    // and the wallet is asked for nothing. The mutant takes the lock out, and the opening is asked for
+    soft: true, mutant: 'opened-split',
+    caught: /^ended in rejected; eth_sendTransaction was requested; .*; forged 1, refused [1-9]\d*$/,
+    pass: /^ended in locked; eth_sendTransaction was not requested; The nodes disagree on whether the container of circuit #\d+ is opened \(xlayerrpc\.okx\.com reports opened true, not what the other reads gave\), so every step is locked\. Read the chain again\.; forged 1, refused \d+$/,
+    run: async () => {
+      const [deskId] = await ownTapeIds();
+      const data = lower(callData('isOpened', P, deskId));
+      const OPENER = lower(CFG.opener);
+      const st = { forged: 0, refused: 0 };
+      net.down = (m, req, h) => (h === OKX && st.forged > 0 && isCall(req, data, OPENER) ? (st.refused++, 'refused') : null);
+      net.edit = (m, req, json, h) => {
+        if (h !== OKX || st.forged > 0 || !isCall(req, data, OPENER) || !json || !json.result) return null;
+        st.forged++;
+        return { ...json, result: '0x' + abi.word(1n) };
+      };
+      await reject();
+      const out = await clickStep('desk-open', true);
+      return `${out}; forged ${st.forged}, refused ${st.refused}`;
+    },
+  },
+  'receipt-null-silent': {
+    // G2: xlayerrpc.okx.com answers null for the receipt of the tape-out this click sends, then does not answer when it
+    // is asked again. The null was an answer, so the node still disagrees and the step stops (bar line 2). The mutant
+    // reads the null and then the silence as a node that did not answer
+    soft: true, mutant: 'null-silent',
+    caught: /^ended in done; eth_sendTransaction was requested; Circuit #\d+\. Checked on 1 of 2 nodes; xlayerrpc\.okx\.com did not answer\..*; null 1, refused [1-9]\d*$/,
+    pass: /^ended in node-disagrees; eth_sendTransaction was requested; xlayerrpc\.okx\.com reports an answer that could not be read \(this node answered null for the receipt of the sent transaction, then did not answer\), not what the other reads gave\. Transaction 0x[0-9a-f]{64} was sent and its hash is saved\..*; null 1, refused [1-9]\d*$/,
+    run: async () => nullThenRefused('eth_getTransactionReceipt', await hashes(), () => clickStep('desk-tapeout')),
+  },
+  'deploy-null-silent': {
+    // G2: xlayerrpc.okx.com answers null for the body of the deploy this click sends, then does not answer when it is
+    // asked again; the step stops (bar line 2). The mutant reads the null and then the silence as a node that did not
+    // answer, and the desk is verified on rpc.xlayer.tech alone
+    soft: true, mutant: 'null-silent',
+    caught: /^ended in done; eth_sendTransaction was requested; Desk 0x[0-9a-f]{40}, read back as deployed\. Checked on 1 of 2 nodes; xlayerrpc\.okx\.com did not answer\..*; null 1, refused [1-9]\d*$/,
+    pass: /^ended in node-disagrees; eth_sendTransaction was requested; xlayerrpc\.okx\.com reports an answer that could not be read \(this node answered null for the body of the sent deploy, then did not answer\), not what the other reads gave\. Transaction 0x[0-9a-f]{64} was sent and its hash is saved\..*; null 1, refused [1-9]\d*$/,
+    run: async () => nullThenRefused('eth_getTransactionByHash', await hashes(), () => clickStep('deploy')),
+  },
+  'saved-body-silent': {
+    // G2: after step 8, on the reload xlayerrpc.okx.com answers null for the body of the saved deploy and does not answer
+    // for its receipt. The null body is an answer, so the saved transactions are not confirmed on every node and every
+    // step is locked; the hand-over is clicked. The mutant asks for the receipt after the null body, so the node reads
+    // as one that did not answer and rpc.xlayer.tech alone confirms the saved transactions
+    soft: true, mutant: 'saved-body',
+    caught: /^handover: ended in rejected; eth_sendTransaction was requested; /,
+    pass: /^handover: ended in locked; eth_sendTransaction was not requested; The saved transactions could not be confirmed on every node \(xlayerrpc\.okx\.com reports an answer that could not be read \(this node answers null for this saved transaction or its receipt\)/,
+    run: async (mutant, url) => {
+      const dep = (await sessionTxs()).find((t) => t.to === null);
+      const isDep = (req) => typeof req?.params?.[0] === 'string' && lower(req.params[0]) === dep.hash;
+      net.down = (m, req, h) => (h === OKX && m === 'eth_getTransactionReceipt' && isDep(req) ? 'refused' : null);
+      net.edit = (m, req, json, h) => (h === OKX && m === 'eth_getTransactionByHash' && isDep(req) && json && 'result' in json ? { ...json, result: null } : null);
+      await open(url);
+      await reject();
+      return `handover: ${await clickStep('handover', true)}`;
+    },
+  },
+});
 // the impersonation is node state, not chain state; it is set again after every revert in case a revert drops it
 const reimpersonate = async () => {
   for (const a of [OWNER, VISITOR]) await anvil('anvil_impersonateAccount', [a]);
@@ -1499,6 +1576,7 @@ await probe('foreign-nand-cleared'); // round 5: storage cleared and a NAND sent
 await probe('sim-refused');
 await probe('receipt-forged-once');
 await probe('receipt-null-fresh');
+await probe('receipt-null-silent'); // round 5 G2: a null fresh receipt, then no answer
 // round 4: a node disagreement after a send says the transaction was sent and its hash is saved, never "nothing was sent"
 await check('after a send, a node disagreement says the transaction was sent', async () => {
   const e = probeLog.find((x) => x.probe === 'receipt-null-fresh');
@@ -1516,6 +1594,7 @@ await probe('gate-facts-one-host');
 await probe('wallet-account-changed');
 await probe('wallet-chain-changed');
 await probe('stranger-opens-desk'); // round 5 T3: the desk container opened by another account
+await probe('opening-split'); // round 5 G1: the nodes disagree on the desk opening in the refresh
 await doStep('desk-open');
 await probe('second-click-open');
 await probe('cancel-exit'); // round 4: a stuck step 4, a wallet cancel at its nonce, the cancel pasted, step 4 sent
@@ -1531,6 +1610,7 @@ await doStep('site-key');
 // step 8
 await probe('ctor-swap');
 await probe('deploy-body-null'); // round 5 F3: a null deploy body after the retry
+await probe('deploy-null-silent'); // round 5 G2: a null deploy body, then no answer
 await doStep('deploy');
 // round 3: the hand-over tie checked on the journey's own deploy
 await check('deploy address: receipt, console address function and cast compute-address agree', async () => {
@@ -1546,6 +1626,7 @@ await check('deploy address: receipt, console address function and cast compute-
 });
 await probe('deploy-receipt-forged');
 await probe('deploy-receipt-null');
+await probe('saved-body-silent'); // round 5 G2: a null saved body, then no answer for its receipt
 await probe('desk-readback-disagrees');
 await probe('desk-twin-silent');
 await doStep('handover');

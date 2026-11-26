@@ -157,6 +157,14 @@ build open-history stranger-opens-site \
   web/src/console-recognise.js
 build body-null deploy-body-null \
   "throw new Error('this node answers null for the body of the sent deploy'); // guard: a null deploy body is a disagreement" "throw new RpcError(0, 'mutant: a null deploy body read as a node that did not answer');"
+# round 5 Codex pass: G1 an opening the nodes disagree on in the refresh, G2 a null answer then no answer read as a
+# node that did not answer (the bounded retries after a send, and a saved body before its receipt)
+build opened-split opening-split \
+  '  if (c.openedSplit) return' '  if (false) return'
+build null-silent receipt-null-silent,deploy-null-silent \
+  'if (seenNull && (e instanceof RpcDownError || e instanceof RpcError)) return new Error(' 'if (false) return new Error('
+build saved-body saved-body-silent \
+  '  if (tx === null || tx === undefined) return savedKey(tx, null); // guard: a null saved body is a disagreement before its receipt is asked' '  // mutant: the receipt is asked after a null body'
 note "console mutants: $BUILT built into $DIR"
 
 # unit ID FILE TEST OLD NEW SAYS: one guard taken out of FILE; the unit test named TEST must fail with SAYS

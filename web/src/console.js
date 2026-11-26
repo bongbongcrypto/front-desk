@@ -220,8 +220,11 @@ function savedKey(tx, r) {
   const body = { hash: lower(tx.hash), from: lower(tx.from), to: tx.to ? lower(tx.to) : null, value: lower(tx.value), nonce: lower(tx.nonce), input: keccakHex(bytesOf(input)) };
   return JSON.stringify({ body, receipt: receiptKey(r) });
 }
+// a null body is checked before the receipt is asked: a node that answers null and then does not answer the receipt
+// read still answered null, so it disagrees and is never read as silent (bar line 2, round 5 G2)
 const savedKeyOn = (h) => async (n) => {
   const tx = await n.call('eth_getTransactionByHash', [h]);
+  if (tx === null || tx === undefined) return savedKey(tx, null); // guard: a null saved body is a disagreement before its receipt is asked
   const r = await n.call('eth_getTransactionReceipt', [h]);
   return savedKey(tx, r);
 };
@@ -387,14 +390,17 @@ async function refresh() {
     }
     // openings by anyone (brief section 3, round 5): the container of each tape-out circuit of this account, read on
     // every answering node; an opening every answering node reports stands in for step 3 or step 6, whoever paid for
-    // it. A disagreement or no answer leaves it unknown, and an unknown opening stands in for nothing
+    // it. Nodes that disagree on an opening lock every step until it is read again (holdingsLock, bar line 2, round 5
+    // G1); no answer leaves it unknown, and an unknown opening stands in for nothing
     c.openedAll = {};
+    c.openedSplit = null;
     for (const id of S.tapeIds.slice(0, 2)) {
       try {
         const { values } = await onNodes([['opened', rBool(CFG.opener, callData('isOpened', P, id))]], null);
         c.openedAll[id] = values.opened === 'true';
-      } catch {
+      } catch (e) {
         c.unknown++;
+        if (e instanceof Stop && e.state === 'node-disagrees' && !c.openedSplit) c.openedSplit = { id, text: String(e.fact || msgOf(e)).slice(0, 300) };
       }
     }
     const R = recovery(c); // guard: recovery
@@ -448,6 +454,7 @@ function holdingsLock(c, complete) {
   if (c.nonce === null || c.circuitsHeld === null || c.nand === null || c.holders.some((h) => h === null)) {
     return 'The transactions, circuits and transistors of this account could not be read, so every step is locked. Read the chain again.';
   }
+  if (c.openedSplit) return `The nodes disagree on whether the container of circuit #${c.openedSplit.id} is opened (${c.openedSplit.text}), so every step is locked. Read the chain again.`; // guard: an opening the nodes disagree on locks every step
   if (complete) return null; // guard: a token the complete history does not explain is someone else's and locks nothing
   const explained = c.holders.filter((h) => h === S.account).length;
   if (c.circuitsHeld > BigInt(explained)) {
@@ -867,9 +874,16 @@ async function planFor(id, snap) {
         // again for a bounded time (15 times 2 seconds, as the fresh receipt); a node that still answers null names no
         // such transaction, which disagrees with the node that gave it (bar line 2: a null is an answer, round 5 F3)
         verifyReads: (bn, hash) => [['txNonce', async (r) => {
+          let seen = false;
           for (let i = 0; i < 15; i++) {
-            const t = await r.call('eth_getTransactionByHash', [hash]);
+            let t;
+            try {
+              t = await r.call('eth_getTransactionByHash', [hash]);
+            } catch (e) {
+              throw nullThenSilent(seen, e, 'the body of the sent deploy');
+            }
             if (t !== null && t !== undefined) return hexQty(t.nonce).toString();
+            seen = true;
             await sleep(2000);
           }
           throw new Error('this node answers null for the body of the sent deploy'); // guard: a null deploy body is a disagreement
@@ -1266,13 +1280,26 @@ function receiptKey(r) {
   pick.logs = keccakHex(utf8(JSON.stringify(logs)));
   return JSON.stringify(pick);
 }
+// in a bounded retry, a node that answered null and then does not answer at all is not silent: its null was an
+// answer, so it still disagrees with the node that names the transaction (bar line 2, round 5 G2)
+function nullThenSilent(seenNull, e, what) {
+  if (seenNull && (e instanceof RpcDownError || e instanceof RpcError)) return new Error(`this node answered null for ${what}, then did not answer`); // guard: a null then no answer is a disagreement
+  return e;
+}
 // the receipt of the transaction just sent, on one node: a node without it yet is asked again for a bounded time
 // (15 times 2 seconds); a node that still answers null names no mined transaction, which disagrees with the node that
 // gave the receipt (brief section 3, bar line 2: a null is an answer), so the other node alone never verifies the step
 const freshReceipt = (hash) => async (r) => {
+  let seen = false;
   for (let i = 0; i < 15; i++) {
-    const rc = await r.call('eth_getTransactionReceipt', [hash]);
+    let rc;
+    try {
+      rc = await r.call('eth_getTransactionReceipt', [hash]);
+    } catch (e) {
+      throw nullThenSilent(seen, e, 'the receipt of the sent transaction');
+    }
     if (rc !== null && rc !== undefined) return receiptKey(rc);
+    seen = true;
     await sleep(2000);
   }
   throw new Error('this node answers null for the receipt of the sent transaction'); // guard: a null fresh receipt is a disagreement
