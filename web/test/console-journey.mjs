@@ -714,7 +714,9 @@ const PROBES = {
     },
   },
   'ctor-swap': {
-    mutant: 'readback', caught: /^ended in done; eth_sendTransaction was requested; .*hand-over enabled yes$/,
+    // round 3: recognition compares the ten constructor words, so after the send the swapped deploy's saved hash no
+    // longer classifies and its unknown-hash block disables the hand-over too; the red is the deploy taken as done
+    mutant: 'readback', caught: /^ended in done; eth_sendTransaction was requested; Desk 0x[0-9a-f]{40}, read back as deployed\..*; hand-over enabled (yes|no)$/,
     pass: /^ended in readback-failed; eth_sendTransaction was requested; The desk at 0x[0-9a-f]{40} does not read back as deployed: deskShareBps is 60, not 2000; rateInterval is 2000, not 60.*hand-over enabled no$/,
     run: async (mutant) => {
       await ev(`window.__fdSwapCtor = true; true`);
