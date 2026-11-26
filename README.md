@@ -20,8 +20,8 @@ withdrawn by pull. Full rules and every refusal: [SPEC.md](SPEC.md).
 | `web/seal.js` | browser sealing (X25519, HKDF-SHA256, XChaCha20-Poly1305), TAP-10 v2 payloads |
 | `web/src/` | the note page (`index.html`, `app.js`): seal a note in the browser, check it with the desk, send it from the visitor's wallet, show the receipt and the digest the hub stored; the demo inbox opens desk notes when the page has a demo key |
 | `web/src/checker.html`, `web/src/checker.js` | the site checker: reads a site name on X Layer, shows what the site still needs, and lets the holder switch the desk on from their own wallet |
-| `web/src/console.html`, `web/src/console.js`, `web/src/console-abi.js`, `web/src/console-recognise.js` | the owner console (not deployed yet): the owner's session steps on X Layer, one click and one wallet signature each. Session 1 has 15 rows and 13 sends: both NAND transistors bought in one purchase (row 4 reads that purchase and sends nothing), two circuits taped out and opened, the site key, the desk deployed and read back, the hand-over, the switch-on, the consent message, the visitor's postage, and the two withdrawals of the site and desk shares; row 13 is the visitor's note, sent from the note page by the visitor account written in the console, which step 12 funds. Session 2 binds the gateway name and publishes the site files. Before each send it reads the fee and the state on both X Layer nodes (nodes that answer must agree, a silent node does not block, and nothing is sent when no node answers), checks the call with `eth_call`, and refuses a plan over the 0.35 OKB cap; after the send it compares the balance change with the receipt and never resends. The browser keeps transaction hashes and nothing else. `web/build.mjs --page console` builds it into one self-contained file, `web/dist/console.html`, with its code and configuration inside; it is to be served from the project's own pages, never through the DeWEB gateway and never on chain |
-| `web/build.mjs` | builds each page into one self-contained HTML file (same inputs, same bytes), prints its size and sha256, and refuses a config without a pinned site endpoint or with a link that is not https |
+| `web/src/console.html`, `web/src/console.js`, `web/src/console-abi.js`, `web/src/console-recognise.js` | the owner console (not deployed yet): the owner's session steps on X Layer, one click and one wallet signature per transaction (the file step takes one click per 24,000-byte chunk). Session 1 has 15 rows and 13 sends: both NAND transistors bought in one purchase (row 4 reads that purchase and sends nothing), two circuits taped out and opened, the site key, the desk deployed and read back, the hand-over, the switch-on, the consent message, three postages at the site's floor for the visitor, and the two withdrawals of the site and desk shares; row 13 is the visitor's note, sent from the note page by the visitor account written in the console, which step 12 funds. Session 2 binds the gateway name and publishes the site files. Before each send it reads the fee and the state on both X Layer nodes (nodes that answer must agree, a silent node does not block, and nothing is sent when no node answers), checks the call with `eth_call`, and refuses a send when the planned spend from that step on is over the 0.35 OKB cap (the cap check uses one node's gas price and balance); after the send it compares the balance change with the receipt and never resends. The browser keeps the transaction hashes, the nonce of each and the hashes set aside after a cancel: public facts, nothing secret. `web/build.mjs --page console` builds it into one self-contained file, `web/dist/console.html`, with its code and configuration inside; it is to be served from the project's own pages, never through the DeWEB gateway and never on chain |
+| `web/build.mjs` | builds each page into one self-contained HTML file (same inputs, same bytes), prints its size and sha256, and refuses a page config whose site is set without a site endpoint, or with a link that is not https |
 | `k1/` | the fork check: seal with `web/seal.js`, deliver through the desk on a fork, open with the TapeKit reference module |
 | `ci/setup.sh` | pinned toolchain, every download checked against its publisher's sha256 |
 | `ci/check-deploy-inputs.sh`, `ci/mutants.py`, `ci/k1-removal.sh` | deploy input checks (checksummed addresses); the removal tests of the unit suite and of K1 |
@@ -31,8 +31,9 @@ withdrawn by pull. Full rules and every refusal: [SPEC.md](SPEC.md).
 The TapeSend hub on X Layer was upgraded on 2026-11-18. The TapeKit reference reader (`apps/tapesend`, main `ebf861b`)
 still pins the old hub implementation for chain 196, so it hides X Layer messages and does not unlock the key there.
 The community readers we checked on 2026-11-25 pin the same implementation. Until they add the new one, a note sent
-through the desk sits in the site's TapeSend inbox on chain, but no known reader lists it. The note page opens desk
-notes itself with the pinned reference module `send/module`, and CI opens every test note with the same module.
+through the desk sits in the site's TapeSend inbox on chain, but no known outside reader lists it. The note page's
+demo inbox opens desk notes itself with the page's own module, `web/seal.js`, which CI checks byte for byte against
+the pinned reference module `send/module`; K1 and the page journey open their test notes with the reference module.
 
 ## Checks
 
@@ -59,9 +60,11 @@ notes itself with the pinned reference module `send/module`, and CI opens every 
   chosen set, not every guard), two take out checks that back each other up (three network checks, two account
   checks), and two change the test or the fork start instead of the page. The probe or unit test named for each must
   fail with its own message. Last, the journey must fail on the inbox check with the desk's `hub.send` taken out.
-  Every value a send depends on (site key and floor, whether the site is on, the desk endpoint, the hub implementation)
-  is read from both X Layer nodes; nodes that answer must agree, a silent node does not block, and nothing is sent when
-  no node answers. Both nodes are run by OKX.
+  Before a note is sent, the note page reads the hub implementation, whether the desk accepts the site (with the
+  site's key and floor) and the desk endpoint on both X Layer nodes (`rpc.xlayer.tech` and `xlayerrpc.okx.com`, from
+  `web/site.config.json`); nodes that answer must agree, a silent node does not block, and nothing is sent when no node
+  answers. The gas estimate comes from one node. The site checker reads the site through one node and simulates the
+  switch-on on every node.
 - `console` (pushes to `feat/console` that change the console, the page code, the contracts or `ci/`, or on demand):
   parse checks, the console unit tests (helpers, the l1 fee term with a fake receipt, the recognition rules, the desk
   address, the copy rules), the note page and the site checker built byte-identical to the merged page build, the
@@ -69,9 +72,10 @@ notes itself with the pinned reference module `send/module`, and CI opens every 
   against `forge inspect` and `cast compute-address`, and the console built twice with the same bytes. Then the console
   journey runs in headless Chrome on an anvil fork of X Layer mainnet, with a test wallet on a throwaway owner account
   funded with exactly 0.35 OKB: session 1 (the 13 console sends, and the visitor's note sent by the harness) and
-  session 2 (the gateway name, the built page published and then replaced, each read back with the build's sha256).
-  Each mutant in `web/test/console-mutant.sh` takes out one console guard and runs before the real console at its
-  probe's point on the fork; the probe named for it must fail with its own message, and the real console must pass
+  session 2 (the gateway name, checked live, and the built page published and then replaced, each read back with the
+  build's sha256). Each mutant in `web/test/console-mutant.sh` changes one console decision (most take out a guard;
+  some add a stop, a lock or a wait the console must not have) and runs before the real console at its probe's point
+  on the fork; the probe named for it must fail with its own message, and the real console must pass
   it. The unit mutants do the same for the unit tests. The DOM snapshot of every screenshot must be script-free.
 - `deploy-desk`: manual mainnet deployment, never run automatically.
 
