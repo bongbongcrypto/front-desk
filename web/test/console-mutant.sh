@@ -134,6 +134,13 @@ build fund-recipient fund-elsewhere \
   web/src/console-recognise.js
 build desk-tie desk-twin-silent \
   "typeof nonce === 'bigint' && lower(address) === createAddress(account, nonce)" 'true'
+# review round 3 Codex pass: E3 a null receipt right after a send read as a node that did not answer, E1 the kept nonce
+# of a saved hash changed by a pending body from one host
+build fresh-null receipt-null-fresh \
+  "throw new Error('this node answers null for the receipt of the sent transaction'); // guard: a null fresh receipt is a disagreement" "throw new RpcError(0, 'mutant: a null fresh receipt read as a node that did not answer');"
+build pending-nonce pending-nonce-forged \
+  '      // guard: the kept nonce stays the one every node confirmed at the send or the paste; a pending body one host gave never changes it' \
+  '      try { const n = hexQty(tx.nonce).toString(); if (savedNonces()[h] !== n) saveHash(h, n); } catch {} // mutant'
 note "console mutants: $BUILT built into $DIR"
 
 # unit ID FILE TEST OLD NEW SAYS: one guard taken out of FILE; the unit test named TEST must fail with SAYS

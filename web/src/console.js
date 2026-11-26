@@ -156,7 +156,8 @@ function savedHashes() {
 }
 // the nonce kept next to each saved hash (public facts, nothing secret): the account nonce every answering node
 // confirmed just before the send, which is the nonce the wallet uses while the owner keeps to one console tab and sends
-// nothing else (brief section 9 item 4), then the nonce of the body once a node shows it
+// nothing else (brief section 9 item 4), or the nonce of a pasted body confirmed on every node. A pending body read
+// from one host never changes it (review round 3, E1): a lower nonce would set a hash aside while it can still be mined
 const nonceKey = () => `${storeKey()}/nonces`;
 const asideKey = () => `${storeKey()}/set-aside`;
 function savedNonces() {
@@ -242,13 +243,10 @@ async function loadSaved() {
     }
     const r = tx.blockNumber ? await rpc.call('eth_getTransactionReceipt', [h]) : null;
     if (!r || !r.blockNumber) {
-      // a pending hash blocks every send, whatever it is; its kind is shown and decides nothing. Its nonce is kept.
+      // a pending hash blocks every send, whatever it is; its kind is shown and decides nothing
       const c = classify(tx);
       pending.push({ hash: h, kind: c ? c.kind : 'unknown' });
-      try {
-        const n = hexQty(tx.nonce).toString();
-        if (savedNonces()[h] !== n) saveHash(h, n);
-      } catch {}
+      // guard: the kept nonce stays the one every node confirmed at the send or the paste; a pending body one host gave never changes it
       continue;
     }
     if (lower(r.transactionHash) !== h || lower(r.from) !== S.account) {
@@ -1213,8 +1211,7 @@ async function waitForReceipt(hash) {
   return null;
 }
 
-// the receipt fields the checks use, in one string so the nodes can be compared; a node without the receipt yet has
-// not answered
+// the receipt fields the checks use, in one string so the nodes can be compared; the callers handle a null receipt
 function receiptKey(r) {
   if (r === null) throw new RpcError(0, 'no receipt yet');
   if (typeof r !== 'object' || !r.blockNumber) throw new Error('receipt answer is not a receipt');
@@ -1226,6 +1223,17 @@ function receiptKey(r) {
   pick.logs = keccakHex(utf8(JSON.stringify(logs)));
   return JSON.stringify(pick);
 }
+// the receipt of the transaction just sent, on one node: a node without it yet is asked again for a bounded time
+// (15 times 2 seconds); a node that still answers null names no mined transaction, which disagrees with the node that
+// gave the receipt (brief section 3, bar line 2: a null is an answer), so the other node alone never verifies the step
+const freshReceipt = (hash) => async (r) => {
+  for (let i = 0; i < 15; i++) {
+    const rc = await r.call('eth_getTransactionReceipt', [hash]);
+    if (rc !== null && rc !== undefined) return receiptKey(rc);
+    await sleep(2000);
+  }
+  throw new Error('this node answers null for the receipt of the sent transaction'); // guard: a null fresh receipt is a disagreement
+};
 
 // The account facts the recovery gate was decided on (nonce, circuits held, NAND held, the holder of each tape-out
 // circuit), read on every node with the values of this click's refresh as the expected answers: a gate opened by one
@@ -1302,7 +1310,7 @@ async function verify(plan, tx, cv, hash, receipt, snap) {
   const bn = hexQty(receipt.blockNumber);
   if (bn < 1n) halt('receipt-odd', 'The receipt names block 0.');
   const reads = [
-    ['receipt', async (r) => receiptKey(await r.call('eth_getTransactionReceipt', [hash]))],
+    ['receipt', freshReceipt(hash)],
     ['before', rBalance(snap.account, q(bn - 1n))],
     ['after', rBalance(snap.account, q(bn))],
     ...(plan.verifyReads ? plan.verifyReads(bn, hash) : []),

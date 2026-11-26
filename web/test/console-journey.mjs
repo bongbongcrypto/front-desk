@@ -804,6 +804,54 @@ const PROBES = {
       return `${out}; forged id ${forged}`;
     },
   },
+  // ---- review round 3 Codex pass (E1, E3): soft probes, each inside its own snapshot
+  'receipt-null-fresh': {
+    // E3: xlayerrpc.okx.com answers null for the receipt of the tape-out this click sends, every time it is asked, while
+    // rpc.xlayer.tech answers honestly. A null is an answer (bar line 2), so the step stops and is not verified by one node
+    soft: true, mutant: 'fresh-null',
+    caught: /^ended in done; eth_sendTransaction was requested; /,
+    pass: /^ended in node-disagrees; eth_sendTransaction was requested; xlayerrpc\.okx\.com reports an answer that could not be read \(this node answers null for the receipt of the sent transaction\)/,
+    run: async () => {
+      const before = await hashes();
+      net.edit = (m, req, json, h) => (h === OKX && m === 'eth_getTransactionReceipt' && json && json.result && !before.includes(lower(String(req?.params?.[0] ?? ''))) ? { ...json, result: null } : null);
+      return clickStep('desk-tapeout');
+    },
+  },
+  'pending-nonce-forged': {
+    // E1: the tape-out is sent and stays pending; on the reload rpc.xlayer.tech, the failover client's host, names its
+    // pending body with a nonce one below the real one. The transaction then leaves the pool unmined, so both nodes
+    // answer null for it at the real account nonce: it can still be mined, so it keeps blocking the step
+    soft: true, mutant: 'pending-nonce',
+    caught: /^ended in rejected; eth_sendTransaction was requested; /,
+    pass: /^ended in pending-blocks; eth_sendTransaction was not requested; Saved transaction 0x[0-9a-f]{64} \(nonce (\d+)\) is not known to any node that answered\..*; kept nonce \1, real nonce \1$/,
+    run: async (mutant, url) => {
+      const before = await hashes();
+      await anvil('evm_setAutomine', [false]);
+      try {
+        await ev(`window.__fdWallet = []; (() => { const b = document.getElementById('go-desk-tapeout'); b.disabled = false; b.click(); })(); true`);
+        await waitFor(`document.getElementById('row-desk-tapeout').dataset.state === 'pending'`, 60000, 'the tape-out did not go pending');
+        const sent = (await hashes()).filter((h) => !before.includes(h));
+        must(sent.length === 1, `${sent.length} new hashes saved for the pending tape-out`);
+        const real = BigInt((await anvil('eth_getTransactionByHash', [sent[0]])).nonce);
+        must(real > 0n, 'the pending tape-out has nonce 0');
+        net.edit = (m, req, json, h) => (h === XL && m === 'eth_getTransactionByHash' && json && json.result && !json.result.blockNumber && lower(json.result.hash) === sent[0] ? { ...json, result: { ...json.result, nonce: '0x' + (real - 1n).toString(16) } } : null);
+        await open(url);
+        net.edit = null;
+        const drop = await anvilRaw('anvil_dropTransaction', [sent[0]]);
+        if (drop.error) await anvil('anvil_dropAllTransactions', []);
+        must((await anvil('eth_getTransactionByHash', [sent[0]])) === null, 'the tape-out is still known to anvil after the drop');
+        await anvil('evm_setAutomine', [true]);
+        await open(url);
+        await reject();
+        const out = await clickStep('desk-tapeout', true);
+        const kept = JSON.parse((await ev(`localStorage.getItem(${JSON.stringify(STORE_KEY + '/nonces')})`)) || '{}')[sent[0]];
+        return `${out}; kept nonce ${kept ?? 'none'}, real nonce ${real}`;
+      } finally {
+        await anvilRaw('anvil_dropAllTransactions', []);
+        await anvil('evm_setAutomine', [true]);
+      }
+    },
+  },
   'deploy-receipt-forged': {
     // C1: rpc.xlayer.tech reports the saved deploy as failed (status 0x0) while xlayerrpc.okx.com answers honestly.
     // Round 3: a receipt that names another contract address is caught by the hand-over tie (probe desk-twin-silent),
@@ -1176,6 +1224,8 @@ await probe('second-click-mint');
 // step 2
 await probe('sim-refused');
 await probe('receipt-forged-once');
+await probe('receipt-null-fresh');
+await probe('pending-nonce-forged');
 await doStep('desk-tapeout');
 await probe('storage-cleared');
 await probe('gate-facts-one-host');
