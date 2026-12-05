@@ -20,7 +20,8 @@
 // - An entry the node answered with an error ('rejected') is looked up again at every reconcile: if the chain knows
 //   it, it is live again. While the node does not know it, a sending signer may broadcast its bytes again, and a new
 //   transaction of the same nonce and the same step may replace it; the original stays in the ledger (and counted,
-//   once per nonce) until an entry of its nonce is mined, so it is recognised if it lands.
+//   once per nonce) until an entry of its nonce is mined, so it is recognised if it lands. When the reconcile of a
+//   click finds a rejected entry mined (or known again), the click is refused: the page decided without it.
 // - A transaction still not mined after the wait (`settle`) may be replaced by a sending signer: same nonce, step,
 //   target, value, data and gas limit, at a higher gas price no higher than `maxGasPriceWei`, within cap and budget.
 //   node runner/sign.mjs --address      prints the owner and visitor addresses of SIGNER_KEY (nothing else)
@@ -492,7 +493,18 @@ export function createSigner({ key, rpcUrl, capWei, budgetWei, ledger, rules, ru
     }
     if (why) refuse(`step ${st.step}: ${why}`);
     await checkChain();
+    // a rejected entry is not waited for, so it can be mined after the page decided to click (a rebroadcast the node
+    // took but answered with an error). This reconcile would then count its nonce and sign at the next one: a second
+    // transaction of a step that is already on the chain. Only a rejected entry coming back raises the nonce count
+    // (a sent entry that is mined keeps it), so a higher count after it refuses; the next run records it and the
+    // console is given its hash before any row
+    const rejectedBefore = ledger.charged(address).filter((x) => !x.receipt && x.status === 'rejected');
+    const countBefore = ledger.nonceCount(address);
     const open = await reconcile();
+    if (ledger.nonceCount(address) !== countBefore) {
+      const back = rejectedBefore.find((x) => x.status !== 'rejected') || {};
+      refuse(`the rejected ${back.hash} (step ${back.step}, nonce ${back.nonce}) ${back.receipt ? 'was mined' : 'reached the node'} since the page was read; it is not signed again at the next nonce: run the phase again`);
+    }
     if (open.length) refuse(`saved transaction ${open[0].hash} (step ${open[0].step}) is not mined yet`);
     // one desk: a creation that is waiting or mined with status 1 blocks another; a reverted one does not, nor a
     // rejected one the node does not know, which only a creation of the same nonce and step may replace (below)

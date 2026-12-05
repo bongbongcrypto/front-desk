@@ -319,6 +319,7 @@ await block('a rejected transaction mined after the page read is not sent twice'
   const pre = ledger.entries.length === 1 && before.status === 'rejected' && !before.receipt && !r2.held && r2.open.length === 0 && (await nonceOf()) === 1n;
   s2.beginClick('fund');
   const out2 = await attempt(s2, { from: a, to: dead, value: '0x1', data: '0x' });
+  await new Promise((r) => setTimeout(r, 3000)); // a transaction signed here would be mined by now
   const n2 = await nonceOf();
   const e = ledger.entries[0];
   const refusedNow = out2.startsWith('refused (4100)') && /was mined since the page was read/.test(out2) && n2 === 1n && ledger.entries.length === 1 && e.status === 'mined';

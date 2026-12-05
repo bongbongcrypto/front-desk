@@ -149,7 +149,11 @@ A broadcast the node answers with an error is marked rejected, never "not sent":
 again, and it is live again (and counted) as soon as the chain knows it. While the node does not know it, a sending
 phase broadcasts its bytes again at the start (they can be mined once), and the same step may sign a new
 transaction of the same nonce in its place; the rejected one stays in the ledger and counted (once, with its nonce)
-until a transaction of that nonce is mined, so it is recognised if it lands.
+until a transaction of that nonce is mined, so it is recognised if it lands. A rejected transaction is not waited
+for, so it can be mined after the page read the chain (a rebroadcast the node took but answered with an error): when
+the signer's reconcile at a click finds a rejected transaction mined or known again, it refuses that click (exit 3)
+instead of signing at the next nonce, and the next run of the phase records it and pastes it into the console. The
+note phase reads the visitor's receipts again just before it decides whether a note was delivered.
 
 ## Resume
 
@@ -203,7 +207,9 @@ the whole ledger from its hashes alone and resumes session2 from it with an empt
 (cap, session budget, fee, allow-list, reverted deploy, a rejected broadcast that was mined, resend held by a
 read-only or capped signer); on scratch accounts derived from the throwaway key: a resend counts against the cap of
 the run that sends it, a rejected deploy the node never knew is replaced by a new deploy of the same nonce, two
-rejected transfers of one nonce reserve once and the next run sends the bytes again, and with mining switched off a
+rejected transfers of one nonce reserve once and the next run sends the bytes again, a rejected transfer whose
+rebroadcast the node took but answered with an error is mined before the next click and that click is refused (the
+nonce stays at 1) while the run after it signs, and with mining switched off a
 waiting transfer is not replaced by a read-only signer, before the wait, above the ceiling or over the cap, and is
 replaced once at a higher price otherwise; prints the spend per phase at the fork's gas price and at the mainnet
 price, fails when the session does not fit in 0.26 OKB less 10 %, and scans every log and artifact for the key. It
@@ -231,5 +237,8 @@ placeholder). Its first step fails when the key is a repository secret, as the m
   and uploads nothing; the `rebuild` phase is the way back. On mainnet the hashes come from the job log or the
   explorer by hand; the rehearsal gives them from its own ledger.
 - The hosted note page (gateway or mirror) is not exercised by any phase; see the note above.
+- The note phase's second read of the visitor's receipts before it decides (a rejected note mined since the start
+  counts as delivered) is not rehearsed: no fault mode makes a visitor note rejected-then-mined. The signer's refusal
+  of a click after such a landing is tested on a scratch transfer, not on a console row or the note page.
 - The GitHub job log itself is masked by Actions; the leak scan covers the files the session writes and the copies
   of its output in the rehearsal, not the job log as GitHub stores it.

@@ -483,7 +483,10 @@ async function note() {
   await buildNotePage(f);
   // the note is skipped only after a delivery: the visitor's own note mined with status 1 (its receipt in the ledger).
   // A note mined with status 0 delivered nothing, so a new one is sent at the next nonce, within the visitor's cap and
-  // budget; a waiting visitor transaction was settled above, and the signer refuses while one is waiting
+  // budget; a waiting visitor transaction was settled above, and the signer refuses while one is waiting. A rejected
+  // note is not waited for, so its receipt is read again here: one mined since the start counts as delivered (the
+  // signer refuses the click when it lands after this read)
+  await visitorS.reconcile();
   const notes = ledger.live(VISITOR).filter((e) => e.step === 'note');
   const delivered = notes.find((e) => e.receipt && e.receipt.status === '0x1');
   for (const e of notes.filter((x) => x !== delivered)) log(`the visitor's note ${e.hash} (nonce ${e.nonce}) ended with status ${e.receipt ? e.receipt.status : e.status}; it delivered nothing`);
