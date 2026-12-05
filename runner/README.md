@@ -43,13 +43,20 @@ the owner's approval in the Actions tab before the key is read.
 Each phase stops at the first row that is neither done nor ready after its click, prints that row's line, and exits 2.
 A signer refusal exits 3. A row already done is not clicked again.
 
-| Phase | What it does | Sends | Spends (rehearsal numbers; the console checks each fee again) | `spend_cap_wei` | Resume from |
+Spends are from the green rehearsal (a fork of mainnet at its latest block): fees and transfers, plus gas used priced
+at the mainnet rule of the day it ran (eth_gasPrice 20000001 wei plus the base fee, 40000001 wei a gas unit). The
+console checks each fee on the chain again before it is sent.
+
+| Phase | What it does | Sends | Spends | `spend_cap_wei` | Resume from |
 |---|---|---|---|---|---|
 | `preflight` | the key gives `expected_address`; both X Layer hosts answer chain 196 to the runner and to the page with nothing in between; the balance covers the cap; the nonce equals the ledger; console row 1 is ready and `mint(NAND, 2)` passes `eth_call` | nothing | 0 | the balance the next phases need, 260000000000000000 | none |
-| `session1` | console rows 1 to 9: two NAND transistors in one purchase, two circuits taped out and opened, the site key, the desk deployed and read back, the hand-over | 8 transactions | about 0.1633 OKB in fees (0.00068 + 2 x 0.0013 + 2 x 0.08) plus gas | 200000000000000000 | preflight |
-| `note` | rows 10 to 12 (switch-on, consent message, the visitor funded with 3 x 0.0005 OKB); then the note page built in the job for the new desk and site; the visitor sends one note from it; row 13 must read done | 3 owner transactions, 1 visitor transaction | 0.0015 OKB to the visitor plus gas; the visitor pays the 0.0005 OKB postage from that | 10000000000000000 | session1 |
-| `withdraw` | rows 14 and 15: the site share and the desk share back to the owner | 2 transactions | gas; 0.0005 OKB comes back | 10000000000000000 | note |
-| `session2` | row B, the gateway name for 1 month (monthly fee 0 on the fork), then row F, the note page published in 24,000-byte chunks and read back | 1 + one per chunk (5 for a 114,000-byte page on the fork) | gas, about 26 million gas for the page | 10000000000000000 | withdraw |
+| `session1` | console rows 1 to 9: two NAND transistors in one purchase, two circuits taped out and opened, the site key, the desk deployed and read back, the hand-over | 8 transactions | 0.16328 OKB in fees (0.00068 + 2 x 0.0013 + 2 x 0.08) plus 3.53 million gas, 0.16342 OKB | 200000000000000000 | preflight |
+| `note` | rows 10 to 12 (switch-on, consent message, the visitor funded with 3 x 0.0005 OKB); then the note page built in the job for the new desk and site; the visitor sends one note from it; row 13 must read done | 3 owner transactions, 1 visitor transaction | 0.0015 OKB to the visitor plus 0.36 million gas, 0.00151 OKB; the visitor pays the 0.0005 OKB postage and 0.40 million gas from it | 10000000000000000 | session1 |
+| `withdraw` | rows 14 and 15: the site share and the desk share back to the owner | 2 transactions | 0.08 million gas, under 0.00001 OKB; 0.0005 OKB comes back | 10000000000000000 | note |
+| `session2` | row B, the gateway name for 1 month (monthly fee 0 when the rehearsal read it), then row F, the note page published in 24,000-byte chunks and read back | 1 + one per chunk: 6 for the 114,213-byte page in 5 chunks | 25.9 million gas, 0.00104 OKB | 30000000000000000 | withdraw |
+
+The owner's whole session came to 0.16598 OKB at the mainnet price of the day; the rehearsal fails above 0.234 OKB
+(0.26 less 10 %). Gas used is the fork's; the mainnet price is read when the report runs.
 
 The visitor is a second account derived from the owner key inside the job (keccak256 of a fixed label and the key), so
 the owner keeps one secret and the visitor holds no circuit. The checklist's visitor is a second account in the same
@@ -105,3 +112,12 @@ log and artifact for the key.
 
 - No phase has run on mainnet. The mainnet workflow has never run; it needs a merge to main.
 - The fork's gas price is not the mainnet price; the mainnet column of the report uses the gas the fork used.
+- The in-page check that both real hosts answer the page directly runs on mainnet alone (the rehearsal reroutes them
+  to the fork).
+- The rehearsal resumes from one artifact of its own run; the mainnet chain of runs (preflight, then each phase from
+  the run before, with the workflow-name check in `restore.sh`) has not run.
+- A runner that is lost outright (not cancelled or timed out, which end the session and scan) uploads no state. The
+  next run then finds a chain nonce its ledger does not explain and refuses to sign; it never sends twice, but it
+  needs the owner to look.
+- The GitHub job log itself is masked by Actions; the leak scan covers the files the session writes and the copies
+  of its output in the rehearsal, not the job log as GitHub stores it.
