@@ -221,6 +221,27 @@ jobs:
           PHASE=preflight STATE="$RUNNER_TEMP/state" OUT="$RUNNER_TEMP/out" SCAN_RESULT="$RUNNER_TEMP/scan-preflight.json" SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" \
             bash runner/run-phase.sh 2>&1 | tee "$RUNNER_TEMP/logs/preflight.log"
           grep -q 'the rest of the session: ' "$RUNNER_TEMP/logs/preflight.log" || { echo "preflight did not price the session"; exit 1; }
+      - name: Two rejected transactions of one nonce are counted once by the price of the rest of the session (preflight on a planted ledger)
+        run: |
+          set +e -uo pipefail
+          t="$RUNNER_TEMP/twice-state"
+          rm -rf "$t"; mkdir -p "$t"
+          # two broadcasts of row 1 the node rejected and never knew, 0.5 OKB each at nonce 0: counted once that is 0.5 OKB
+          # (plus 1 wei of gas) and the rest of the session fits a 0.9 OKB budget; counted twice, 1 OKB is over it
+          node -e '
+            const [file, owner] = process.argv.slice(1);
+            const e = (h) => ({ run: "earlier", phase: "session1", step: "desk-mint", from: owner, to: "0x" + "00".repeat(20), value: "500000000000000000", gas: "1", gasPrice: "1", nonce: "0", hash: "0x" + h.repeat(32), raw: "0x", status: "rejected", error: "planted" });
+            require("fs").writeFileSync(file, JSON.stringify([e("66"), e("77")], null, 2));
+          ' "$t/ledger.json" "$OWNER"
+          PHASE=preflight STATE="$t" OUT="$RUNNER_TEMP/out-twice" SCAN_RESULT="$RUNNER_TEMP/scan-twice.json" SESSION_BUDGET_WEI=900000000000000000 SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" \
+            bash runner/run-phase.sh 2>&1 | tee "$RUNNER_TEMP/logs/twice.log"
+          code=${PIPESTATUS[0]}
+          pkill -9 -f runner-chrome-profile || true
+          [[ "$code" == 0 ]] || { echo "preflight on two rejected entries of one nonce ended with $code, not 0"; exit 1; }
+          grep -q 'spent so far 500000000000000001 wei of the 900000000000000000 wei session budget' "$RUNNER_TEMP/logs/twice.log" || { echo "the two rejected entries were not counted once"; exit 1; }
+          n=$(curl -sf -H 'content-type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getTransactionCount\",\"params\":[\"$OWNER\",\"latest\"]}" "$ANVIL" | jq -r .result)
+          [[ "$n" == 0x0 ]] || { echo "preflight moved the nonce to $n"; exit 1; }
+          echo "two rejected entries of one nonce count once (0.5 OKB, not 1 OKB) in the price of the rest of the session" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: session1 killed after step 3, then between signing and broadcasting row 6; preflight does not resend; no site key decision stops row 7; then killed after the deploy broadcast
         run: |
           set +e -uo pipefail
@@ -413,7 +434,7 @@ jobs:
           cp "$RUNNER_TEMP/anvil.log" "$RUNNER_TEMP/logs/" 2>/dev/null || true
           set -e
           SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" node runner/scan.mjs scan "$RUNNER_TEMP/scan-final.json" \
-            "$RUNNER_TEMP/out" "$RUNNER_TEMP/out-rerun" "$RUNNER_TEMP/out-cap" "$RUNNER_TEMP/out-rebuild" "$RUNNER_TEMP/tamper" "$RUNNER_TEMP/state2" "$RUNNER_TEMP/state3" "$RUNNER_TEMP/logs" | tee -a "$GITHUB_STEP_SUMMARY"
+            "$RUNNER_TEMP/out" "$RUNNER_TEMP/out-rerun" "$RUNNER_TEMP/out-cap" "$RUNNER_TEMP/out-twice" "$RUNNER_TEMP/out-rebuild" "$RUNNER_TEMP/tamper" "$RUNNER_TEMP/state2" "$RUNNER_TEMP/state3" "$RUNNER_TEMP/logs" | tee -a "$GITHUB_STEP_SUMMARY"
           for d in out state2 logs; do node runner/scan.mjs gate "$RUNNER_TEMP/scan-final.json" "$RUNNER_TEMP/$d" "$RUNNER_TEMP/upload/$d"; done
       - name: Upload the evidence (screenshots, results, logs) and the final state
         if: ${{ !cancelled() }}

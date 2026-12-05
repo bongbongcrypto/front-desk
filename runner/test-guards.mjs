@@ -246,6 +246,11 @@ await block('rejected entries of one nonce are counted once, and their bytes are
   const s2 = mk('second');
   s2.beginClick('fund');
   const out2 = await attempt(s2, { from: a, to: dead, value: q(V + 1n), data: '0x' });
+  // the same click again at the same price signs the same bytes: no new entry, the saved one goes out again
+  const s2b = mk('second-again');
+  s2b.beginClick('fund');
+  const out2b = await attempt(s2b, { from: a, to: dead, value: q(V + 1n), data: '0x' });
+  const same = ledger.entries.length === 2 && Array.isArray(ledger.entries[1].resent) && ledger.entries[1].resent.includes('second-again') && ledger.entries[1].status === 'rejected';
   const reserved = spendOf(ledger.charged(a));
   proxyMode = 'pass';
   const s3 = mk('third');
@@ -253,7 +258,7 @@ await block('rejected entries of one nonce are counted once, and their bytes are
   const n = await nonceOf();
   const mined = ledger.entries.filter((e) => e.status === 'mined');
   const dead2 = ledger.entries.filter((e) => e.status === 'replaced');
-  check('rejected entries of one nonce are counted once, and their bytes are sent again', /the node rejected/.test(out1) && /the node rejected/.test(out2) && ledger.entries.length === 2 && reserved < 2n * V && !r3.held && r3.open.length === 0 && n === 1n && mined.length === 1 && dead2.length === 1 && mined[0].resent && mined[0].resent.includes('third') && spendOf(ledger.charged(a)) === costOf(mined[0]), `${out1}; ${out2}; reserve ${reserved} wei for two of ${V} wei; nonce ${n}; mined ${mined.length}, replaced ${dead2.length}`);
+  check('rejected entries of one nonce are counted once, and their bytes are sent again', /the node rejected/.test(out1) && /the node rejected/.test(out2) && /the node rejected/.test(out2b) && same && ledger.entries.length === 2 && reserved < 2n * V && !r3.held && r3.open.length === 0 && n === 1n && mined.length === 1 && dead2.length === 1 && mined[0].resent && mined[0].resent.includes('third') && spendOf(ledger.charged(a)) === costOf(mined[0]), `${out1}; ${out2}; same bytes again: ${same} (${out2b}); reserve ${reserved} wei for two of ${V} wei; nonce ${n}; mined ${mined.length}, replaced ${dead2.length}`);
 });
 
 await block('a waiting transaction is replaced after the wait at a higher price, once', async () => {
