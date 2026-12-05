@@ -11,7 +11,8 @@ import { rpcCall, costOf, priceRule } from './sign.mjs';
 
 const args = process.argv.slice(2);
 const opt = (k, d) => (args.includes(k) ? args[args.indexOf(k) + 1] : d);
-const ledger = JSON.parse(fs.readFileSync(args[0], 'utf8')).filter((e) => e.status !== 'rejected');
+// a rejected entry the chain never knew and an entry replaced by another of its nonce cost nothing and hold no nonce
+const ledger = JSON.parse(fs.readFileSync(args[0], 'utf8')).filter((e) => e.status !== 'rejected' && e.status !== 'replaced');
 const okb = (w) => {
   const s = (w < 0n ? -w : w).toString().padStart(19, '0');
   return `${w < 0n ? '-' : ''}${s.slice(0, -18)}.${s.slice(-18).replace(/0+$/, '') || '0'} OKB`;

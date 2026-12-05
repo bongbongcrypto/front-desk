@@ -5,8 +5,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
 import { pathToFileURL } from 'node:url';
-import { readKey, addressOf, visitorKey, tap10KeyPair, createSigner, openLedger, rpcCall } from './sign.mjs';
+import { readKey, addressOf, visitorKey, tap10KeyPair, createSigner, openLedger, rpcCall, signLegacy, priceRule, CHAIN_ID } from './sign.mjs';
 import { rulesFrom } from './rules.mjs';
 import { SEL, callData, hexOf } from '../web/src/console-abi.js';
 import { decode } from '../web/src/abi.js';
@@ -26,11 +27,12 @@ const nand = decode.uint(await call('eth_call', [{ to: transistors, data: SEL.NA
 const mintValue = 2n * decode.uint(await call('eth_call', [{ to: transistors, data: SEL.mintPrice }, 'latest'])) + decode.uint(await call('eth_call', [{ to: transistors, data: SEL.protocolFee }, 'latest']));
 const mintTx = { from: owner, to: transistors, data: callData('mint', nand, 2n), value: q(mintValue), chainId: '0xc4' };
 
-async function refused(name, { cap = 10n ** 18n, step = 'desk-mint', tx = mintTx, readOnly = false, entries = [] }, want) {
+const read = async (to, data) => decode.uint(await call('eth_call', [{ to, data }, 'latest']));
+async function refused(name, { cap = 10n ** 18n, budget = 10n ** 18n, step = 'desk-mint', tx = mintTx, readOnly = false, entries = [] }, want) {
   const ledger = openLedger(path.join(dir, `${name}.json`));
   for (const e of entries) ledger.add(e);
-  const ctx = { CFG, transistors, owner, visitor, desk: () => ledger.deskOf(owner) };
-  const s = createSigner({ key, rpcUrl: RPC, capWei: cap, ledger, rules: rulesFrom(ctx), run: 'guards', phase: 'guards', readOnly, log: () => {} });
+  const ctx = { CFG, transistors, owner, visitor, desk: () => ledger.deskOf(owner), read };
+  const s = createSigner({ key, rpcUrl: RPC, capWei: cap, budgetWei: budget, ledger, rules: rulesFrom(ctx), run: 'guards', phase: 'guards', readOnly, log: () => {} });
   const n0 = await nonce();
   if (step) s.beginClick(step);
   let out;
@@ -57,6 +59,73 @@ await refused('preflight sends nothing', { readOnly: true }, /this phase sends n
 await refused('another chain', { tx: { ...mintTx, chainId: '0x1' } }, /names chain 0x1/);
 await refused('fund value', { step: 'fund', tx: { from: owner, to: visitor, data: '0x', value: q(1n) } }, /3 x the floor/);
 await refused('ledger and chain disagree', { entries: [{ run: 'old', phase: 'old', step: 'site-key', from: owner, to: CFG.hub, value: '0', gas: '1', gasPrice: '1', nonce: '0', hash: '0x' + '22'.repeat(32), raw: '0x', status: 'mined', receipt: { status: '0x1', gasUsed: '0x1', blockNumber: '0x1' } }] }, /the account has sent 0 transactions and the ledger holds 1/);
+// a paid step must carry the fee the chain asks for, not 1 wei more
+await refused('paid value is the fee', { tx: { ...mintTx, value: q(mintValue + 1n) } }, /is not the fee \d+ wei the chain asks for/);
+// the session budget counts every run, and a rejected entry the chain does not know still holds its reserve
+await refused('session budget over all runs', { budget: (mintValue * 3n) / 2n, entries: [{ run: 'old', phase: 'old', step: 'desk-mint', from: owner, to: transistors, value: mintValue.toString(), gas: '1', gasPrice: '1', nonce: '0', hash: '0x' + '33'.repeat(32), raw: '0x', status: 'rejected' }] }, /over the session budget of/);
+// a reverted deploy does not block the next one: the refusal is the nonce check after it, not the one-creation rule
+await refused('deploy after a reverted deploy', { step: 'deploy', tx: { from: owner, data: CFG.creationCode, value: '0x0' }, entries: [{ run: 'old', phase: 'old', step: 'deploy', from: owner, to: null, value: '0', gas: '1', gasPrice: '1', nonce: '0', hash: '0x' + '44'.repeat(32), raw: '0x', status: 'mined', receipt: { status: '0x0', gasUsed: '0x1', blockNumber: '0x1' } }] }, /the ledger holds 1/);
+
+// A scratch account (neither the owner nor the visitor, whose nonces the session needs at 0), funded on the fork.
+const sk = visitorKey(visitorKey(key));
+const scratch = addressOf(sk);
+await call('anvil_setBalance', [scratch, q(10n ** 16n)]);
+const scratchNonce = async () => BigInt(await call('eth_getTransactionCount', [scratch, 'latest']));
+const check = (name, ok, detail) => {
+  console.log(`${ok ? 'pass' : 'FAIL'} [${name}] ${detail}`);
+  if (!ok) failed++;
+};
+const dead = '0x000000000000000000000000000000000000dead';
+// a node that forwards the transaction and then answers with an error, as a load-balanced gateway can
+const proxy = http.createServer(async (req, res) => {
+  let body = '';
+  for await (const c of req) body += c;
+  const j = JSON.parse(body);
+  const text = await (await fetch(RPC, { method: 'POST', headers: { 'content-type': 'application/json' }, body })).text();
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(j.method === 'eth_sendRawTransaction' ? JSON.stringify({ jsonrpc: '2.0', id: j.id, error: { code: -32000, message: 'nonce too low' } }) : text);
+});
+await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+const proxyUrl = `http://127.0.0.1:${proxy.address().port}`;
+{
+  const ledger = openLedger(path.join(dir, 'rejected-mined.json'));
+  const s = createSigner({ key: sk, rpcUrl: proxyUrl, capWei: 10n ** 18n, budgetWei: 10n ** 18n, ledger, rules: async () => null, run: 'guards', phase: 'guards', log: () => {} });
+  s.beginClick('fund');
+  let out = 'signed';
+  try {
+    await s.request({ method: 'eth_sendTransaction', params: [{ from: scratch, to: dead, value: '0x1', data: '0x' }] });
+  } catch (e) {
+    out = e.message;
+  }
+  const n = await scratchNonce();
+  const statusBefore = ledger.entries[0] && ledger.entries[0].status;
+  await s.reconcile();
+  const e = ledger.entries[0];
+  check('a transaction the node rejected but mined is live again', /the node rejected/.test(out) && statusBefore === 'rejected' && n === 1n && e.status === 'mined' && ledger.nonceCount(scratch) === 1, `${out}; status ${statusBefore} -> ${e.status}; chain nonce ${n}, ledger nonces ${ledger.nonceCount(scratch)}`);
+}
+{
+  // a saved transaction that never reached the node: a read-only signer and a capped one hold it, a sending one resends it
+  const ledger = openLedger(path.join(dir, 'resend.json'));
+  const gasPrice = await priceRule(call);
+  const n0 = await scratchNonce();
+  const { raw, hash } = signLegacy(sk, { nonce: n0, gasPrice, gas: 21000n, to: dead, value: 1n, data: '0x', chainId: CHAIN_ID });
+  ledger.add({ run: 'old', phase: 'session1', step: 'fund', from: scratch, to: dead, value: '1', gas: '21000', gasPrice: gasPrice.toString(), nonce: n0.toString(), hash, raw, status: 'signed' });
+  const mk = (readOnly, cap) => createSigner({ key: sk, rpcUrl: RPC, capWei: cap, budgetWei: 10n ** 18n, ledger, rules: async () => null, run: 'guards', phase: 'guards', readOnly, log: () => {} });
+  const ro = mk(true, 10n ** 18n);
+  await ro.reconcile({ resend: true });
+  const n1 = await scratchNonce();
+  check('a read-only phase does not resend a saved transaction', n1 === n0 && /this phase sends nothing/.test(ro.state.held || ''), `held: ${ro.state.held}; nonce ${n0} -> ${n1}`);
+  const capped = mk(false, 1000n);
+  await capped.reconcile({ resend: true });
+  const n2 = await scratchNonce();
+  check('a resend over this run\'s cap is held', n2 === n0 && /over the cap of 1000 wei/.test(capped.state.held || ''), `held: ${capped.state.held}; nonce ${n0} -> ${n2}`);
+  const ok = mk(false, 10n ** 18n);
+  await ok.reconcile({ resend: true });
+  await ok.reconcile();
+  const n3 = await scratchNonce();
+  check('a sending phase resends it once within its cap', n3 === n0 + 1n && ledger.entries[0].status === 'mined', `nonce ${n0} -> ${n3}, status ${ledger.entries[0].status}`);
+}
+proxy.close();
 
 if (process.env.TAPEKIT_DIR) {
   const ref = await import(pathToFileURL(path.join(process.env.TAPEKIT_DIR, 'send', 'module', 'src', 'keys.js')).href);

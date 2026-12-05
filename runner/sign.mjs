@@ -3,14 +3,19 @@
 //   closures. It is never logged, written, or sent to the page; the page gets addresses and transaction hashes.
 // - eth_sendTransaction is checked before signing: chain 196 on the node, the step being clicked, one transaction per
 //   click, the step's own target, selector and value (runner/rules.mjs), a contract creation at most once per
-//   account, no transaction of this account waiting, the chain nonce equal to the ledger count, and the cumulative
-//   spend of this run (value + gas limit x gas price, then value + gas used x price + l1 fee once mined) within the cap.
+//   account (a reverted one does not count), no transaction of this account waiting, the chain nonce equal to the
+//   ledger's nonce count, and the spend (value + gas limit x gas price, then value + gas used x price + l1 fee once
+//   mined) within the cap of this run and within the session budget, summed over every run of the ledger.
 // - Signed as a legacy EIP-155 transaction (type 0: mined on X Layer mainnet, as the fork harness sends its own) at
 //   eth_gasPrice plus the base fee, with gas at the node estimate plus 30 %. The signature is recovered before
 //   sending and must give this account.
 // - Every signed transaction is written to the ledger (hash, raw, target, value, gas, price, nonce, step) before it is
 //   broadcast. The raw transaction is public once sent and holds no secret; resending the same raw bytes can only be
-//   mined once (same nonce), so a crash between signing and broadcasting is repaired by resending it.
+//   mined once (same nonce), so a crash between signing and broadcasting is repaired by resending it. A read-only
+//   signer never resends; a sending one checks the chain, its cap and the budget first.
+// - An entry the node answered with an error ('rejected') is looked up again at every reconcile: if the chain knows
+//   it, it is live again. It stops counting only when another entry of the same nonce is mined ('replaced'); until
+//   then its reserve counts against the cap and the budget.
 //   node runner/sign.mjs --address      prints the owner and visitor addresses of SIGNER_KEY (nothing else)
 import fs from 'node:fs';
 import { secp256k1 } from '../web/node_modules/@noble/curves/secp256k1.js';
@@ -163,9 +168,13 @@ export function openLedger(file) {
     fs.closeSync(fd);
     fs.renameSync(tmp, file);
   };
-  const live = (from) => entries.filter((e) => e.from === from && e.status !== 'rejected');
+  const live = (from) => entries.filter((e) => e.from === from && e.status !== 'rejected' && e.status !== 'replaced');
+  // entries whose cost may still be real: live ones and rejected ones no mined entry of the same nonce replaced
+  const charged = (from) => entries.filter((e) => e.from === from && e.status !== 'replaced');
   return {
-    entries, save, live,
+    entries, save, live, charged,
+    // the account nonce the ledger explains: one per distinct nonce of its live entries
+    nonceCount: (from) => new Set(live(from).map((e) => String(e.nonce))).size,
     add(e) {
       entries.push(e);
       save();
@@ -189,12 +198,14 @@ export function costOf(e) {
 
 // ------------------------------------------------------------------ the signer
 
-/** An EIP-1193 provider for one account. `rules(step, tx)` returns null or the reason a transaction is refused.
- *  `run` and `phase` label ledger entries; the cap counts the entries of this run. */
-export function createSigner({ key, rpcUrl, capWei, ledger, rules, run, phase, readOnly = false, onBroadcast = () => {}, log = console.log }) {
+/** An EIP-1193 provider for one account. `rules(step, tx)` returns (or resolves to) null or the reason a transaction
+ *  is refused. `run` and `phase` label ledger entries; `capWei` bounds the entries of this run, `budgetWei` every
+ *  entry of the ledger for this account. */
+export function createSigner({ key, rpcUrl, capWei, budgetWei, ledger, rules, run, phase, readOnly = false, onSigned = () => {}, onBroadcast = () => {}, log = console.log }) {
   const address = addressOf(key);
   const cap = BigInt(capWei);
-  const st = { step: null, sent: false, refused: null };
+  const budget = BigInt(budgetWei);
+  const st = { step: null, sent: false, refused: null, held: null };
   const refuse = (reason) => {
     if (!st.refused) st.refused = reason;
     log(`SIGNER REFUSED (${address}): ${reason}`);
@@ -207,33 +218,69 @@ export function createSigner({ key, rpcUrl, capWei, ledger, rules, run, phase, r
     if (id !== CHAIN_HEX) refuse(`the node answers chain ${id}, not ${CHAIN_HEX}`);
   }
 
-  /** Receipts for every entry of this account without one; with `resend`, an entry the node does not know whose nonce
-   *  is still unused is sent again as the same raw bytes. Returns the entries still not mined. */
+  const sum = (list) => list.reduce((a, e) => a + costOf(e), 0n);
+  const spentRun = (but) => sum(ledger.charged(address).filter((e) => e.run === run && e !== but));
+  const spentAll = (but) => sum(ledger.charged(address).filter((e) => e !== but));
+
+  /** Receipts for every entry of this account without one, rejected ones included (a node error is not proof that
+   *  nothing was sent). With `resend`, an entry the node does not know whose nonce is still unused is sent again as
+   *  the same raw bytes, by a signer that may send, after the chain, cap and budget checks; otherwise `state.held`
+   *  says why it was not. Returns the entries still not mined (a rejected entry the chain does not know is not one). */
   async function reconcile({ resend = false } = {}) {
     const open = [];
-    for (const e of ledger.live(address).filter((x) => !x.receipt)) {
+    st.held = null;
+    for (const e of ledger.charged(address).filter((x) => !x.receipt)) {
       const r = await call('eth_getTransactionReceipt', [e.hash]);
       if (r && r.blockNumber) {
+        if (e.status === 'rejected') log(`the node rejected ${e.hash} (step ${e.step}) when it was sent, yet it is mined in block ${BigInt(r.blockNumber)}`);
         e.receipt = { status: r.status, blockNumber: r.blockNumber, gasUsed: r.gasUsed, effectiveGasPrice: r.effectiveGasPrice ?? null, l1Fee: r.l1Fee ?? null, contractAddress: r.contractAddress ?? null };
         e.status = 'mined';
         ledger.save();
         continue;
       }
       const known = await call('eth_getTransactionByHash', [e.hash]);
+      if (e.status === 'rejected') {
+        if (!known) continue; // still unknown: not open; its reserve stays counted until a mined entry takes its nonce
+        log(`the node rejected ${e.hash} (step ${e.step}) when it was sent, yet it knows it now: it is waiting again`);
+        e.status = 'sent';
+        ledger.save();
+      }
       if (!known && resend) {
         const latest = BigInt(await call('eth_getTransactionCount', [address, 'latest']));
-        if (latest === BigInt(e.nonce)) {
-          log(`resending the saved raw transaction ${e.hash} (nonce ${e.nonce}, step ${e.step}): the node does not know it and its nonce is unused`);
-          try {
-            await call('eth_sendRawTransaction', [e.raw]);
-          } catch (x) {
-            log(`resend of ${e.hash}: ${x.message}`);
+        if (latest !== BigInt(e.nonce)) log(`saved transaction ${e.hash} (nonce ${e.nonce}) is unknown to the node and the account nonce is ${latest}`);
+        else if (readOnly) {
+          st.held = `saved transaction ${e.hash} (step ${e.step}, phase ${e.phase}, nonce ${e.nonce}) is not on the chain; this phase sends nothing, so it is not sent again here: run phase ${e.phase} on this state`;
+          log(st.held);
+        } else {
+          const id = lower(await call('eth_chainId'));
+          const sr = spentRun(e);
+          const sa = spentAll(e);
+          const c = costOf(e);
+          if (id !== CHAIN_HEX) st.held = `the node answers chain ${id}, not ${CHAIN_HEX}; ${e.hash} is not sent again`;
+          else if (sr + c > cap) st.held = `this run has spent ${sr} wei and ${e.hash} may cost ${c} wei, over the cap of ${cap} wei; it is not sent again`;
+          else if (sa + c > budget) st.held = `the session has spent ${sa} wei and ${e.hash} may cost ${c} wei, over the session budget of ${budget} wei; it is not sent again`;
+          if (st.held) log(`RESEND HELD: ${st.held}`);
+          else {
+            log(`resending the saved raw transaction ${e.hash} (nonce ${e.nonce}, step ${e.step}): the node does not know it and its nonce is unused`);
+            try {
+              await call('eth_sendRawTransaction', [e.raw]);
+            } catch (x) {
+              log(`resend of ${e.hash}: ${x.message}`);
+            }
           }
-        } else log(`saved transaction ${e.hash} (nonce ${e.nonce}) is unknown to the node and the account nonce is ${latest}`);
+        }
       }
       open.push(e);
     }
-    return open;
+    // a nonce is used once: when one entry of it is mined, the others of that nonce are dead
+    for (const m of ledger.charged(address).filter((x) => x.receipt)) {
+      for (const o of ledger.charged(address).filter((x) => x !== m && !x.receipt && String(x.nonce) === String(m.nonce))) {
+        log(`entry ${o.hash} (step ${o.step}) shares nonce ${o.nonce} with the mined ${m.hash}; it is replaced`);
+        o.status = 'replaced';
+        ledger.save();
+      }
+    }
+    return open.filter((e) => e.status !== 'replaced');
   }
 
   async function send(tx) {
@@ -250,16 +297,17 @@ export function createSigner({ key, rpcUrl, capWei, ledger, rules, run, phase, r
     if (!/^0x([0-9a-f]{2})*$/.test(data)) refuse('the calldata is not hex');
     let why;
     try {
-      why = rules(st.step, { from: address, to, value, data });
+      why = await rules(st.step, { from: address, to, value, data });
     } catch (e) {
       why = `the rule could not be read (${e.message})`;
     }
     if (why) refuse(`step ${st.step}: ${why}`);
-    if (to === null && ledger.live(address).some((e) => e.to === null)) refuse('this account has already sent a contract creation');
     await checkChain();
     const open = await reconcile();
     if (open.length) refuse(`saved transaction ${open[0].hash} (step ${open[0].step}) is not mined yet`);
-    const count = BigInt(ledger.live(address).length);
+    // one desk: a creation that is waiting or mined with status 1 blocks another; a reverted one does not
+    if (to === null && ledger.charged(address).some((e) => e.to === null && (!e.receipt || e.receipt.status === '0x1'))) refuse('this account has already sent a contract creation');
+    const count = BigInt(ledger.nonceCount(address));
     let latest;
     let pending;
     for (let i = 0; ; i++) {
@@ -277,8 +325,10 @@ export function createSigner({ key, rpcUrl, capWei, ledger, rules, run, phase, r
     const est = BigInt(await call('eth_estimateGas', [{ from: address, ...(to ? { to } : {}), value: q(value), data }, 'latest']));
     const gas = (est * 13n + 9n) / 10n; // 30 % over the estimate, rounded up
     const reserve = value + gas * gasPrice;
-    const spent = ledger.live(address).filter((e) => e.run === run).reduce((a, e) => a + costOf(e), 0n);
+    const spent = spentRun();
     if (spent + reserve > cap) refuse(`this run has spent ${spent} wei and this transaction may cost ${reserve} wei, over the cap of ${cap} wei`);
+    const all = spentAll();
+    if (all + reserve > budget) refuse(`the session has spent ${all} wei over all runs and this transaction may cost ${reserve} wei, over the session budget of ${budget} wei`);
     const bal = BigInt(await call('eth_getBalance', [address, 'latest']));
     if (bal < reserve) refuse(`the balance ${bal} wei is below ${reserve} wei`);
     const { raw, hash } = signLegacy(key, { nonce: latest, gasPrice, gas, to, value, data, chainId: CHAIN_ID });
@@ -286,6 +336,7 @@ export function createSigner({ key, rpcUrl, capWei, ledger, rules, run, phase, r
     ledger.add(entry); // written before the broadcast
     st.sent = true;
     log(`signed step ${st.step}: nonce ${latest}, to ${to || 'a new contract'}, value ${value} wei, gas ${gas} at ${gasPrice} wei, hash ${hash}`);
+    onSigned(entry);
     try {
       const got = lower(await call('eth_sendRawTransaction', [raw]));
       if (got !== hash) log(`the node answered ${got} for ${hash}`);
