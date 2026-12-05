@@ -76,6 +76,10 @@ const check = (name, ok, detail) => {
   if (!ok) failed++;
 };
 const dead = '0x000000000000000000000000000000000000dead';
+// the fork mines a moment after the broadcast: reconcile until the entry is mined, for up to 30 s
+const minedBy = async (reconcile, e) => {
+  for (let i = 0; i < 30 && (await reconcile(), e().status !== 'mined'); i++) await new Promise((r) => setTimeout(r, 1000));
+};
 // a node that forwards the transaction and then answers with an error, as a load-balanced gateway can
 const proxy = http.createServer(async (req, res) => {
   let body = '';
@@ -97,9 +101,9 @@ const proxyUrl = `http://127.0.0.1:${proxy.address().port}`;
   } catch (e) {
     out = e.message;
   }
-  const n = await scratchNonce();
   const statusBefore = ledger.entries[0] && ledger.entries[0].status;
-  await s.reconcile();
+  await minedBy(() => s.reconcile(), () => ledger.entries[0]);
+  const n = await scratchNonce();
   const e = ledger.entries[0];
   check('a transaction the node rejected but mined is live again', /the node rejected/.test(out) && statusBefore === 'rejected' && n === 1n && e.status === 'mined' && ledger.nonceCount(scratch) === 1, `${out}; status ${statusBefore} -> ${e.status}; chain nonce ${n}, ledger nonces ${ledger.nonceCount(scratch)}`);
 }
@@ -121,7 +125,7 @@ const proxyUrl = `http://127.0.0.1:${proxy.address().port}`;
   check('a resend over this run\'s cap is held', n2 === n0 && /over the cap of 1000 wei/.test(capped.state.held || ''), `held: ${capped.state.held}; nonce ${n0} -> ${n2}`);
   const ok = mk(false, 10n ** 18n);
   await ok.reconcile({ resend: true });
-  await ok.reconcile();
+  await minedBy(() => ok.reconcile(), () => ledger.entries[0]);
   const n3 = await scratchNonce();
   check('a sending phase resends it once within its cap', n3 === n0 + 1n && ledger.entries[0].status === 'mined', `nonce ${n0} -> ${n3}, status ${ledger.entries[0].status}`);
 }
