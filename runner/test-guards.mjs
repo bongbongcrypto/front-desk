@@ -296,6 +296,43 @@ await block('a waiting transaction is replaced after the wait at a higher price,
     await call('evm_setAutomine', [true]);
   }
 });
+
+await block('a rejected transaction mined after the page read is not sent twice', async () => {
+  // review finding 5: run 'first' sends a transfer the node rejects and never holds; run 'second' broadcasts the same
+  // bytes again at its start, the node takes them but answers with an error, so the entry stays rejected and is not
+  // waited for. It is mined before the next click. The click must be refused (the page decided without it), not
+  // signed at the next nonce; the run after that settles it and its click signs.
+  const { k, a, nonceOf } = await freshScratch(5);
+  const ledger = openLedger(path.join(dir, 'rejected-landed.json'));
+  const mk = (run) => createSigner({ key: k, rpcUrl: proxyUrl, capWei: 10n ** 18n, budgetWei: 10n ** 18n, ledger, rules: async () => null, run, phase: 'session1', log: () => {} });
+  proxyMode = 'drop';
+  const s1 = mk('first');
+  s1.beginClick('fund');
+  const out1 = await attempt(s1, { from: a, to: dead, value: '0x1', data: '0x' });
+  proxyMode = 'forward';
+  const s2 = mk('second');
+  const r2 = await s2.settle({ waits: 0, everyMs: 0, bumps: 0 });
+  proxyMode = 'pass';
+  // the chain nonce read directly, not through the signer, so the ledger does not learn of the receipt here
+  for (let i = 0; i < 30 && (await nonceOf()) !== 1n; i++) await new Promise((r) => setTimeout(r, 1000));
+  const before = ledger.entries[0];
+  const pre = ledger.entries.length === 1 && before.status === 'rejected' && !before.receipt && !r2.held && r2.open.length === 0 && (await nonceOf()) === 1n;
+  s2.beginClick('fund');
+  const out2 = await attempt(s2, { from: a, to: dead, value: '0x1', data: '0x' });
+  const n2 = await nonceOf();
+  const e = ledger.entries[0];
+  const refusedNow = out2.startsWith('refused (4100)') && /was mined since the page was read/.test(out2) && n2 === 1n && ledger.entries.length === 1 && e.status === 'mined';
+  // no dead end: the next run settles with nothing open or held, and its click signs at nonce 1
+  const s3 = mk('third');
+  const r3 = await s3.settle({ waits: 3, everyMs: 1000, bumps: 0 });
+  s3.beginClick('fund');
+  const out3 = await attempt(s3, { from: a, to: dead, value: '0x1', data: '0x' });
+  const last = ledger.entries[ledger.entries.length - 1];
+  if (ledger.entries.length === 2) await minedBy(() => s3.reconcile(), () => last);
+  const n3 = await nonceOf();
+  const next = !r3.held && r3.open.length === 0 && out3.startsWith('signed') && ledger.entries.length === 2 && last.nonce === '1' && last.status === 'mined' && n3 === 2n;
+  check('a rejected transaction mined after the page read is not sent twice', /the node rejected/.test(out1) && pre && refusedNow && next, `${out1}; precondition (rejected, unrecorded, chain nonce 1) ${pre}; ${out2}; nonce ${n2}, entry ${e.status}; next run: held ${r3.held}, ${out3}, nonce ${n3}`);
+});
 proxy.close();
 
 if (process.env.TAPEKIT_DIR) {
