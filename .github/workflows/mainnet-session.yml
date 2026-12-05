@@ -77,11 +77,12 @@ jobs:
           git log -1 --format='%H %s'
       - name: Install pinned Node, the web packages and Foundry
         run: bash ci/setup.sh node,web,foundry
-      - name: forge build and the console build
+      - name: forge build, the console build, and a trial note page build (the note phase builds it after spending)
         run: |
           set -euo pipefail
           forge build
           node web/build.mjs --page console --config web/console.config.json --artifact out/FrontDesk.sol/FrontDesk.json --out web/dist/console.html | tee -a "$GITHUB_STEP_SUMMARY"
+          node web/build.mjs --config web/site.config.json --out "$RUNNER_TEMP/note-trial.html"
       - name: Restore the state of the previous phase
         if: ${{ inputs.resume_run_id != '' }}
         env:

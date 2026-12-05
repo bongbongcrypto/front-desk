@@ -259,10 +259,18 @@ export function createSigner({ key, rpcUrl, capWei, ledger, rules, run, phase, r
     await checkChain();
     const open = await reconcile();
     if (open.length) refuse(`saved transaction ${open[0].hash} (step ${open[0].step}) is not mined yet`);
-    const latest = BigInt(await call('eth_getTransactionCount', [address, 'latest']));
-    const pending = BigInt(await call('eth_getTransactionCount', [address, 'pending']));
-    if (pending !== latest) refuse(`the node holds a waiting transaction of this account (nonce ${latest}, pending ${pending})`);
     const count = BigInt(ledger.live(address).length);
+    let latest;
+    let pending;
+    for (let i = 0; ; i++) {
+      latest = BigInt(await call('eth_getTransactionCount', [address, 'latest']));
+      pending = BigInt(await call('eth_getTransactionCount', [address, 'pending']));
+      // a load-balanced node can answer from a block behind the receipt already read: re-read for up to 30 s; a count
+      // above the ledger is refused at once
+      if (latest <= count && (latest < count || pending !== latest) && i < 10) await new Promise((r) => setTimeout(r, 3000));
+      else break;
+    }
+    if (pending !== latest) refuse(`the node holds a waiting transaction of this account (nonce ${latest}, pending ${pending})`);
     if (latest !== count) refuse(`the account has sent ${latest} transactions and the ledger holds ${count}; a transaction outside this runner is not explained`);
     const gasPrice = await priceRule(call);
     const q = (v) => '0x' + v.toString(16);

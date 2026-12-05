@@ -30,10 +30,7 @@ const ROWS = {
   withdraw: [['withdraw-site', 14], ['withdraw-desk', 15]],
   session2: [['bind', 'B']],
 };
-const die = (m) => {
-  console.error(`runner: ${m}`);
-  process.exit(1);
-};
+const die = (m) => (console.error(`runner: ${m}`), process.exit(1));
 if (!(PHASE in ROWS)) die(`phase must be one of ${Object.keys(ROWS).join(', ')}`);
 const MODE = env.MODE;
 if (MODE !== 'rehearsal' && MODE !== 'mainnet') die('MODE must be rehearsal or mainnet');
@@ -79,9 +76,7 @@ function finish(code) {
     console.error(`the leak scan failed: ${e.message}`);
     code = code || 4;
   }
-  try {
-    chrome && chrome.kill('SIGKILL');
-  } catch {}
+  try { chrome && chrome.kill('SIGKILL'); } catch {} // prettier-ignore
   process.exit(code);
 }
 const halt = (text, code = 2) => {
@@ -91,13 +86,7 @@ const halt = (text, code = 2) => {
 };
 process.on('SIGINT', () => finish(130));
 process.on('SIGTERM', () => finish(143));
-for (const ev of ['uncaughtException', 'unhandledRejection']) {
-  process.on(ev, (e) => {
-    if (exiting) return;
-    console.error(`runner error: ${e && e.stack ? e.stack : e}`);
-    finish(1);
-  });
-}
+for (const ev of ['uncaughtException', 'unhandledRejection']) process.on(ev, (e) => exiting || (console.error(`runner error: ${e && e.stack ? e.stack : e}`), finish(1)));
 
 // ------------------------------------------------------------------ state, console file, signers
 
@@ -154,13 +143,9 @@ await new Promise((r) => server.listen(PORT, '127.0.0.1', r));
 const profile = fs.mkdtempSync(path.join(env.RUNNER_TEMP || os.tmpdir(), 'runner-chrome-profile-'));
 // Chrome starts after the key left the environment, so it inherits none
 const chrome = spawn(env.CHROME || 'google-chrome', ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--no-sandbox', '--disable-gpu', '--disable-extensions', 'about:blank'], { stdio: ['ignore', 'ignore', fs.openSync(path.join(OUT, 'chrome.log'), 'w')] });
+const devPort = () => { try { return Number(fs.readFileSync(path.join(profile, 'DevToolsActivePort'), 'utf8').split('\n')[0]) || null; } catch { return null; } }; // prettier-ignore
 let port = null;
-for (let i = 0; i < 150 && !port; i++) {
-  try {
-    port = Number(fs.readFileSync(path.join(profile, 'DevToolsActivePort'), 'utf8').split('\n')[0]) || null;
-  } catch {}
-  if (!port) await new Promise((r) => setTimeout(r, 200));
-}
+for (let i = 0; i < 150 && !(port = devPort()); i++) await new Promise((r) => setTimeout(r, 200));
 if (!port) halt('Chrome did not open its debugging port', 1);
 const ws = new WebSocket((await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()).webSocketDebuggerUrl);
 await new Promise((res, rej) => Object.assign(ws, { onopen: res, onerror: rej }));
@@ -190,13 +175,8 @@ handlers['Runtime.exceptionThrown'] = (p) => log(`page exception: ${p.exceptionD
 let active = ownerS;
 handlers['Runtime.bindingCalled'] = async (p) => {
   if (p.name !== '__fdRunnerSign') return;
-  let msg;
-  try {
-    msg = JSON.parse(p.payload);
-  } catch {
-    return;
-  }
-  let expr;
+  let msg, expr;
+  try { msg = JSON.parse(p.payload); } catch { return; } // prettier-ignore
   try {
     const r = await active.request({ method: String(msg.method), params: Array.isArray(msg.params) ? msg.params : [] });
     expr = `window.__fdRunnerReply(${Number(msg.id)}, true, ${JSON.stringify(r ?? null)})`;
@@ -249,10 +229,8 @@ async function ev(expression) {
 async function waitFor(expr, ms, what) {
   const end = Date.now() + ms;
   while (Date.now() < end) {
-    try {
-      const v = await ev(expr);
-      if (v) return v;
-    } catch {}
+    const v = await ev(expr).catch(() => null);
+    if (v) return v;
     await sleep(300);
   }
   halt(`${what} (page status: ${await statusText().catch(() => 'unknown')})`);

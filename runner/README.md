@@ -34,9 +34,13 @@ gh workflow run mainnet-session.yml --repo bongbongcrypto/front-desk --ref main 
 The run id to resume from is the number in the URL of the previous phase's run, or the first column of
 `gh run list --repo bongbongcrypto/front-desk --workflow mainnet-session.yml`. Add `-f resume_run_id=<that number>`.
 
-The workflow file must be on `main` first (GitHub runs `workflow_dispatch` from the default branch), and the
-`mainnet` Environment should keep its branch rule (main alone) and get a required reviewer, so every phase waits for
-the owner's approval in the Actions tab before the key is read.
+The workflow file must be on `main` first (GitHub runs `workflow_dispatch` from the default branch). The `mainnet`
+Environment admits `main` alone; it has no required reviewer, so the dispatch command is the approval. Adding the
+owner as a required reviewer makes every phase wait for a click in the Actions tab before the key is read.
+
+The key must belong to a fresh account: no transaction ever sent from it on X Layer (nonce 0), and the derived
+visitor likewise. The runner explains every nonce by its own ledger; preflight stops on an account that has sent
+before.
 
 ## Phases
 
@@ -78,7 +82,8 @@ in rows 10 to 12 needs the rebuilt page, so either split sends the same transact
 Before it signs: another chain on the node or in the request; a request outside a row click; a second transaction in
 one click; a target, selector or value the row does not send (`rules.mjs`; the desk is the address of the owner's own
 deploy, the visitor the derived account); a contract creation outside row 8 or a second one; a waiting transaction
-of the account; a chain nonce other than the ledger count (a transaction the runner did not sign); this run's spend
+of the account; a chain nonce other than the ledger count (a transaction the runner did not sign; a count below the
+ledger is read again for up to 30 s, since a load-balanced node can answer from a block behind); this run's spend
 plus this transaction's value and gas limit over `spend_cap_wei`. It signs a legacy transaction at eth_gasPrice plus
 the base fee, with the node's gas estimate plus 30 %, and checks that the signature recovers to the account.
 
