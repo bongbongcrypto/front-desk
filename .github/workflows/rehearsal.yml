@@ -123,7 +123,7 @@ jobs:
           SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" TAPEKIT_DIR=lib/tapekit node runner/test-guards.mjs 2>&1 | tee "$RUNNER_TEMP/logs/guards.log"
       - name: The cap refuses end to end (session 1 with a cap of 1000 wei sends nothing)
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           STATE="$RUNNER_TEMP/cap-state" OUT="$RUNNER_TEMP/out-cap" SPEND_CAP_WEI=1000 SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" \
             node runner/session.mjs session1 2>&1 | tee "$RUNNER_TEMP/logs/cap.log"
           code=${PIPESTATUS[0]}
@@ -139,7 +139,7 @@ jobs:
           STATE="$RUNNER_TEMP/state" OUT="$RUNNER_TEMP/out" SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" node runner/session.mjs preflight 2>&1 | tee "$RUNNER_TEMP/logs/preflight.log"
       - name: session1, killed after step 3, then killed between the deploy broadcast and the page saving it
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           for crash in desk-open:after-step deploy:after-broadcast; do
             STATE="$RUNNER_TEMP/state" OUT="$RUNNER_TEMP/out" RUNNER_CRASH_AT="$crash" SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" \
               node runner/session.mjs session1 2>&1 | tee -a "$RUNNER_TEMP/logs/session1-crash.log"
@@ -148,6 +148,7 @@ jobs:
             [[ "$code" == 137 ]] || { echo "the run with RUNNER_CRASH_AT=$crash ended with $code, not 137 (killed)"; exit 1; }
             echo "killed at $crash (exit 137)" | tee -a "$GITHUB_STEP_SUMMARY"
           done
+          set -e
           SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" node runner/scan.mjs scan "$RUNNER_TEMP/scan-crash.json" "$RUNNER_TEMP/state"
           node runner/scan.mjs gate "$RUNNER_TEMP/scan-crash.json" "$RUNNER_TEMP/state" "$RUNNER_TEMP/upload-crash"
       - name: Upload the state the killed run left
@@ -204,7 +205,7 @@ jobs:
       - name: Leak scan of every log and artifact (and the scan bites on a planted copy)
         if: ${{ !cancelled() }}
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           [[ -s "$RUNNER_TEMP/throwaway.key" ]] || { echo "no throwaway key was made (an earlier step failed); nothing to scan for"; exit 1; }
           mkdir -p "$RUNNER_TEMP/plant"
           printf 'x%sx\n' "$(cat "$RUNNER_TEMP/throwaway.key" | tr a-f A-F)" > "$RUNNER_TEMP/plant/planted.txt"
