@@ -2,22 +2,25 @@
 // calls bridged over CDP to the Node signer (runner/sign.mjs). GitHub Actions only.
 //   MODE=rehearsal|mainnet STATE=<dir> OUT=<dir> CONSOLE_HTML=web/dist/console.html SIGNER_RPC=<url>
 //   SIGNER_KEY=<hex> EXPECTED_ADDRESS=<0x..> SPEND_CAP_WEI=<wei> SESSION_BUDGET_WEI=<wei> node runner/session.mjs <phase>
-//   optional: SITE_KEY_DECISION=derive|0x<64 hex> (row 7), REBUILD_HASHES=<hashes> (rebuild), ACCEPT_CONSOLE_SHA=<sha>
+//   optional: SITE_KEY_DECISION=derive|0x<64 hex> (row 7), REBUILD_HASHES=<hashes> (rebuild), ACCEPT_CONSOLE_SHA=<sha>,
+//   MAX_GAS_PRICE_WEI=<wei> (the ceiling of a replacement's gas price, default 200000000 = 0.2 gwei)
 // Phases: preflight (sends nothing) | session1 (rows 1-9) | note (rows 10-12, the note page built for the desk, the
 // visitor's note) | withdraw (rows 14-15) | session2 (gateway name, the note page published as the site file) |
 // rebuild (sends nothing: the ledger rebuilt from transaction hashes checked on the chain, after a lost runner).
 // A row is clicked when it reads ready; the run halts on the first row that is neither done nor ready after its
 // click, prints its line and exits 2. A signer refusal exits 3. Every sending phase first prices the rest of the
 // session (fees read from the chain, gas at the per-step ceilings) and halts when the balance or the session budget
-// cannot pay it. Rehearsal only: REROUTE_RPC sends the two X Layer hosts of the page to a fork;
-// RUNNER_CRASH_AT=<step>:before-broadcast|after-broadcast|after-step kills the process there.
+// cannot pay it. Before that, a transaction of an earlier run is mined, sent again, or (sending phases, after the wait)
+// replaced at a higher price up to MAX_GAS_PRICE_WEI. Rehearsal only: REROUTE_RPC sends the two X Layer hosts of the
+// page to a fork; RUNNER_CRASH_AT=<step>:before-broadcast|after-broadcast|after-step kills the process there;
+// RUNNER_FAULT=note:out-of-gas signs the visitor's note with 90 % of the gas estimate, so it is mined and fails.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { readKey, addressOf, visitorKey, tap10KeyPair, createSigner, openLedger, rpcCall, priceRule, costOf } from './sign.mjs';
+import { readKey, addressOf, visitorKey, tap10KeyPair, createSigner, openLedger, rpcCall, priceRule, spendOf } from './sign.mjs';
 import { rulesFrom, readFees } from './rules.mjs';
 import { scanFiles, writeResult } from './scan.mjs';
 import { restOfSession, noteConfig, rebuildLedger, fdConfigOf } from './state.mjs';
@@ -48,14 +51,20 @@ const vkey = visitorKey(key);
 const secrets = [hexOf(key), hexOf(vkey)];
 const REROUTE = env.REROUTE_RPC || '';
 const CRASH = env.RUNNER_CRASH_AT || '';
+const FAULT = env.RUNNER_FAULT || '';
 const RPC = env.SIGNER_RPC || 'https://rpc.xlayer.tech';
-if (MODE === 'mainnet' && (REROUTE || CRASH || RPC !== 'https://rpc.xlayer.tech')) die('mainnet mode takes no REROUTE_RPC, RUNNER_CRASH_AT or other SIGNER_RPC');
+if (MODE === 'mainnet' && (REROUTE || CRASH || FAULT || RPC !== 'https://rpc.xlayer.tech')) die('mainnet mode takes no REROUTE_RPC, RUNNER_CRASH_AT, RUNNER_FAULT or other SIGNER_RPC');
+if (FAULT && FAULT !== 'note:out-of-gas') die('RUNNER_FAULT must be note:out-of-gas');
 const OWNER = addressOf(key);
 const VISITOR = addressOf(vkey);
 if (lower(env.EXPECTED_ADDRESS || '') !== OWNER) die(`the key belongs to ${checksum(OWNER)}, not to EXPECTED_ADDRESS`);
 if (!/^[1-9][0-9]{0,24}$/.test(env.SPEND_CAP_WEI || '')) die('SPEND_CAP_WEI must be a whole number of wei');
 if (!/^[1-9][0-9]{0,24}$/.test(env.SESSION_BUDGET_WEI || '')) die('SESSION_BUDGET_WEI must be a whole number of wei');
 const CAP = BigInt(env.SPEND_CAP_WEI);
+// the most a replacement of a waiting transaction may pay a gas unit: 0.2 gwei by default, 5 x the mainnet price rule
+// of 2026-12-06 (40000001 wei)
+const MAX_GAS_PRICE = env.MAX_GAS_PRICE_WEI || '200000000';
+if (!/^[1-9][0-9]{0,17}$/.test(MAX_GAS_PRICE)) die('MAX_GAS_PRICE_WEI must be a whole number of wei below 1 OKB a gas unit');
 const BUDGET = BigInt(env.SESSION_BUDGET_WEI); // every run of the session together, the owner's account
 const VISITOR_CAP = 2000000000000000n; // 0.002 OKB: the postage and its gas, from the 3 x floor the owner sends
 const STATE = path.resolve(env.STATE || 'runner-state');
@@ -144,10 +153,10 @@ const crashAt = (when) => (e) => {
     process.kill(process.pid, 'SIGKILL');
   }
 };
-const signerOf = (k, cap, readOnly) => createSigner({ key: k, rpcUrl: RPC, capWei: cap, budgetWei: k === key ? BUDGET : VISITOR_CAP, ledger, rules, run: RUN, phase: PHASE, readOnly, onSigned: crashAt('before-broadcast'), onBroadcast: crashAt('after-broadcast'), log });
+const signerOf = (k, cap, readOnly, gasPercent = 130n) => createSigner({ key: k, rpcUrl: RPC, capWei: cap, budgetWei: k === key ? BUDGET : VISITOR_CAP, ledger, rules, run: RUN, phase: PHASE, readOnly, maxGasPriceWei: MAX_GAS_PRICE, gasPercent, onSigned: crashAt('before-broadcast'), onBroadcast: crashAt('after-broadcast'), log });
 const ownerS = signerOf(key, CAP, READ_ONLY);
-const visitorS = signerOf(vkey, VISITOR_CAP, PHASE !== 'note');
-log(`runner ${MODE} ${PHASE}, run ${RUN}: owner ${checksum(OWNER)}, visitor ${checksum(VISITOR)}, cap ${CAP} wei, session budget ${BUDGET} wei, console ${consoleSha}`);
+const visitorS = signerOf(vkey, VISITOR_CAP, PHASE !== 'note', FAULT === 'note:out-of-gas' ? 90n : 130n);
+log(`runner ${MODE} ${PHASE}, run ${RUN}: owner ${checksum(OWNER)}, visitor ${checksum(VISITOR)}, cap ${CAP} wei, session budget ${BUDGET} wei, replacement price ceiling ${MAX_GAS_PRICE} wei, console ${consoleSha}`);
 if (PHASE === 'rebuild') {
   try {
     const n = await rebuildLedger({ call, ledger, hashes: env.REBUILD_HASHES || '', owner: OWNER, visitor: VISITOR, CFG, transistors, run: RUN, log });
@@ -156,16 +165,12 @@ if (PHASE === 'rebuild') {
     halt(`rebuild: ${e.message}`);
   }
 }
-// a transaction signed in an earlier run is mined, or sent again as the same bytes, before anything else; a phase that
-// sends nothing never sends it again
+// a transaction signed in an earlier run is mined, or sent again as the same bytes, before anything else; one still
+// waiting after 3 minutes is replaced at a higher price (same nonce, step, target, value and data; at most 3 times,
+// never above MAX_GAS_PRICE_WEI). A phase that sends nothing never sends or replaces it
 for (const s of [ownerS, visitorS]) {
-  let open = [];
-  for (let i = 0; i < 60; i++) {
-    open = await s.reconcile({ resend: true });
-    if (!open.length || s.state.held) break;
-    await new Promise((r) => setTimeout(r, 3000));
-  }
-  if (s.state.held) halt(s.state.held);
+  const { open, held } = await s.settle();
+  if (held) halt(held);
   if (open.length) halt(`saved transaction ${open[0].hash} (step ${open[0].step}, nonce ${open[0].nonce}) is not mined; nothing is sent until it is`);
 }
 
@@ -177,7 +182,7 @@ async function priceTheRest() {
   const chunks = fs.existsSync(notePage) ? Math.ceil(fs.statSync(notePage).size / 24000) : 6;
   const r = restOfSession({ ledger, owner: OWNER, fees, CFG, gasPrice, chunks });
   const bal = BigInt(await call('eth_getBalance', [OWNER, 'latest']));
-  const spent = ledger.charged(OWNER).reduce((a, e) => a + costOf(e), 0n);
+  const spent = spendOf(ledger.charged(OWNER)); // once per nonce, as the signer counts it
   log(`the rest of the session: ${r.left.join(', ') || 'no row'} and ${r.fileLeft} file chunk(s), ${r.values} wei in fees and transfers plus ${r.gas} gas at ${gasPrice} wei, ${r.total} wei (fees now: ${Object.entries(fees).map(([k, v]) => `${k} ${v}`).join(', ')}); balance ${bal} wei; spent so far ${spent} wei of the ${BUDGET} wei session budget`);
   if (r.total > bal) halt(`the rest of the session may cost ${r.total} wei and the balance is ${bal} wei: nothing is sent`);
   if (spent + r.total > BUDGET) halt(`the session has spent ${spent} wei and the rest may cost ${r.total} wei, over the session budget of ${BUDGET} wei: nothing is sent`);
@@ -476,8 +481,13 @@ async function note() {
   for (const [id, n] of ROWS.note) await row(id, n);
   const f = await facts();
   await buildNotePage(f);
-  const vNonce = BigInt(await call('eth_getTransactionCount', [VISITOR, 'latest']));
-  if (vNonce > 0n) log(`the visitor has sent ${vNonce} transaction(s); its note is not sent again`);
+  // the note is skipped only after a delivery: the visitor's own note mined with status 1 (its receipt in the ledger).
+  // A note mined with status 0 delivered nothing, so a new one is sent at the next nonce, within the visitor's cap and
+  // budget; a waiting visitor transaction was settled above, and the signer refuses while one is waiting
+  const notes = ledger.live(VISITOR).filter((e) => e.step === 'note');
+  const delivered = notes.find((e) => e.receipt && e.receipt.status === '0x1');
+  for (const e of notes.filter((x) => x !== delivered)) log(`the visitor's note ${e.hash} (nonce ${e.nonce}) ended with status ${e.receipt ? e.receipt.status : e.status}; it delivered nothing`);
+  if (delivered) log(`the visitor's note ${delivered.hash} (nonce ${delivered.nonce}) is mined with status 1; it is not sent again`);
   else {
     active = visitorS;
     await nav('/note/index.html');

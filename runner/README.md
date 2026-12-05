@@ -45,6 +45,8 @@ gh secret delete XLAYER_DEMO_PRIVATE_KEY --env mainnet --repo bongbongcrypto/fro
 The run id to resume from is the number in the URL of the previous phase's run, or the first column of
 `gh run list --repo bongbongcrypto/front-desk --workflow mainnet-session.yml`. Add `-f resume_run_id=<that number>`.
 `session_budget_wei` defaults to 260000000000000000 (0.26 OKB) for the whole session over all runs.
+`max_gas_price_wei` defaults to 200000000 (0.2 gwei, 5 x the price the runner paid on 2026-12-06): the most a
+replacement of a waiting transaction may pay a gas unit (see "Resume").
 
 The workflow file must be on `main` first (GitHub runs `workflow_dispatch` from the default branch).
 
@@ -78,7 +80,7 @@ console checks each fee on the chain again before it is sent.
 |---|---|---|---|---|---|
 | `preflight` | the key gives `expected_address`; both X Layer hosts answer chain 196 to the runner and to the page with nothing in between; the balance covers the cap; the nonce equals the ledger; the rest of the session fits the balance and the budget; console row 1 is ready and `mint(NAND, 2)` passes `eth_call`. A saved transaction that never reached the chain is reported and not sent: preflight stops and names the phase to run | nothing | 0 | the balance the next phases need, 260000000000000000 | none, or any phase |
 | `session1` | console rows 1 to 9: two NAND transistors in one purchase, two circuits taped out and opened, the site key, the desk deployed and read back, the hand-over | 8 transactions | 0.16328 OKB in fees (0.00068 + 2 x 0.0013 + 2 x 0.08) plus 3.53 million gas, 0.16342 OKB | 200000000000000000 | preflight |
-| `note` | rows 10 to 12 (switch-on, consent message, the visitor funded with 3 x 0.0005 OKB); then the note page built in the job for the new desk and site; the visitor sends one note from it; row 13 must read done | 3 owner transactions, 1 visitor transaction | 0.0015 OKB to the visitor plus 0.36 million gas, 0.00151 OKB; the visitor pays the 0.0005 OKB postage and 0.40 million gas from it | 10000000000000000 | session1 |
+| `note` | rows 10 to 12 (switch-on, consent message, the visitor funded with 3 x 0.0005 OKB); then the note page built in the job for the new desk and site; the visitor sends one note from it, unless its own note is already mined with status 1 (a note mined with status 0 delivered nothing, and the next note run sends a new one at the next nonce within the visitor's cap); row 13 must read done | 3 owner transactions, 1 visitor transaction | 0.0015 OKB to the visitor plus 0.36 million gas, 0.00151 OKB; the visitor pays the 0.0005 OKB postage and 0.40 million gas from it | 10000000000000000 | session1 |
 | `withdraw` | rows 14 and 15: the site share and the desk share back to the owner | 2 transactions | 0.08 million gas, under 0.00001 OKB; 0.0005 OKB comes back | 10000000000000000 | note |
 | `session2` | row B, the gateway name for 1 month (monthly fee 0 when the rehearsal read it), then row F, the note page published in 24,000-byte chunks and read back | 1 + one per chunk: 6 for the 114,213-byte page in 5 chunks | 25.9 million gas, 0.00104 OKB | 30000000000000000 | withdraw |
 | `rebuild` | after a lost runner (no state uploaded): the owner gives `rebuild_hashes`, the owner's and the visitor's transaction hashes of the lost run (from its job log lines "signed step ... hash", or from the explorer page of the address); each must be mined, sent by the owner or the visitor and recognised by the console's own rules as one of its rows; the ledger then must explain the chain nonce of both accounts. The next phase resumes from this run and pastes the transactions into the console | nothing | 0 | any, e.g. 1 | the last run that uploaded a state, or none |
@@ -130,16 +132,24 @@ Before it signs: another chain on the node or in the request; a request outside 
 one click; a target, selector or value the row does not send (`rules.mjs`; the desk is the address of the owner's own
 deploy, the visitor the derived account); a paid row whose value is not the fee the chain asks for at that moment;
 a contract creation outside row 8, or a second one while the first is waiting or succeeded (a reverted deploy does
-not block a new one); a waiting transaction of the account; a chain nonce other than the ledger's nonce count (a
+not block a new one, nor a rejected one the node does not know); a waiting transaction of the account; a rejected
+transaction the node does not know at another nonce or of another step than the one being clicked; a chain nonce other
+than the ledger's nonce count (a
 transaction the runner did not sign; a count below the ledger is read again for up to 30 s, since a load-balanced
 node can answer from a block behind); this run's spend plus this transaction's value and gas limit over
 `spend_cap_wei`; the spend of every run of the session plus this transaction over `session_budget_wei`. It signs a
 legacy transaction at eth_gasPrice plus the base fee, with the node's gas estimate plus 30 %, and checks that the
 signature recovers to the account.
 
+Spend is counted once per nonce: the mined transaction of a nonce, or while none of it is mined the largest reserve
+(value plus gas limit times price) among the transactions signed for it, since only one of them can be mined. A run's
+cap counts what it signed and what it broadcast again, whichever run signed it first.
+
 A broadcast the node answers with an error is marked rejected, never "not sent": every later reconcile looks it up
-again, and it is live again (and counted) as soon as the chain knows it. Until a mined transaction of the same nonce
-replaces it, its reserve counts against the cap and the budget.
+again, and it is live again (and counted) as soon as the chain knows it. While the node does not know it, a sending
+phase broadcasts its bytes again at the start (they can be mined once), and the same step may sign a new
+transaction of the same nonce in its place; the rejected one stays in the ledger and counted (once, with its nonce)
+until a transaction of that nonce is mined, so it is recognised if it lands.
 
 ## Resume
 
@@ -150,6 +160,14 @@ signed bytes (it can be mined once) by a sending phase, after the chain id, the 
 checked (preflight and rebuild never send it; they stop and name the phase to run), the run waits until every ledger
 transaction is mined, and a mined one the console never saved is pasted into the console's recovery field. The
 console's own rules then decide each row from the chain.
+
+A transaction the chain holds but does not mine (a base fee above its price) is not left for ever: after 3 minutes of
+waiting in the run, a sending phase signs the same transaction (same nonce, row, target, value, calldata and gas
+limit, read from its own signed bytes) at a higher price, the price rule now and at least 25 % over every price signed
+for that nonce, and waits again, at most 3 times. It is refused above `max_gas_price_wei`, over the run's cap or the
+session budget (the nonce counted once) or the balance, and the run stops and says why. Both stay in the ledger; the
+one that is mined is kept and the other is marked replaced. The console sets aside a saved hash that no node knows
+once the account nonce is past it, and the runner pastes the mined replacement. preflight and rebuild never replace.
 
 The state is uploaded whatever way the session ends: `run-phase.sh` runs the session, and when the session process
 was killed before it wrote its leak-scan result (out of memory, SIGKILL) it scans the state in the same step, so the
@@ -176,14 +194,21 @@ site key secret, as hex, raw bytes and base64. A file written after the scan is 
 block with a throwaway key funded with exactly 0.26 OKB. It kills the driver three times in session 1 (after row 3,
 between signing and broadcasting row 6, after broadcasting row 8) and checks that `run-phase.sh` scanned each killed
 state; runs preflight on the unsent row 6 and checks it holds it; resumes session1, which resends row 6 once and
-stops at row 7 without a site key decision; resumes once through the same artifact download; checks that
+stops at row 7 without a site key decision; resumes once through the same artifact download; sends the visitor's
+note with too little gas so it is mined with status 0 and checks that the next note run sends a new one at nonce 1
+that is delivered; checks that
 `restore.sh` refuses another workflow file, a run off `main` and a phase out of order, and that mainnet mode refuses
 a state console with another fd-config or other bytes; reruns every phase to show nothing is sent twice; rebuilds
 the whole ledger from its hashes alone and resumes session2 from it with an empty console store; tests each refusal
 (cap, session budget, fee, allow-list, reverted deploy, a rejected broadcast that was mined, resend held by a
-read-only or capped signer); prints the spend per phase at the fork's gas price and at the mainnet price, fails when
-the session does not fit in 0.26 OKB less 10 %, and scans every log and artifact for the key. Its first step fails
-when the key is a repository secret, as the mainnet workflow's first job does.
+read-only or capped signer); on scratch accounts derived from the throwaway key: a resend counts against the cap of
+the run that sends it, a rejected deploy the node never knew is replaced by a new deploy of the same nonce, two
+rejected transfers of one nonce reserve once and the next run sends the bytes again, and with mining switched off a
+waiting transfer is not replaced by a read-only signer, before the wait, above the ceiling or over the cap, and is
+replaced once at a higher price otherwise; prints the spend per phase at the fork's gas price and at the mainnet
+price, fails when the session does not fit in 0.26 OKB less 10 %, and scans every log and artifact for the key. It
+parses every inline `run:` block of the mainnet workflow with `bash -n` (Actions expressions replaced by a
+placeholder). Its first step fails when the key is a repository secret, as the mainnet workflow's first job does.
 
 ## Not verified
 
@@ -192,8 +217,13 @@ when the key is a repository secret, as the mainnet workflow's first job does.
 - The in-page check that both real hosts answer the page directly runs on mainnet alone (the rehearsal reroutes them
   to the fork).
 - The rehearsal resumes from one artifact of its own run; the mainnet chain of runs (preflight, then each phase from
-  the run before, with the file, branch and event checks in `restore.sh`) has not run, and those checks are bitten
-  only by the refusals, never passed on a real `main` dispatch.
+  the run before) has not run. The file, branch, event and repository checks of `restore.sh` are bitten by the
+  refusals and passed (the accept side) by the run metadata of the latest dispatched run on `main` of this
+  repository, which then fails at its missing artifact; no state has been restored from a real mainnet phase.
+- A base fee above the runner's price is not rehearsed: the fork mines at its own price. The replacement is tested
+  with mining switched off, on a scratch transfer, not on a console row; the console's handling of a replaced
+  hash (set aside, the replacement pasted) is read from its code, not run.
+- The failed visitor note is made by signing it with 90 % of the gas estimate (out of gas), not by a desk refusal.
 - A step killed together with its shell (the job lost, or killed after the cancel grace period) writes no scan result
   and uploads nothing; the `rebuild` phase is the way back. On mainnet the hashes come from the job log or the
   explorer by hand; the rehearsal gives them from its own ledger.

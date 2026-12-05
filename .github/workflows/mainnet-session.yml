@@ -37,6 +37,10 @@ on:
         description: 'rebuild only: the transaction hashes of the owner and the visitor a lost run sent, comma separated'
         required: false
         default: ''
+      max_gas_price_wei:
+        description: 'Most a replacement of a waiting transaction may pay a gas unit, in wei (default 0.2 gwei, 5 x the price of 2026-12-06)'
+        required: true
+        default: '200000000'
       accept_console_sha:
         description: 'Only when main changed the console bytes (not its config) since the session began: the sha256 of the session console file'
         required: false
@@ -81,6 +85,7 @@ jobs:
       SITE_KEY_DECISION: ${{ inputs.site_key }}
       REBUILD_HASHES: ${{ inputs.rebuild_hashes }}
       ACCEPT_CONSOLE_SHA: ${{ inputs.accept_console_sha }}
+      MAX_GAS_PRICE_WEI: ${{ inputs.max_gas_price_wei }}
       CONFIRM: ${{ inputs.confirm }}
       MODE: mainnet
       SIGNER_RPC: https://rpc.xlayer.tech
@@ -95,6 +100,7 @@ jobs:
           [[ "$EXPECTED_ADDRESS" =~ ^0x[0-9a-fA-F]{40}$ ]] || { echo "expected_address is not an address"; exit 1; }
           [[ "$SPEND_CAP_WEI" =~ ^[1-9][0-9]{0,17}$ ]] || { echo "spend_cap_wei must be a whole number of wei below 1 OKB"; exit 1; }
           [[ "$SESSION_BUDGET_WEI" =~ ^[1-9][0-9]{0,17}$ ]] || { echo "session_budget_wei must be a whole number of wei below 1 OKB"; exit 1; }
+          [[ "$MAX_GAS_PRICE_WEI" =~ ^[1-9][0-9]{0,11}$ ]] || { echo "max_gas_price_wei must be a whole number of wei below 1000 gwei"; exit 1; }
           [[ -z "$RESUME_RUN_ID" || "$RESUME_RUN_ID" =~ ^[0-9]{1,20}$ ]] || { echo "resume_run_id must be a run id"; exit 1; }
           [[ -z "$SITE_KEY_DECISION" || "$SITE_KEY_DECISION" == derive || "$SITE_KEY_DECISION" =~ ^0x[0-9a-fA-F]{64}$ ]] || { echo "site_key must be empty, derive, or 0x and 64 hex digits"; exit 1; }
           [[ -z "$ACCEPT_CONSOLE_SHA" || "$ACCEPT_CONSOLE_SHA" =~ ^[0-9a-f]{64}$ ]] || { echo "accept_console_sha must be 64 lower-case hex digits"; exit 1; }
@@ -104,7 +110,7 @@ jobs:
             [[ -z "$REBUILD_HASHES" ]] || { echo "rebuild_hashes is for the rebuild phase alone"; exit 1; }
           fi
           if [[ "$PHASE" =~ ^(note|withdraw|session2)$ && -z "$RESUME_RUN_ID" ]]; then echo "phase $PHASE continues a session: give resume_run_id"; exit 1; fi
-          echo "phase $PHASE, owner $EXPECTED_ADDRESS, cap $SPEND_CAP_WEI wei, session budget $SESSION_BUDGET_WEI wei, resume ${RESUME_RUN_ID:-none}, site key ${SITE_KEY_DECISION:-not given}" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "phase $PHASE, owner $EXPECTED_ADDRESS, cap $SPEND_CAP_WEI wei, session budget $SESSION_BUDGET_WEI wei, replacement price ceiling $MAX_GAS_PRICE_WEI wei, resume ${RESUME_RUN_ID:-none}, site key ${SITE_KEY_DECISION:-not given}" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Check out (plain git)
         env:
           GH_TOKEN: ${{ github.token }}

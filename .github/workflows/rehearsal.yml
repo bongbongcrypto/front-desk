@@ -94,11 +94,39 @@ jobs:
           assert len(keyed) == 1 and keyed[0]['env'] == {'SIGNER_KEY': KEY} and keyed[0] in s['steps'], 'the key is read in one step of the session job'
           assert 'bash runner/run-phase.sh' in keyed[0]['run'] and 'node ' not in keyed[0]['run'], 'the keyed step runs run-phase.sh alone'
           assert 'runner/restore.sh "$RESUME_RUN_ID" runner-state "$RUNNER_TEMP/state" .github/workflows/mainnet-session.yml "$PHASE"' in text
-          assert 'set -x' not in text and 'REROUTE_RPC' not in text and 'RUNNER_CRASH_AT' not in text
+          assert 'set -x' not in text and 'REROUTE_RPC' not in text and 'RUNNER_CRASH_AT' not in text and 'RUNNER_FAULT' not in text
+          assert on['workflow_dispatch']['inputs']['max_gas_price_wei']['default'] == '200000000', 'the replacement price ceiling default is not 0.2 gwei'
           rrefs = re.findall(r'\$\{\{[^}]*\bsecrets\b[^}]*\}\}', rtext)
           assert rrefs == [HAS] and len(re.findall(r'secrets\.\w+', rtext)) == 1, f'the rehearsal reads a secret: {rrefs}'
           assert all('environment' not in j for j in r['jobs'].values()), 'the rehearsal names an environment'
           print('mainnet-session: workflow_dispatch alone; a repository-key check outside the environment; environment mainnet; the key in one step that runs run-phase.sh; restore checks file, branch, event and phase. Rehearsal: no secret value, no environment')
+          EOF
+      - name: Every inline run block of the mainnet workflow parses with bash -n (and the check bites on a broken block)
+        run: |
+          set -euo pipefail
+          python3 - <<'EOF'
+          import re, subprocess, tempfile, yaml
+          M = '.github/workflows/mainnet-session.yml'
+          m = yaml.safe_load(open(M))
+          # an Actions expression is replaced by a placeholder word; the pattern is escaped, so Actions does not evaluate it here
+          expr = re.compile(r'\$\{\{.*?\}\}', re.S)
+          def parses(script):
+              with tempfile.NamedTemporaryFile('w', suffix='.sh', delete=False) as f:
+                  f.write(expr.sub('PLACEHOLDER', script))
+              r = subprocess.run(['bash', '-n', f.name], capture_output=True, text=True)
+              return r.returncode == 0, r.stderr.strip()
+          n = 0
+          for jn, j in m['jobs'].items():
+              for st in j['steps']:
+                  if 'run' not in st:
+                      continue
+                  ok, err = parses(st['run'])
+                  assert ok, f"{jn} / {st.get('name')}: bash -n fails: {err}"
+                  n += 1
+          assert n >= 8, f'only {n} run blocks found in {M}'
+          ok, err = parses('if [[ -n "$PHASE" ]]; then\n  echo "no fi"\n')
+          assert not ok, 'bash -n accepted a block with no fi: the check does not bite'
+          print(f'{n} inline run blocks of {M} parse with bash -n; a planted block without fi is refused ({err})')
           EOF
       - name: forge build, the console build, and the trial note page build (as the mainnet workflow)
         run: |
@@ -140,7 +168,7 @@ jobs:
           echo "VISITOR=${visitor,,}" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/logs"
           echo "fork at block $FORK_BLOCK; owner $owner (cast agrees) funded with $BUDGET_WEI wei; visitor $visitor at 0" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Signer refusals through the provider entry (cap, budget, fee, allow-list, creation, chain, ledger, rejected, resend), TAP-10 key vs reference
+      - name: Signer refusals through the provider entry (cap, budget, fee, allow-list, creation, chain, ledger, rejected, resend, replacement), TAP-10 key vs reference
         run: |
           set -euo pipefail
           SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" TAPEKIT_DIR=lib/tapekit node runner/test-guards.mjs 2>&1 | tee "$RUNNER_TEMP/logs/guards.log"
@@ -278,11 +306,30 @@ jobs:
           p=$(node -e 'console.log(require(process.argv[1]).phase)' "$RUNNER_TEMP/state2/results.json")
           [[ "$p" == session1 ]] || { echo "preflight left the state's phase as $p, not session1"; exit 1; }
           echo "preflight mid-session: nothing signed, the state still ends in session1" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: note (rows 10-12, the note page built for the desk, the visitor's note)
+      - name: note (rows 10-12, the note page built for the desk, the visitor's note); a first note that fails on the chain halts, and note again sends a new one
         run: |
-          set -euo pipefail
+          set +e -uo pipefail
+          L="$RUNNER_TEMP/logs/note-fault.log"
+          PHASE=note STATE="$RUNNER_TEMP/state2" OUT="$RUNNER_TEMP/out" SCAN_RESULT="$RUNNER_TEMP/scan-note-fault.json" RUNNER_FAULT=note:out-of-gas SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" \
+            bash runner/run-phase.sh 2>&1 | tee "$L"
+          code=${PIPESTATUS[0]}
+          pkill -9 -f runner-chrome-profile || true
+          [[ "$code" == 2 ]] || { echo "the note run with a failing note ended with $code, not 2"; exit 1; }
+          grep -q 'the note send ended in failed' "$L" || { echo "the failing note did not stop the run"; exit 1; }
+          node -e '
+            const v = require(process.argv[1]).filter((e) => e.from === process.argv[2]);
+            if (v.length !== 1 || v[0].step !== "note" || !v[0].receipt || v[0].receipt.status !== "0x0") { console.error("the visitor ledger is not one failed note: " + JSON.stringify(v.map((e) => ({ step: e.step, status: e.status, receipt: e.receipt && e.receipt.status })))); process.exit(1); }
+          ' "$RUNNER_TEMP/state2/ledger.json" "$VISITOR" || exit 1
+          set -e
           PHASE=note STATE="$RUNNER_TEMP/state2" OUT="$RUNNER_TEMP/out" SCAN_RESULT="$RUNNER_TEMP/scan-note.json" SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" \
             bash runner/run-phase.sh 2>&1 | tee "$RUNNER_TEMP/logs/note.log"
+          grep -q 'ended with status 0x0; it delivered nothing' "$RUNNER_TEMP/logs/note.log" || { echo "the second note run did not see the failed note"; exit 1; }
+          grep -q 'note sent by the visitor' "$RUNNER_TEMP/logs/note.log" || { echo "the note was not sent again after the failed one"; exit 1; }
+          node -e '
+            const v = require(process.argv[1]).filter((e) => e.from === process.argv[2]).map((e) => `${e.nonce}:${e.receipt && e.receipt.status}`).join(",");
+            if (v !== "0:0x0,1:0x1") { console.error(`visitor transactions: ${v}, not a failed note at nonce 0 and a delivered one at nonce 1`); process.exit(1); }
+          ' "$RUNNER_TEMP/state2/ledger.json" "$VISITOR"
+          echo "a visitor note mined with status 0 did not block the note: the next run sent a new one at nonce 1 and it was delivered" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: withdraw (rows 14-15)
         run: |
           set -euo pipefail
