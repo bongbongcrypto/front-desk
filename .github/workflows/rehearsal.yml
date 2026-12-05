@@ -1,0 +1,223 @@
+name: rehearsal
+
+# The mainnet session runner (runner/) rehearsed end to end on an anvil fork of X Layer at the latest block. The key is
+# a throwaway made in this job and funded on the fork with exactly 0.26 OKB, the real account's balance. The same
+# runner/session.mjs runs every phase against the unmodified built console and note page; the page's two X Layer hosts
+# are sent to the fork in this workflow alone. The driver is killed twice in session 1 (after a step, and between a
+# broadcast and the page saving its hash) and resumed from the saved state, once through the artifact download the
+# mainnet workflow uses; the ledger and the chain must show no step sent twice. The signer's refusals (cap, allow-list
+# and the rest) are tested through the provider entry the page uses. Every log and artifact is searched for the key.
+# $0: the fork lives in the job. This workflow never names the mainnet environment or any secret.
+
+on:
+  push:
+    branches: [agent/claude/mainnet-runner]
+    paths:
+      - 'runner/**'
+      - '.github/workflows/rehearsal.yml'
+      - '.github/workflows/mainnet-session.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: rehearsal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rehearsal:
+    name: every phase on an X Layer fork with a throwaway key
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    env:
+      RPC: https://rpc.xlayer.tech
+      ANVIL: http://127.0.0.1:8545
+      BUDGET_WEI: '260000000000000000'
+      MODE: rehearsal
+      SIGNER_RPC: http://127.0.0.1:8545
+      REROUTE_RPC: http://127.0.0.1:8545
+      CONSOLE_HTML: web/dist/console.html
+      SPEND_CAP_WEI: '260000000000000000'
+    steps:
+      - name: Check out (plain git)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init -q .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 1 origin "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%H %s'
+      - name: Install pinned Node, the web packages, Foundry and the TapeKit reference module
+        run: bash ci/setup.sh node,web,foundry,tapekit
+      - name: Parse the runner and check the mainnet workflow's shape
+        run: |
+          set -euo pipefail
+          for f in runner/*.mjs; do node --check "$f"; done
+          bash -n runner/restore.sh
+          python3 - <<'EOF'
+          import yaml, sys
+          for f in ['.github/workflows/rehearsal.yml', '.github/workflows/mainnet-session.yml']:
+              yaml.safe_load(open(f))
+          m = yaml.safe_load(open('.github/workflows/mainnet-session.yml'))
+          on = m.get('on', m.get(True))
+          assert list(on.keys()) == ['workflow_dispatch'], f'mainnet-session triggers on {list(on.keys())}'
+          job = m['jobs']['session']
+          assert job['environment'] == 'mainnet' and m['concurrency']['cancel-in-progress'] is False
+          text = open('.github/workflows/mainnet-session.yml').read()
+          assert text.count('secrets.XLAYER_DEMO_PRIVATE_KEY') == 1, 'the key is read in one place'
+          assert 'set -x' not in text and 'REROUTE_RPC' not in text and 'RUNNER_CRASH_AT' not in text
+          r = open('.github/workflows/rehearsal.yml').read()
+          assert 'secrets.' not in r and 'environment:' not in r, 'the rehearsal names no secret and no environment'
+          print('mainnet-session: workflow_dispatch alone, environment mainnet, one key read, no overlap; rehearsal: no secret')
+          EOF
+      - name: forge build and the console build (as the console workflow)
+        run: |
+          set -euo pipefail
+          forge build
+          node web/build.mjs --page console --config web/console.config.json --artifact out/FrontDesk.sol/FrontDesk.json --out web/dist/console.html | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Start an anvil fork of X Layer at the latest block
+        run: |
+          set -euo pipefail
+          bn=$(curl -sf -H 'content-type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' "$RPC" | jq -r .result)
+          [[ "$bn" =~ ^0x[0-9a-fA-F]+$ ]] || { echo "no block number from $RPC"; exit 1; }
+          FORK_BLOCK=$((bn)) bash web/test/anvil-start.sh
+          echo "FORK_BLOCK=$((bn))" >> "$GITHUB_ENV"
+      - name: Throwaway key, funded with exactly 0.26 OKB on the fork
+        run: |
+          set -euo pipefail
+          umask 077
+          key=$(openssl rand -hex 32)
+          echo "::add-mask::$key"
+          printf '%s' "$key" > "$RUNNER_TEMP/throwaway.key"
+          SIGNER_KEY="$key" node runner/sign.mjs --address | tee "$RUNNER_TEMP/addresses.txt"
+          owner=$(awk '/^owner /{print $2}' "$RUNNER_TEMP/addresses.txt")
+          visitor=$(awk '/^visitor /{print $2}' "$RUNNER_TEMP/addresses.txt")
+          viacast=$(cast wallet address --private-key "0x$key")
+          [[ "${viacast,,}" == "${owner,,}" ]] || { echo "the runner derives $owner, cast derives $viacast"; exit 1; }
+          rpc() { curl -sf -H 'content-type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":$2}" "$ANVIL" | jq -r .result; }
+          for a in "$owner" "$visitor"; do
+            [[ "$(rpc eth_getCode "[\"$a\",\"latest\"]")" == 0x ]] || { echo "$a has code on the fork"; exit 1; }
+            [[ "$(rpc eth_getTransactionCount "[\"$a\",\"latest\"]")" == 0x0 ]] || { echo "$a has sent transactions"; exit 1; }
+          done
+          rpc anvil_setBalance "[\"$owner\",\"0x$(printf '%x' "$BUDGET_WEI")\"]" > /dev/null
+          rpc anvil_setBalance "[\"$visitor\",\"0x0\"]" > /dev/null
+          bal=$(rpc eth_getBalance "[\"$owner\",\"latest\"]")
+          [[ "$((bal))" == "$BUDGET_WEI" ]] || { echo "owner balance $((bal)), not $BUDGET_WEI"; exit 1; }
+          echo "EXPECTED_ADDRESS=$owner" >> "$GITHUB_ENV"
+          echo "OWNER=${owner,,}" >> "$GITHUB_ENV"
+          echo "VISITOR=${visitor,,}" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/logs"
+          echo "fork at block $FORK_BLOCK; owner $owner (cast agrees) funded with $BUDGET_WEI wei; visitor $visitor at 0" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Signer refusals through the provider entry (cap, allow-list, creation, chain, ledger), TAP-10 key vs reference
+        run: |
+          set -euo pipefail
+          SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" TAPEKIT_DIR=lib/tapekit node runner/test-guards.mjs 2>&1 | tee "$RUNNER_TEMP/logs/guards.log"
+      - name: The cap refuses end to end (session 1 with a cap of 1000 wei sends nothing)
+        run: |
+          set -uo pipefail
+          STATE="$RUNNER_TEMP/cap-state" OUT="$RUNNER_TEMP/out-cap" SPEND_CAP_WEI=1000 SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" \
+            node runner/session.mjs session1 2>&1 | tee "$RUNNER_TEMP/logs/cap.log"
+          code=${PIPESTATUS[0]}
+          pkill -9 -f runner-chrome-profile || true
+          [[ "$code" == 3 ]] || { echo "the capped run ended with $code, not 3 (signer refusal)"; exit 1; }
+          grep -q 'over the cap of 1000 wei' "$RUNNER_TEMP/logs/cap.log" || { echo "no cap refusal in the log"; exit 1; }
+          n=$(curl -sf -H 'content-type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getTransactionCount\",\"params\":[\"$OWNER\",\"latest\"]}" "$ANVIL" | jq -r .result)
+          [[ "$n" == 0x0 ]] || { echo "the capped run moved the nonce to $n"; exit 1; }
+          echo "cap refusal end to end: exit 3, nonce 0" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: preflight (sends nothing)
+        run: |
+          set -euo pipefail
+          STATE="$RUNNER_TEMP/state" OUT="$RUNNER_TEMP/out" SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" node runner/session.mjs preflight 2>&1 | tee "$RUNNER_TEMP/logs/preflight.log"
+      - name: session1, killed after step 3, then killed between the deploy broadcast and the page saving it
+        run: |
+          set -uo pipefail
+          for crash in desk-open:after-step deploy:after-broadcast; do
+            STATE="$RUNNER_TEMP/state" OUT="$RUNNER_TEMP/out" RUNNER_CRASH_AT="$crash" SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" \
+              node runner/session.mjs session1 2>&1 | tee -a "$RUNNER_TEMP/logs/session1-crash.log"
+            code=${PIPESTATUS[0]}
+            pkill -9 -f runner-chrome-profile || true
+            [[ "$code" == 137 ]] || { echo "the run with RUNNER_CRASH_AT=$crash ended with $code, not 137 (killed)"; exit 1; }
+            echo "killed at $crash (exit 137)" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" node runner/scan.mjs scan "$RUNNER_TEMP/scan-crash.json" "$RUNNER_TEMP/state"
+          node runner/scan.mjs gate "$RUNNER_TEMP/scan-crash.json" "$RUNNER_TEMP/state" "$RUNNER_TEMP/upload-crash"
+      - name: Upload the state the killed run left
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runner-state-crash
+          path: ${{ runner.temp }}/upload-crash/
+          retention-days: 7
+          if-no-files-found: error
+      - name: session1 resumed from that artifact (downloaded as the mainnet workflow does)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash runner/restore.sh "$GITHUB_RUN_ID" runner-state-crash "$RUNNER_TEMP/state2"
+          STATE="$RUNNER_TEMP/state2" OUT="$RUNNER_TEMP/out" SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" node runner/session.mjs session1 2>&1 | tee "$RUNNER_TEMP/logs/session1.log"
+          grep -q 'pasted the ledger transaction' "$RUNNER_TEMP/logs/session1.log" || { echo "the resumed run did not paste the deploy hash the page never saved"; exit 1; }
+          node runner/report.mjs "$RUNNER_TEMP/state2/ledger.json" --chain-rpc "$ANVIL"
+      - name: note (rows 10-12, the note page built for the desk, the visitor's note)
+        run: |
+          set -euo pipefail
+          STATE="$RUNNER_TEMP/state2" OUT="$RUNNER_TEMP/out" SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" node runner/session.mjs note 2>&1 | tee "$RUNNER_TEMP/logs/note.log"
+      - name: withdraw (rows 14-15)
+        run: |
+          set -euo pipefail
+          STATE="$RUNNER_TEMP/state2" OUT="$RUNNER_TEMP/out" SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" node runner/session.mjs withdraw 2>&1 | tee "$RUNNER_TEMP/logs/withdraw.log"
+      - name: session2 (gateway name, the note page published and read back)
+        run: |
+          set -euo pipefail
+          STATE="$RUNNER_TEMP/state2" OUT="$RUNNER_TEMP/out" SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" node runner/session.mjs session2 2>&1 | tee "$RUNNER_TEMP/logs/session2.log"
+      - name: A rerun of every phase sends nothing
+        run: |
+          set -euo pipefail
+          before=$(node -e 'console.log(require(process.argv[1]).length)' "$RUNNER_TEMP/state2/ledger.json")
+          for p in session1 note withdraw session2; do
+            STATE="$RUNNER_TEMP/state2" OUT="$RUNNER_TEMP/out-rerun" SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" node runner/session.mjs "$p" 2>&1 | tee -a "$RUNNER_TEMP/logs/rerun.log"
+          done
+          after=$(node -e 'console.log(require(process.argv[1]).length)' "$RUNNER_TEMP/state2/ledger.json")
+          [[ "$before" == "$after" ]] || { echo "the rerun signed $((after - before)) transactions"; exit 1; }
+          echo "a rerun of every phase signed nothing (ledger $before transactions)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Spend per phase at the fork and the mainnet gas price; no duplicate; within 0.26 OKB with a 10 % margin
+        run: |
+          set -euo pipefail
+          node runner/report.mjs "$RUNNER_TEMP/state2/ledger.json" --chain-rpc "$ANVIL" --mainnet-rpc "$RPC" \
+            --budget-wei "$BUDGET_WEI" --margin-bps 1000 --owner "$OWNER" | tee "$RUNNER_TEMP/logs/report.log"
+          node -e '
+            const r = require(process.argv[1]);
+            const steps = r.transactions.filter((t) => t.from === process.argv[2]).map((t) => t.step);
+            const want = ["desk-mint","desk-tapeout","desk-open","site-tapeout","site-open","site-key","deploy","handover","switch-on","consent","fund","withdraw-site","withdraw-desk","bind"];
+            for (const s of want) if (steps.filter((x) => x === s).length !== 1) { console.error(`step ${s} appears ${steps.filter((x) => x === s).length} times`); process.exit(1); }
+            if (!steps.includes("file") || !r.desk || !r.note || r.note.match !== "yes") { console.error("no file chunk, desk or matching note"); process.exit(1); }
+            console.log(`results: desk ${r.desk}, desk circuit #${r.deskId}, site circuit #${r.siteId}, site key ${r.siteKey}, note ${r.note.hash}, ${r.transactions.length} transactions`);
+          ' "$RUNNER_TEMP/state2/results.json" "$OWNER" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Leak scan of every log and artifact (and the scan bites on a planted copy)
+        if: ${{ !cancelled() }}
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/plant"
+          printf 'x%sx\n' "$(cat "$RUNNER_TEMP/throwaway.key" | tr a-f A-F)" > "$RUNNER_TEMP/plant/planted.txt"
+          if SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" node runner/scan.mjs scan "$RUNNER_TEMP/scan-plant.json" "$RUNNER_TEMP/plant"; then
+            echo "a planted key was not found: the scan does not bite"; exit 1
+          fi
+          rm -rf "$RUNNER_TEMP/plant"
+          cp "$RUNNER_TEMP/anvil.log" "$RUNNER_TEMP/logs/" 2>/dev/null || true
+          set -e
+          SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" node runner/scan.mjs scan "$RUNNER_TEMP/scan-final.json" \
+            "$RUNNER_TEMP/out" "$RUNNER_TEMP/out-rerun" "$RUNNER_TEMP/out-cap" "$RUNNER_TEMP/state2" "$RUNNER_TEMP/logs" | tee -a "$GITHUB_STEP_SUMMARY"
+          for d in out state2 logs; do node runner/scan.mjs gate "$RUNNER_TEMP/scan-final.json" "$RUNNER_TEMP/$d" "$RUNNER_TEMP/upload/$d"; done
+      - name: Upload the evidence (screenshots, results, logs) and the final state
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rehearsal-${{ github.sha }}
+          path: ${{ runner.temp }}/upload/
+          retention-days: 7
+          if-no-files-found: warn
