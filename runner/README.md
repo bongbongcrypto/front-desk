@@ -224,6 +224,9 @@ placeholder). Its first step fails when the key is a repository secret, as the m
   with mining switched off, on a scratch transfer, not on a console row; the console's handling of a replaced
   hash (set aside, the replacement pasted) is read from its code, not run.
 - The failed visitor note is made by signing it with 90 % of the gas estimate (out of gas), not by a desk refusal.
+  The fork prices gas at about 35 x mainnet, so the rehearsal gives the visitor back the failed note's gas before
+  the retry; on mainnet that gas is about 0.00002 OKB of the visitor's 0.0015 OKB. A retry the visitor's balance cannot
+  pay is refused by the signer.
 - A step killed together with its shell (the job lost, or killed after the cancel grace period) writes no scan result
   and uploads nothing; the `rebuild` phase is the way back. On mainnet the hashes come from the job log or the
   explorer by hand; the rehearsal gives them from its own ledger.

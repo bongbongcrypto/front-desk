@@ -320,6 +320,19 @@ jobs:
             const v = require(process.argv[1]).filter((e) => e.from === process.argv[2]);
             if (v.length !== 1 || v[0].step !== "note" || !v[0].receipt || v[0].receipt.status !== "0x0") { console.error("the visitor ledger is not one failed note: " + JSON.stringify(v.map((e) => ({ step: e.step, status: e.status, receipt: e.receipt && e.receipt.status })))); process.exit(1); }
           ' "$RUNNER_TEMP/state2/ledger.json" "$VISITOR" || exit 1
+          # the fork prices gas at about 35 x mainnet, so the failed note's gas (about 0.0005 OKB here, about 0.00002 OKB
+          # at the mainnet price) leaves the visitor short of the retry's reserve: that gas alone is given back on the fork
+          node -e '
+            const [file, v, url] = process.argv.slice(1);
+            const e = require(file).find((x) => x.from === v);
+            const cost = BigInt(e.receipt.gasUsed) * BigInt(e.receipt.effectiveGasPrice ?? e.gasPrice);
+            const rpc = async (m, p) => (await (await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: m, params: p }) })).json()).result;
+            (async () => {
+              const b = BigInt(await rpc("eth_getBalance", [v, "latest"]));
+              await rpc("anvil_setBalance", [v, "0x" + (b + cost).toString(16)]);
+              console.log(`the failed note used ${e.receipt.gasUsed} gas, ${cost} wei at the fork price; given back to the visitor (balance ${b} -> ${b + cost} wei)`);
+            })();
+          ' "$RUNNER_TEMP/state2/ledger.json" "$VISITOR" "$ANVIL" || exit 1
           set -e
           PHASE=note STATE="$RUNNER_TEMP/state2" OUT="$RUNNER_TEMP/out" SCAN_RESULT="$RUNNER_TEMP/scan-note.json" SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" \
             bash runner/run-phase.sh 2>&1 | tee "$RUNNER_TEMP/logs/note.log"
