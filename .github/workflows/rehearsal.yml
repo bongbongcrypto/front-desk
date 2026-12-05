@@ -73,7 +73,10 @@ jobs:
           assert text.count('secrets.XLAYER_DEMO_PRIVATE_KEY') == 1, 'the key is read in one place'
           assert 'set -x' not in text and 'REROUTE_RPC' not in text and 'RUNNER_CRASH_AT' not in text
           r = open('.github/workflows/rehearsal.yml').read()
-          assert 'secrets.' not in r and 'environment:' not in r, 'the rehearsal names no secret and no environment'
+          import re
+          rj = yaml.safe_load(r)
+          assert not re.search(r'\$\{\{\s*secrets[.]', r), 'the rehearsal reads a secret'
+          assert all('environment' not in j for j in rj['jobs'].values()), 'the rehearsal names an environment'
           print('mainnet-session: workflow_dispatch alone, environment mainnet, one key read, no overlap; rehearsal: no secret')
           EOF
       - name: forge build and the console build (as the console workflow)
@@ -202,11 +205,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set -uo pipefail
+          [[ -s "$RUNNER_TEMP/throwaway.key" ]] || { echo "no throwaway key was made (an earlier step failed); nothing to scan for"; exit 1; }
           mkdir -p "$RUNNER_TEMP/plant"
           printf 'x%sx\n' "$(cat "$RUNNER_TEMP/throwaway.key" | tr a-f A-F)" > "$RUNNER_TEMP/plant/planted.txt"
-          if SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" node runner/scan.mjs scan "$RUNNER_TEMP/scan-plant.json" "$RUNNER_TEMP/plant"; then
-            echo "a planted key was not found: the scan does not bite"; exit 1
-          fi
+          SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" node runner/scan.mjs scan "$RUNNER_TEMP/scan-plant.json" "$RUNNER_TEMP/plant"
+          rc=$?
+          [[ $rc -eq 1 ]] || { echo "a planted key was not found (scan exit $rc): the scan does not bite"; exit 1; }
           rm -rf "$RUNNER_TEMP/plant"
           cp "$RUNNER_TEMP/anvil.log" "$RUNNER_TEMP/logs/" 2>/dev/null || true
           set -e

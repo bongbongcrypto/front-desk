@@ -92,4 +92,10 @@ async function main() {
   process.exit(2);
 }
 
-if (process.argv[1] && process.argv[1].endsWith('scan.mjs')) main();
+// Exit 1 means a leak was found; any other failure exits 2, so a broken scan never passes for one that bites.
+if (process.argv[1] && process.argv[1].endsWith('scan.mjs')) {
+  main().catch((e) => {
+    console.error(`scan failed: ${e && e.message ? e.message : 'unknown error'}`);
+    process.exit(2);
+  });
+}
