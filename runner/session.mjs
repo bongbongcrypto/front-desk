@@ -1,21 +1,26 @@
 // Session runner: drives the UNMODIFIED built owner console and note page in headless Chrome, with the page's wallet
 // calls bridged over CDP to the Node signer (runner/sign.mjs). GitHub Actions only.
 //   MODE=rehearsal|mainnet STATE=<dir> OUT=<dir> CONSOLE_HTML=web/dist/console.html SIGNER_RPC=<url>
-//   SIGNER_KEY=<hex> EXPECTED_ADDRESS=<0x..> SPEND_CAP_WEI=<wei> node runner/session.mjs <phase>
+//   SIGNER_KEY=<hex> EXPECTED_ADDRESS=<0x..> SPEND_CAP_WEI=<wei> SESSION_BUDGET_WEI=<wei> node runner/session.mjs <phase>
+//   optional: SITE_KEY_DECISION=derive|0x<64 hex> (row 7), REBUILD_HASHES=<hashes> (rebuild), ACCEPT_CONSOLE_SHA=<sha>
 // Phases: preflight (sends nothing) | session1 (rows 1-9) | note (rows 10-12, the note page built for the desk, the
-// visitor's note) | withdraw (rows 14-15) | session2 (gateway name, the note page published as the site file).
+// visitor's note) | withdraw (rows 14-15) | session2 (gateway name, the note page published as the site file) |
+// rebuild (sends nothing: the ledger rebuilt from transaction hashes checked on the chain, after a lost runner).
 // A row is clicked when it reads ready; the run halts on the first row that is neither done nor ready after its
-// click, prints its line and exits 2. A signer refusal exits 3. Rehearsal only: REROUTE_RPC sends the two X Layer
-// hosts of the page to a fork; RUNNER_CRASH_AT=<step>:after-broadcast|after-step kills the process there.
+// click, prints its line and exits 2. A signer refusal exits 3. Every sending phase first prices the rest of the
+// session (fees read from the chain, gas at the per-step ceilings) and halts when the balance or the session budget
+// cannot pay it. Rehearsal only: REROUTE_RPC sends the two X Layer hosts of the page to a fork;
+// RUNNER_CRASH_AT=<step>:before-broadcast|after-broadcast|after-step kills the process there.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { readKey, addressOf, visitorKey, tap10KeyPair, createSigner, openLedger, rpcCall } from './sign.mjs';
-import { rulesFrom } from './rules.mjs';
+import { readKey, addressOf, visitorKey, tap10KeyPair, createSigner, openLedger, rpcCall, priceRule, costOf } from './sign.mjs';
+import { rulesFrom, readFees } from './rules.mjs';
 import { scanFiles, writeResult } from './scan.mjs';
+import { restOfSession, noteConfig, rebuildLedger, fdConfigOf } from './state.mjs';
 import { SEL, callData, checksum, mintedTokenIds, hexOf, sha256Hex } from '../web/src/console-abi.js';
 import { decode } from '../web/src/abi.js';
 
@@ -29,7 +34,9 @@ const ROWS = {
   note: [['switch-on', 10], ['consent', 11], ['fund', 12]],
   withdraw: [['withdraw-site', 14], ['withdraw-desk', 15]],
   session2: [['bind', 'B']],
+  rebuild: [],
 };
+const READ_ONLY = PHASE === 'preflight' || PHASE === 'rebuild';
 const die = (m) => (console.error(`runner: ${m}`), process.exit(1));
 if (!(PHASE in ROWS)) die(`phase must be one of ${Object.keys(ROWS).join(', ')}`);
 const MODE = env.MODE;
@@ -42,12 +49,14 @@ const secrets = [hexOf(key), hexOf(vkey)];
 const REROUTE = env.REROUTE_RPC || '';
 const CRASH = env.RUNNER_CRASH_AT || '';
 const RPC = env.SIGNER_RPC || 'https://rpc.xlayer.tech';
-if (MODE === 'mainnet' && (REROUTE || CRASH || RPC !== 'https://rpc.xlayer.tech' || env.SITE_KEY)) die('mainnet mode takes no REROUTE_RPC, RUNNER_CRASH_AT, SITE_KEY or other SIGNER_RPC');
+if (MODE === 'mainnet' && (REROUTE || CRASH || RPC !== 'https://rpc.xlayer.tech')) die('mainnet mode takes no REROUTE_RPC, RUNNER_CRASH_AT or other SIGNER_RPC');
 const OWNER = addressOf(key);
 const VISITOR = addressOf(vkey);
 if (lower(env.EXPECTED_ADDRESS || '') !== OWNER) die(`the key belongs to ${checksum(OWNER)}, not to EXPECTED_ADDRESS`);
 if (!/^[1-9][0-9]{0,24}$/.test(env.SPEND_CAP_WEI || '')) die('SPEND_CAP_WEI must be a whole number of wei');
+if (!/^[1-9][0-9]{0,24}$/.test(env.SESSION_BUDGET_WEI || '')) die('SESSION_BUDGET_WEI must be a whole number of wei');
 const CAP = BigInt(env.SPEND_CAP_WEI);
+const BUDGET = BigInt(env.SESSION_BUDGET_WEI); // every run of the session together, the owner's account
 const VISITOR_CAP = 2000000000000000n; // 0.002 OKB: the postage and its gas, from the 3 x floor the owner sends
 const STATE = path.resolve(env.STATE || 'runner-state');
 const OUT = path.resolve(env.OUT || 'runner-out');
@@ -97,36 +106,81 @@ if (!fs.existsSync(consoleFile)) {
 }
 const consoleHtml = fs.readFileSync(consoleFile);
 const consoleSha = sha256Hex(new Uint8Array(consoleHtml));
+// the state's console file sets the signer's allow-list (rules.mjs), so on mainnet it must carry the same fd-config
+// as the console this job built from main, and the same bytes unless ACCEPT_CONSOLE_SHA names the state's file
+if (MODE === 'mainnet' && !(env.CONSOLE_HTML && fs.existsSync(env.CONSOLE_HTML))) die('mainnet mode needs CONSOLE_HTML, the console built in this job');
 if (env.CONSOLE_HTML && fs.existsSync(env.CONSOLE_HTML)) {
-  const built = sha256Hex(new Uint8Array(fs.readFileSync(env.CONSOLE_HTML)));
-  log(built === consoleSha ? `console sha256 ${consoleSha} (state and this build agree)` : `console sha256 ${consoleSha} from the state; this job built ${built}, which is not used: a session keeps its console file`);
+  const builtHtml = fs.readFileSync(env.CONSOLE_HTML);
+  const built = sha256Hex(new Uint8Array(builtHtml));
+  if (built === consoleSha) log(`console sha256 ${consoleSha} (state and this build agree)`);
+  else {
+    if (MODE === 'mainnet' && fdConfigOf(builtHtml) !== fdConfigOf(consoleHtml)) die(`the console file of the state (${consoleSha}) carries another fd-config than the console built from this commit (${built}); the state is not used`);
+    if (MODE === 'mainnet' && lower(env.ACCEPT_CONSOLE_SHA || '') !== consoleSha) die(`the console file of the state is ${consoleSha} and this job built ${built} with the same fd-config; give accept_console_sha=${consoleSha} to keep the session's file`);
+    log(`console sha256 ${consoleSha} from the state; this job built ${built} with the same fd-config, which is not used: a session keeps its console file`);
+  }
 }
-const CFG = JSON.parse(/<script type="application\/json" id="fd-config">([^<]*)<\/script>/.exec(consoleHtml.toString('utf8'))[1]);
+const CFG = JSON.parse(fdConfigOf(consoleHtml) ?? die('the console file has no fd-config'));
 if (CFG.chainId !== 196 || !CFG.creationCode) die('the console build is not a chain 196 build with the desk creation code');
+// row 7: the owner's decision on the site key, given once (derive: the runner signs the TAP-10 key text; or a public
+// key made elsewhere) and kept in the state
+const skFile = path.join(STATE, 'site-key.json');
+let SK = fs.existsSync(skFile) ? JSON.parse(fs.readFileSync(skFile, 'utf8')) : null;
+if (env.SITE_KEY_DECISION) {
+  const v = env.SITE_KEY_DECISION.trim();
+  const d = v === 'derive' ? { decision: 'derive' } : /^0x[0-9a-fA-F]{64}$/.test(v) ? { decision: 'pasted', publicKey: lower(v) } : die('SITE_KEY_DECISION must be derive or 0x and 64 hex digits');
+  if (SK && JSON.stringify(SK) !== JSON.stringify(d)) die(`the state holds the site key decision ${JSON.stringify(SK)}; this run gives another`);
+  SK = d;
+  fs.writeFileSync(skFile, JSON.stringify(d, null, 2) + '\n');
+}
 const call = (m, p) => rpcCall(RPC, m, p);
 const ethCall = (to, data) => call('eth_call', [{ to, data }, 'latest']);
 const ledger = openLedger(path.join(STATE, 'ledger.json'));
 const transistors = lower(decode.address(await ethCall(CFG.processor, SEL.transistors)));
-const rules = rulesFrom({ CFG, transistors, owner: OWNER, visitor: VISITOR, desk: () => ledger.deskOf(OWNER) });
-const onBroadcast = (e) => {
-  if (CRASH === `${e.step}:after-broadcast`) {
-    log(`REHEARSAL CRASH after the broadcast of ${e.hash} (step ${e.step})`);
+const readUint = async (to, data) => decode.uint(await ethCall(to, data));
+const rules = rulesFrom({ CFG, transistors, owner: OWNER, visitor: VISITOR, desk: () => ledger.deskOf(OWNER), read: readUint });
+const crashAt = (when) => (e) => {
+  if (CRASH === `${e.step}:${when}`) {
+    log(`REHEARSAL CRASH ${when} of ${e.hash} (step ${e.step})`);
     process.kill(process.pid, 'SIGKILL');
   }
 };
-const signerOf = (k, cap, readOnly) => createSigner({ key: k, rpcUrl: RPC, capWei: cap, ledger, rules, run: RUN, phase: PHASE, readOnly, onBroadcast, log });
-const ownerS = signerOf(key, CAP, PHASE === 'preflight');
+const signerOf = (k, cap, readOnly) => createSigner({ key: k, rpcUrl: RPC, capWei: cap, budgetWei: k === key ? BUDGET : VISITOR_CAP, ledger, rules, run: RUN, phase: PHASE, readOnly, onSigned: crashAt('before-broadcast'), onBroadcast: crashAt('after-broadcast'), log });
+const ownerS = signerOf(key, CAP, READ_ONLY);
 const visitorS = signerOf(vkey, VISITOR_CAP, PHASE !== 'note');
-log(`runner ${MODE} ${PHASE}, run ${RUN}: owner ${checksum(OWNER)}, visitor ${checksum(VISITOR)}, cap ${CAP} wei, console ${consoleSha}`);
-// a transaction signed in an earlier run is mined, or sent again as the same bytes, before anything else
+log(`runner ${MODE} ${PHASE}, run ${RUN}: owner ${checksum(OWNER)}, visitor ${checksum(VISITOR)}, cap ${CAP} wei, session budget ${BUDGET} wei, console ${consoleSha}`);
+if (PHASE === 'rebuild') {
+  try {
+    const n = await rebuildLedger({ call, ledger, hashes: env.REBUILD_HASHES || '', owner: OWNER, visitor: VISITOR, CFG, transistors, run: RUN, log });
+    log(`rebuild: ${n} transaction(s) added; the ledger explains owner nonce ${ledger.nonceCount(OWNER)} and visitor nonce ${ledger.nonceCount(VISITOR)}`);
+  } catch (e) {
+    halt(`rebuild: ${e.message}`);
+  }
+}
+// a transaction signed in an earlier run is mined, or sent again as the same bytes, before anything else; a phase that
+// sends nothing never sends it again
 for (const s of [ownerS, visitorS]) {
   let open = [];
   for (let i = 0; i < 60; i++) {
     open = await s.reconcile({ resend: true });
-    if (!open.length) break;
+    if (!open.length || s.state.held) break;
     await new Promise((r) => setTimeout(r, 3000));
   }
+  if (s.state.held) halt(s.state.held);
   if (open.length) halt(`saved transaction ${open[0].hash} (step ${open[0].step}, nonce ${open[0].nonce}) is not mined; nothing is sent until it is`);
+}
+
+/** The rest of the session priced now: every fee read from the chain, gas at the console's per-step ceilings and the
+ *  runner's price rule. Halts when the balance or what is left of the session budget cannot pay it. */
+async function priceTheRest() {
+  const fees = await readFees(readUint, CFG, transistors);
+  const gasPrice = await priceRule(call);
+  const chunks = fs.existsSync(notePage) ? Math.ceil(fs.statSync(notePage).size / 24000) : 6;
+  const r = restOfSession({ ledger, owner: OWNER, fees, CFG, gasPrice, chunks });
+  const bal = BigInt(await call('eth_getBalance', [OWNER, 'latest']));
+  const spent = ledger.charged(OWNER).reduce((a, e) => a + costOf(e), 0n);
+  log(`the rest of the session: ${r.left.join(', ') || 'no row'} and ${r.fileLeft} file chunk(s), ${r.values} wei in fees and transfers plus ${r.gas} gas at ${gasPrice} wei, ${r.total} wei (fees now: ${Object.entries(fees).map(([k, v]) => `${k} ${v}`).join(', ')}); balance ${bal} wei; spent so far ${spent} wei of the ${BUDGET} wei session budget`);
+  if (r.total > bal) halt(`the rest of the session may cost ${r.total} wei and the balance is ${bal} wei: nothing is sent`);
+  if (spent + r.total > BUDGET) halt(`the session has spent ${spent} wei and the rest may cost ${r.total} wei, over the session budget of ${BUDGET} wei: nothing is sent`);
 }
 
 // ------------------------------------------------------------------ server, Chrome, CDP
@@ -270,7 +324,8 @@ async function facts() {
 let sitePub = null;
 async function siteKey(f) {
   if (sitePub) return sitePub;
-  if (env.SITE_KEY) return (sitePub = /^0x[0-9a-fA-F]{64}$/.test(env.SITE_KEY) ? lower(env.SITE_KEY) : die('SITE_KEY must be 0x and 64 hex digits'));
+  if (!SK) return null; // no decision from the owner: nothing is signed or derived
+  if (SK.decision === 'pasted') return (sitePub = SK.publicKey);
   if (f.siteId === undefined) return null;
   const kp = tap10KeyPair(key, { tokenId: f.siteId, cpuIndex: CFG.cpuIndex, container: f.siteContainer, holder: OWNER, hub: CFG.hub });
   secrets.push(hexOf(kp.secretKey), hexOf(kp.signature));
@@ -284,7 +339,7 @@ async function saveState() {
   const f = await facts();
   const n = (v) => (v === undefined || v === null ? null : String(v));
   const results = {
-    mode: MODE, chainId: 196, owner: checksum(OWNER), visitor: checksum(VISITOR), consoleSha256: consoleSha,
+    mode: MODE, phase: PHASE, chainId: 196, owner: checksum(OWNER), visitor: checksum(VISITOR), consoleSha256: consoleSha, siteKeyDecision: SK ? SK.decision : null,
     desk: f.desk ? checksum(f.desk) : null, deskId: n(f.deskId), siteId: n(f.siteId), siteContainer: f.siteContainer ?? null, siteEndpoint: f.siteEndpoint ?? null,
     siteKey: f.siteId !== undefined ? await siteKey(f) : null,
     notePageSha256: fs.existsSync(notePage) ? sha256Hex(new Uint8Array(fs.readFileSync(notePage))) : null,
@@ -304,8 +359,10 @@ async function openConsole() {
     await nav('/blank');
     await waitFor(`location.pathname === '/blank' && document.readyState === 'complete'`, 20000, 'the blank page did not load');
     const saved = path.join(STATE, 'localStorage.json');
-    const v = fs.existsSync(saved) ? fs.readFileSync(saved, 'utf8') : '{}';
-    log(`restored ${await ev(`(() => { localStorage.clear(); const v = ${v}; for (const [k, x] of Object.entries(v)) localStorage.setItem(k, x); return Object.keys(v).length; })()`)} saved localStorage keys`);
+    // parsed here and passed as a JSON string literal: the saved file is data, never page code
+    const v = fs.existsSync(saved) ? JSON.parse(fs.readFileSync(saved, 'utf8')) : {};
+    if (!v || typeof v !== 'object' || Array.isArray(v) || Object.values(v).some((x) => typeof x !== 'string')) halt('the saved localStorage is not an object of strings');
+    log(`restored ${await ev(`(() => { localStorage.clear(); const v = JSON.parse(${J(J(v))}); for (const [k, x] of Object.entries(v)) localStorage.setItem(k, x); return Object.keys(v).length; })()`)} saved localStorage keys`);
     restored = true;
   }
   await nav('/console.html');
@@ -338,6 +395,7 @@ async function row(id, n, again = false) {
     log(`step ${n} ${id}: done before this run: ${before.line}`);
     return;
   }
+  if (id === 'site-key' && !SK) halt('row 7 publishes the site key, and the owner has not decided how it is made: dispatch session1 with site_key=derive (the runner signs the TAP-10 key text inside the job; the text says to sign it only on www.tapesend.com or in the official TapeSend app) or with site_key=<0x public key made elsewhere>. The published key is not replaced later.');
   if (!ready) halt(`step ${n} ${id} is ${before.state}: ${before.line || (await statusText())}`);
   if (id === 'site-key') {
     const sk = await siteKey(await facts());
@@ -373,9 +431,10 @@ async function preflight() {
   if ((await call('eth_chainId')) !== '0xc4') halt(`${RPC} is not chain 196`);
   const bal = BigInt(await call('eth_getBalance', [OWNER, 'latest']));
   const [latest, pending] = await Promise.all(['latest', 'pending'].map((b) => call('eth_getTransactionCount', [OWNER, b])));
-  log(`owner balance ${bal} wei, nonce ${BigInt(latest)} (pending ${BigInt(pending)}), ledger ${ledger.live(OWNER).length} transactions; cap for the remaining phases ${CAP} wei`);
+  log(`owner balance ${bal} wei, nonce ${BigInt(latest)} (pending ${BigInt(pending)}), ledger ${ledger.nonceCount(OWNER)} nonces; cap for the remaining phases ${CAP} wei`);
   if (bal < CAP) halt(`the balance ${bal} wei is below the cap ${CAP} wei for the remaining phases`);
-  if (latest !== pending || BigInt(latest) !== BigInt(ledger.live(OWNER).length)) halt('the account nonce does not equal the ledger count, or a transaction is waiting');
+  if (latest !== pending || BigInt(latest) !== BigInt(ledger.nonceCount(OWNER))) halt('the account nonce does not equal the ledger count, or a transaction is waiting');
+  await priceTheRest();
   await openConsole();
   if (!REROUTE) {
     // mainnet: the page itself reaches both hosts, no interception in between
@@ -399,10 +458,8 @@ async function preflight() {
 async function buildNotePage(f) {
   if (!f.desk || f.siteId === undefined) halt('the desk and the site circuit are not known yet: run session1 first');
   const cfgFile = path.join(STATE, 'note', 'site.config.json');
-  const c = JSON.parse(fs.readFileSync(path.join(ROOT, 'web', 'site.config.json'), 'utf8'));
-  Object.assign(c, { desk: checksum(f.desk), site: { circuits: CFG.processor, tokenId: Number(f.siteId), endpoint: f.siteEndpoint }, test: MODE === 'rehearsal' ? 'Rehearsal on an X Layer fork' : false });
-  delete c.note;
-  const text = JSON.stringify(c, null, 2) + '\n';
+  const base = JSON.parse(fs.readFileSync(path.join(ROOT, 'web', 'site.config.json'), 'utf8'));
+  const text = noteConfig(base, { desk: checksum(f.desk), circuits: CFG.processor, tokenId: f.siteId, endpoint: f.siteEndpoint }, MODE === 'rehearsal' ? 'Rehearsal on an X Layer fork' : false);
   if (fs.existsSync(notePage) && fs.readFileSync(cfgFile, 'utf8') === text) return log(`note page kept from the state: ${sha256Hex(new Uint8Array(fs.readFileSync(notePage)))}`);
   fs.mkdirSync(path.dirname(cfgFile), { recursive: true });
   fs.writeFileSync(cfgFile, text);
@@ -477,7 +534,9 @@ async function session2() {
 }
 
 try {
+  if (!READ_ONLY) await priceTheRest();
   if (PHASE === 'preflight') await preflight();
+  else if (PHASE === 'rebuild') log('rebuild: the ledger is saved; the next phase pastes its mined transactions into the console');
   else if (PHASE === 'session1') {
     await openConsole();
     for (const [id, n] of ROWS.session1) await row(id, n);

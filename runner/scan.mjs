@@ -5,7 +5,7 @@
 // - node runner/scan.mjs scan <result.json> <dir>...   secrets from SIGNER_KEY (the owner key, the visitor key, and the
 //   TAP-10 site signature and key when <dir> holds a session state); exits 1 on a leak
 // - node runner/scan.mjs gate <result.json> <dir> <dest>   copies the files of <dir> the scan listed as clean, with the
-//   same sha256, into <dest>; a file written after the scan is left out. Needs no key.
+//   same sha256, into <dest>; a file written after the scan is left out, and a left-out ledger.json exits 1. No key.
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -49,7 +49,9 @@ async function main() {
     for (const d of rest) {
       const res = path.join(d, 'results.json');
       const html = path.join(d, 'console.html');
-      if (!fs.existsSync(res) || !fs.existsSync(html)) continue;
+      const sk = path.join(d, 'site-key.json');
+      // the TAP-10 signature exists only when the owner chose to derive the site key in the job
+      if (!fs.existsSync(res) || !fs.existsSync(html) || !fs.existsSync(sk) || JSON.parse(fs.readFileSync(sk, 'utf8')).decision !== 'derive') continue;
       const R = JSON.parse(fs.readFileSync(res, 'utf8'));
       const CFG = JSON.parse(/<script type="application\/json" id="fd-config">([^<]*)<\/script>/.exec(fs.readFileSync(html, 'utf8'))[1]);
       if (R.siteId != null && R.siteContainer) {
@@ -86,6 +88,11 @@ async function main() {
       kept++;
     }
     console.log(`gate: ${kept} files copied to ${dest}, ${left} left out`);
+    // the ledger is what the next run resumes from: a ledger left out is a failure, never a quiet gap
+    if (fs.existsSync(path.join(root, 'ledger.json')) && !fs.existsSync(path.join(dest, 'ledger.json'))) {
+      console.log('the ledger was left out: the state is not complete');
+      process.exit(1);
+    }
     return;
   }
   console.error('usage: scan.mjs scan <result.json> <dir>... | gate <result.json> <dir> <dest>');
