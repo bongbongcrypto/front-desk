@@ -332,6 +332,9 @@ async function siteKey(f) {
   return (sitePub = '0x' + hexOf(kp.publicKey));
 }
 const noteFile = path.join(STATE, 'note.json');
+// the phase the state ends in (restore.sh orders phases by it); preflight looks at a state and keeps its phase
+const prevPhase = (() => { try { return JSON.parse(fs.readFileSync(path.join(STATE, 'results.json'), 'utf8')).phase || null; } catch { return null; } })(); // prettier-ignore
+const PHASE_MARK = PHASE === 'preflight' && prevPhase ? prevPhase : PHASE;
 async function saveState() {
   if (await ev(`location.pathname === '/console.html'`).catch(() => false)) {
     fs.writeFileSync(path.join(STATE, 'localStorage.json'), (await ev(`JSON.stringify(Object.fromEntries(Object.keys(localStorage).map((k) => [k, localStorage.getItem(k)])), null, 2)`)) + '\n');
@@ -339,7 +342,7 @@ async function saveState() {
   const f = await facts();
   const n = (v) => (v === undefined || v === null ? null : String(v));
   const results = {
-    mode: MODE, phase: PHASE, chainId: 196, owner: checksum(OWNER), visitor: checksum(VISITOR), consoleSha256: consoleSha, siteKeyDecision: SK ? SK.decision : null,
+    mode: MODE, phase: PHASE_MARK, chainId: 196, owner: checksum(OWNER), visitor: checksum(VISITOR), consoleSha256: consoleSha, siteKeyDecision: SK ? SK.decision : null,
     desk: f.desk ? checksum(f.desk) : null, deskId: n(f.deskId), siteId: n(f.siteId), siteContainer: f.siteContainer ?? null, siteEndpoint: f.siteEndpoint ?? null,
     siteKey: f.siteId !== undefined ? await siteKey(f) : null,
     notePageSha256: fs.existsSync(notePage) ? sha256Hex(new Uint8Array(fs.readFileSync(notePage))) : null,

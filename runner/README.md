@@ -85,7 +85,9 @@ console checks each fee on the chain again before it is sent.
 
 The rows' values must equal the fee the contract asks for when each is signed (units x mintPrice + protocolFee,
 TAPEOUT_FEE, the opener's FEE, months x monthlyFee); the caps above sum to 0.25 OKB, and the session budget (0.26 OKB
-by default) bounds all runs together whatever caps are given.
+by default) bounds all runs together whatever caps are given. The budget is a dispatch input and is not kept in the
+state, so a later dispatch with a higher value raises it; the account's balance stays the last bound. The visitor's
+postage is bounded by the visitor's own cap and budget (0.002 OKB), not by a fee read from the desk.
 
 The owner's whole session came to 0.16598 OKB at the mainnet price of the day; the rehearsal fails above 0.234 OKB
 (0.26 less 10 %). Gas used is the fork's; the mainnet price is read when the report runs.
@@ -100,8 +102,9 @@ the job, before the page is published. It proves the page, the desk and the chai
 page as hosted (the DeWEB gateway or an https mirror), and the visitor key exists only inside the job, so it cannot
 be used for the owner's recording. After session2 the owner sends the recorded note from the hosted page with an
 account held in a wallet, and checks there that the page is the published one (its sha256 is `notePageSha256` in
-`results.json`). The gateway serves a site through its own loader, so a plain fetch of its address is not compared
-with the file here.
+`results.json`). How the gateway serves a file was not established here (the TapeKit gateway is described as a
+Service Worker, so a plain fetch of its address may not return the file's bytes), so no phase compares the gateway
+address with the file.
 
 ### The site key
 
@@ -152,7 +155,8 @@ The state is uploaded whatever way the session ends: `run-phase.sh` runs the ses
 was killed before it wrote its leak-scan result (out of memory, SIGKILL) it scans the state in the same step, so the
 gate has a result and the ledger is uploaded; a gate that leaves the ledger out fails. On mainnet, `restore.sh`
 accepts a state only from a run of `.github/workflows/mainnet-session.yml` on `main` started by `workflow_dispatch`
-in this repository, and only when its last phase may come before the one starting; the state's console file must
+in this repository, and only when its last phase may come before the one starting (a preflight run on a session
+keeps the phase it found, so the next phase can resume from it); the state's console file must
 carry the same fd-config as the console built from main in this job (and the same bytes, unless
 `accept_console_sha` names it), since it sets what the signer allows; its localStorage is parsed as data. A runner
 lost outright uploads nothing; the `rebuild` phase then makes the ledger from the transaction hashes.

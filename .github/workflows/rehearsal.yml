@@ -175,6 +175,18 @@ jobs:
           n=$(curl -sf -H 'content-type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getTransactionCount\",\"params\":[\"$OWNER\",\"latest\"]}" "$ANVIL" | jq -r .result)
           [[ "$n" == 0x0 ]] || { echo "the capped run moved the nonce to $n"; exit 1; }
           echo "cap refusal end to end: exit 3, nonce 0" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: The session budget refuses end to end (a budget below the fees stops session 1 before any send)
+        run: |
+          set +e -uo pipefail
+          PHASE=session1 STATE="$RUNNER_TEMP/budget-state" OUT="$RUNNER_TEMP/out-budget" SCAN_RESULT="$RUNNER_TEMP/scan-budget.json" SESSION_BUDGET_WEI=160000000000000000 SITE_KEY_DECISION=derive SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" \
+            bash runner/run-phase.sh 2>&1 | tee "$RUNNER_TEMP/logs/budget.log"
+          code=${PIPESTATUS[0]}
+          pkill -9 -f runner-chrome-profile || true
+          [[ "$code" == 2 ]] || { echo "the run with a 0.16 OKB budget ended with $code, not 2 (halt)"; exit 1; }
+          grep -q 'over the session budget of 160000000000000000 wei: nothing is sent' "$RUNNER_TEMP/logs/budget.log" || { echo "no session budget halt in the log"; exit 1; }
+          n=$(curl -sf -H 'content-type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getTransactionCount\",\"params\":[\"$OWNER\",\"latest\"]}" "$ANVIL" | jq -r .result)
+          [[ "$n" == 0x0 ]] || { echo "the budget-limited run moved the nonce to $n"; exit 1; }
+          echo "session budget halt end to end: exit 2, nonce 0" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: preflight (sends nothing)
         run: |
           set -euo pipefail
@@ -237,7 +249,14 @@ jobs:
           bite 'belongs to .github/workflows/rehearsal.yml, not .github/workflows/mainnet-session.yml' .github/workflows/mainnet-session.yml session1
           bite 'not main' .github/workflows/rehearsal.yml session1
           bite 'ends in phase session1' '' withdraw
-          echo "restore.sh refuses a run of another workflow file, a run off main, and a phase out of order" | tee -a "$GITHUB_STEP_SUMMARY"
+          # the accept side of the run checks, on a real dispatched run on main of this repository: they must pass and
+          # the restore fail later, at the artifact
+          read -r rid rpath < <(gh api "repos/$GITHUB_REPOSITORY/actions/runs?event=workflow_dispatch&branch=main&per_page=1" --jq '.workflow_runs[0] | "\(.id) \(.path)"')
+          [[ "$rid" =~ ^[0-9]+$ ]] || { echo "no dispatched run on main to check the accept side with"; exit 1; }
+          out=$(bash runner/restore.sh "$rid" no-such-artifact "$RUNNER_TEMP/bite" "$rpath" 2>&1); code=$?
+          echo "$out"
+          [[ "$code" != 0 && "$out" != *"restore: run"* ]] || { echo "restore.sh refused the run checks of dispatched run $rid on main ($rpath)"; exit 1; }
+          echo "restore.sh refuses a run of another workflow file, a run off main, and a phase out of order; it passes the run checks of dispatched run $rid on main" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: session1 resumed from that artifact (downloaded as the mainnet workflow does)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -248,6 +267,17 @@ jobs:
             bash runner/run-phase.sh 2>&1 | tee "$RUNNER_TEMP/logs/session1.log"
           grep -q 'pasted the ledger transaction' "$RUNNER_TEMP/logs/session1.log" || { echo "the resumed run did not paste the deploy hash the page never saved"; exit 1; }
           node runner/report.mjs "$RUNNER_TEMP/state2/ledger.json" --chain-rpc "$ANVIL"
+      - name: preflight in the middle of the session sends nothing and keeps the state's phase for the next resume
+        run: |
+          set -euo pipefail
+          before=$(node -e 'console.log(require(process.argv[1]).length)' "$RUNNER_TEMP/state2/ledger.json")
+          PHASE=preflight STATE="$RUNNER_TEMP/state2" OUT="$RUNNER_TEMP/out" SCAN_RESULT="$RUNNER_TEMP/scan-preflight-mid.json" SPEND_CAP_WEI=1000 SIGNER_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" \
+            bash runner/run-phase.sh 2>&1 | tee "$RUNNER_TEMP/logs/preflight-mid.log"
+          after=$(node -e 'console.log(require(process.argv[1]).length)' "$RUNNER_TEMP/state2/ledger.json")
+          [[ "$before" == "$after" ]] || { echo "preflight signed $((after - before)) transactions"; exit 1; }
+          p=$(node -e 'console.log(require(process.argv[1]).phase)' "$RUNNER_TEMP/state2/results.json")
+          [[ "$p" == session1 ]] || { echo "preflight left the state's phase as $p, not session1"; exit 1; }
+          echo "preflight mid-session: nothing signed, the state still ends in session1" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: note (rows 10-12, the note page built for the desk, the visitor's note)
         run: |
           set -euo pipefail
