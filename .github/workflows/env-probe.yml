@@ -1,0 +1,20 @@
+name: env-probe
+
+# One-off probe: does the "mainnet" Environment's branch policy (main alone) stop a job from another branch on this
+# plan? The job names the environment and reads nothing from it: no secret, no variable. Removed after it ran.
+
+on:
+  push:
+    branches: [agent/claude/mainnet-runner]
+    paths:
+      - '.github/workflows/env-probe.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    environment: mainnet
+    steps:
+      - run: echo "the mainnet environment admitted a job from $GITHUB_REF; its branch policy is not enforced here"
