@@ -223,13 +223,12 @@ to whoever holds the NFT when it is withdrawn.
 
 ## How it compares
 
-Four messaging paths that accept a sender with no circuit. Dates are when each row was read. Whether a site visitor can reach a site holder through TapeRelay is not documented in what we read.
+Three messaging paths that accept a sender with no circuit. Dates are when each row was read. Whether a site visitor can reach a site holder through TapeRelay is not documented in what we read.
 
 | | Who can send | Where the message lands | Cost to the sender | Status |
 |---|---|---|---|---|
 | TapeRelay | anyone, with no circuit or API key on the official nodes; a stranger gets one message through, then the recipient must approve the sender | its own inbox on relay nodes run by the TapeOut team; its guide has a 30-day retention text | free | test period (developer guide, read 2026-12-05) |
 | TAP-14 inbox rooms | anyone who has the container's channel key record: "Anyone may post" | a room on the relays, or on the ChannelBus contract, that the record lists | set by the relay operator, can be zero | Draft; ChannelBus is deployed on BNB Smart Chain and not on X Layer (read 2026-11-25) |
-| Voxro, Guest Express lane | a wallet with no container (its README) | an event of its own escrow contract, `GuestEnvelopeSent`, with no `hub.send` (its contract source, read 2026-12-05); read in its own app | a stake (its README: USDT0); its README says 95% goes to the recipient on a reply and the full stake is refunded when the reply window expires | its README says it launched on mainnet on 2026-11-21 and settled a paid ticket on 2026-11-25; we did not check that on chain |
 | Front Desk | a wallet with no circuit, on a site whose holder switched the desk on | an entry in the TapeSend (TAP-10) hub inbox of the site's container, plus a receipt stored in the desk | postage in OKB, at least the site's floor, split between the site and the desk, plus gas | on X Layer mainnet since 2026-12-05; one note so far, from our own test account (see Mainnet) |
 
 What Front Desk adds is the destination. The note is an entry in the protocol's own inbox, so it needs no relay
@@ -248,11 +247,6 @@ X Layer hub before a holder can open notes outside this page.
 - Related approaches, compared in "How it compares":
   - TapeRelay (TapeOut team, test period): free messages through relay nodes into its own inbox.
   - TAP-14 inbox rooms (Draft): anyone may post to a room on relays or on ChannelBus.
-  - Voxro (github.com/mrnetwork0001/Voxro, built for this event according to its README): a paid inbox with escrow. Its README
-    describes a "Guest Express lane" for senders with no container, a price set by a circuit, a refund when the
-    recipient stays silent, Telegram alerts and a paid ticket settled on mainnet on 2026-11-25. Those are its README's claims;
-    we did not check them on chain. In its contract source (read 2026-12-05) the guest message is an event of its
-    own escrow contract and makes no `hub.send`.
   - Apps that run a second delivery path next to TapeSend.
   Front Desk keeps delivery inside the protocol's own TapeSend inbox and key, and uses no circuit logic: the circuit
   is the desk's right to write.
