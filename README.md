@@ -8,11 +8,35 @@ today is stated under "Reading notes today".
 
 Built for X Layer Build X: TapeOut Accelerate. The desk is on X Layer mainnet (chain 196) at
 [`0xCfB21FE27F4435fEF89E7695CD79Fd67Bf24d37a`](https://www.oklink.com/x-layer/evm/address/0xCfB21FE27F4435fEF89E7695CD79Fd67Bf24d37a). One sealed note went through it on 2026-12-05 (UTC), in
-[this transaction](https://www.oklink.com/x-layer/evm/tx/0x54fc844274640e6776b159cd85a161b8217db0034eeff9101ed88ee947dcd5f6), sent by a test account of ours. Every address and transaction is under
+[this transaction](https://www.oklink.com/x-layer/evm/tx/0x54fc844274640e6776b159cd85a161b8217db0034eeff9101ed88ee947dcd5f6), sent by a test account of ours (OKLink has at times shown it as pending or not found; [ExplorerScan](https://x-layer.explorerscan.com/tx/0x54fc844274640e6776b159cd85a161b8217db0034eeff9101ed88ee947dcd5f6) reads it from public X Layer nodes). Every address and transaction is under
 [Mainnet](#mainnet), and what that session did not prove is under [Not verified](#not-verified).
 
 Demo site: the note page stored on chain under the name `10.2.12.tape` opens through the TapeKit gateway at
 https://10-2-12.tapekit.org/ (for in-app browsers: https://10-2-12-open.tapekit.org/).
+
+## Try it in one minute (no wallet)
+
+1. Open https://10-2-12.tapekit.org/. The page first reads the desk and the hub from X Layer ("Reading X Layer."),
+   which took 5 to 15 seconds in our tests. "Send note" stays inactive until that read is done. The form is ready
+   when the page says the desk is accepting notes for this site.
+2. Write a note and press "Seal and check". The browser seals the note and the desk checks it with `eth_call`.
+   Nothing is sent and no wallet is needed. Sending needs a wallet on X Layer and OKB for the postage.
+3. Under "Demo inbox", press "Refresh inbox", then "Open with the demo key" on note #0. That is the note sent on
+   mainnet on 2026-12-05, and it opens in the page.
+4. Check that note's transaction on [ExplorerScan](https://x-layer.explorerscan.com/tx/0x54fc844274640e6776b159cd85a161b8217db0034eeff9101ed88ee947dcd5f6), which reads public
+   X Layer nodes, or on [OKLink](https://www.oklink.com/x-layer/evm/tx/0x54fc844274640e6776b159cd85a161b8217db0034eeff9101ed88ee947dcd5f6), which has at times shown it as pending
+   or not found. Or ask a node:
+
+```sh
+curl -s https://rpc.xlayer.tech -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionReceipt","params":["0x54fc844274640e6776b159cd85a161b8217db0034eeff9101ed88ee947dcd5f6"]}'
+```
+
+The receipt has `"status":"0x1"` and `"blockNumber":"0x4a22e76"` (block 77,737,590).
+
+The page's line "A reader that accepts the current implementation: not found." means that no outside TapeSend reader
+we know of lists X Layer notes under the hub as upgraded on 2026-11-18. That is why the demo inbox opens notes
+itself. Details: [Reading notes today](#reading-notes-today).
 
 ## How it works
 
