@@ -15,7 +15,7 @@ on:
       - 'foundry.toml'
       - '.github/workflows/k1.yml'
   schedule:
-    - cron: '17 21 * * *' # 06:17 KST, once a day, latest block
+    - cron: '17 21 * * *' # 21:17 UTC, once a day, latest block
   workflow_dispatch:
     inputs:
       fork_block:
