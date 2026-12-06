@@ -11,6 +11,9 @@ Built for X Layer Build X: TapeOut Accelerate. The desk is on X Layer mainnet (c
 [this transaction](https://www.oklink.com/x-layer/evm/tx/0x54fc844274640e6776b159cd85a161b8217db0034eeff9101ed88ee947dcd5f6), sent by a test account of ours. Every address and transaction is under
 [Mainnet](#mainnet), and what that session did not prove is under [Not verified](#not-verified).
 
+Demo site: the note page stored on chain under the name `10.2.12.tape` opens through the TapeKit gateway at
+https://10-2-12.tapekit.org/ (for in-app browsers: https://10-2-12-open.tapekit.org/).
+
 ## How it works
 
 TapeSend lets the holder of a TapeOut circuit with an opened container write to an inbox, and nobody else.
@@ -84,7 +87,7 @@ for the container openings. Gas for the owner's 19 transactions was 0.001195 OKB
 visitor's note used 396,031 gas, 0.0000158 OKB. Together that is 0.16449 OKB. The owner account started with 0.26 OKB
 and holds 0.094525 OKB; the visitor account keeps 0.000984 OKB of the 0.0015 OKB it was given.
 
-Desk activity since deployment, read from the desk's event logs through block 77,765,850 (2026-12-06): one switch-on
+Desk activity since deployment, read from the desk's event logs through block 77,772,187 (2026-12-06): one switch-on
 (the demo site), one note, two withdrawals. No other site has switched the desk on.
 
 ### How the session was run
@@ -113,7 +116,10 @@ session budget, below the console's 0.35 OKB cap.
 
 - The hosted path. No note has been sent from the page as served by the DeWEB gateway or by any https host, and no
   mainnet transaction of the session was signed in a wallet extension. The on-chain file was read back through
-  the registry and hashed; this README does not claim that `10.2.12.tape` opens in a gateway.
+  the registry and hashed. On 2026-12-06 the gateway served `10.2.12.tape` at https://10-2-12.tapekit.org/ and
+  https://10-2-12-open.tapekit.org/ with the same 114,188 bytes and sha256, and the page showed the live desk
+  counters and the delivered note in its demo inbox; sending from that origin and connecting a wallet extension
+  there were not tried. The gateway is run by the TapeKit team, outside this project.
 - An outside user or site. The owner, the visitor and the demo site are all ours. One note has been delivered.
 - Reading outside our page. The note was opened by the note page's demo inbox inside the job. No outside reader we
   know of lists X Layer mail today (see "Reading notes today"; TapeKit `main` was still `ebf861b` on 2026-12-06).
