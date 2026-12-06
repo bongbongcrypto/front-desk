@@ -112,7 +112,7 @@ session budget, below the console's 0.35 OKB cap.
 ### Not verified
 
 - The hosted path. No note has been sent from the page as served by the DeWEB gateway or by any https host, and no
-  wallet extension has been used with the page or the console on mainnet. The on-chain file was read back through
+  mainnet transaction of the session was signed in a wallet extension. The on-chain file was read back through
   the registry and hashed; this README does not claim that `10.2.12.tape` opens in a gateway.
 - An outside user or site. The owner, the visitor and the demo site are all ours. One note has been delivered.
 - Reading outside our page. The note was opened by the note page's demo inbox inside the job. No outside reader we
